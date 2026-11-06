@@ -1,0 +1,41 @@
+name: Check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    name: Host checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust 1.99.1
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+      - name: Check formatting
+        run: cargo +1.99.1 fmt --all -- --check
+      - name: Run Clippy
+        run: cargo +1.99.1 clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run tests
+        run: cargo +1.99.1 test --workspace --locked
+
+  android-library-check:
+    name: Android library checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust 1.99.1 and Android target
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+          rustup target add aarch64-linux-android --toolchain 1.99.1
+      - name: Check library for Android
+        run: cargo +1.99.1 check --locked --target aarch64-linux-android --package advhd-archive --package advhd-image --package advhd-core --package advhd-resource --lib

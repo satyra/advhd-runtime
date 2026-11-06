@@ -20,7 +20,8 @@ cargo run -p advhd-cli -- inspect-game path/to/game
 
 - `advhd-archive` 提供 `WillV2Archive::parse`。条目保留原始名称字节、文件偏移与原始 payload。调用方可显式选择 `PayloadTransform::Raw` 或 `PayloadTransform::RotateRight2`，文件名和扩展名不参与变换决策。
 - `advhd-image` 提供 `Pna::parse`。记录借用完整的 40 字节元数据和原始 payload。容器还保留未知头部字节和最后一条 payload 之后的尾随字节。
-- `advhd-core` 提供 `scan_game_directory`，用于上述候选枚举。
+- `advhd-core` 只提供平台无关的资源扩展名分类；本机目录扫描已移至 CLI 的 `host` 模块。
+- `advhd-resource` 提供资源源、随机读取及有界整文件读取接口。CLI 通过本机文件适配调用，核心接口不使用路径或 Android URI。ARC/PNA 的字节切片解析 API 保持不变。
 
 本增量的实现范围是资源索引和原始字节访问。旧 Will ARC、PSP 解压、图像像素解码、音频、WS2 脚本解码和执行、图形渲染、Android 与存档属于后续阶段。
 
@@ -36,6 +37,8 @@ $env:Path = "$env:CARGO_HOME/bin;$env:Path"
 
 其他已经安装 Rust 的环境直接使用自己的工具链，不需要上述本机路径。当前 workspace 没有外部 crate 依赖。
 
+CI 显式使用 Rust 1.99.1，包含 Windows/Linux 宿主检查与 Android ARM64 库类型检查；本机 `stable` 不自动锁版本，复现时请核对 `rustc --version`。CI 配置存在不表示远端已运行通过。Android 检查尚不涉及 NDK 链接、JNI 或 APK。
+
 ```text
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
@@ -43,3 +46,5 @@ cargo test --workspace
 ```
 
 接入真实样本时，先用合法取得的本地游戏目录运行候选扫描，再分别检查目标 ARC 和 PNAP。记录样本版本和哈希，将条目名称、数量和原始数据范围与调查文档所列工具的结果对照。游戏资源保留在本地。
+
+跨平台迁移的基线、验证结果和限制见 [迁移记录](docs/MIGRATION_EXECUTION.md)，接口与版本边界见 [Runtime 约定](docs/RUNTIME_CONTRACTS.md)。Android 仍为第一交付目标；本轮未创建桌面游戏宿主。

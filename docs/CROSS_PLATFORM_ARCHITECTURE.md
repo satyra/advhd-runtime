@@ -1,6 +1,6 @@
 # AdvHD Cross-Platform Runtime 架构提案
 
-日期：2026-11-06。状态：待审核；本轮仅写文档，不修改实现。审计对象为 `D:/codex/advhd` 当前工作区，包含尚未提交的 Phase 1 代码，不包含 NekoPack。
+日期：2026-11-06。状态：用户已批准最小迁移。本文的“当前实物”指迁移前审计快照；执行情况见 [迁移记录](MIGRATION_EXECUTION.md)。范围为 AdvHD，不包含 NekoPack。
 
 ## 1. 决策摘要
 
