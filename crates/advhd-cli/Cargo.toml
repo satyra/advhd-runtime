@@ -7,3 +7,4 @@ edition.workspace = true
 advhd-archive = { path = "../advhd-archive" }
 advhd-core = { path = "../advhd-core" }
 advhd-image = { path = "../advhd-image" }
+advhd-resource = { path = "../advhd-resource" }

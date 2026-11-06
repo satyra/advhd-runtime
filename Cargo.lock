@@ -13,6 +13,7 @@ dependencies = [
  "advhd-archive",
  "advhd-core",
  "advhd-image",
+ "advhd-resource",
 ]
 
 [[package]]
@@ -21,4 +22,8 @@ version = "0.1.0"
 
 [[package]]
 name = "advhd-image"
+version = "0.1.0"
+
+[[package]]
+name = "advhd-resource"
 version = "0.1.0"

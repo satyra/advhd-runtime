@@ -1,18 +1,19 @@
+mod host;
+
 use std::{
     env,
     error::Error,
     ffi::OsStr,
-    fs::{self, File},
-    io::{self, BufWriter, ErrorKind, Read, Write},
+    io::{self, BufWriter, Write},
     path::Path,
     process::ExitCode,
 };
 
 use advhd_archive::WillV2Archive;
-use advhd_core::{scan_game_directory, CandidateKind, MAX_DIRECTORY_ENTRIES};
+use advhd_core::CandidateKind;
 use advhd_image::Pna;
 
-const MAX_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+use host::{read_input, scan_game_directory, MAX_DIRECTORY_ENTRIES, MAX_INPUT_BYTES};
 
 fn main() -> ExitCode {
     let mut arguments = env::args_os().skip(1);
@@ -69,35 +70,6 @@ fn usage(output: &mut dyn Write) -> io::Result<()> {
     )
 }
 
-fn read_input(path: &Path) -> io::Result<Vec<u8>> {
-    let metadata = fs::metadata(path)?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "expected a regular file",
-        ));
-    }
-    if metadata.len() > MAX_INPUT_BYTES {
-        return Err(input_too_large());
-    }
-
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_INPUT_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_INPUT_BYTES {
-        return Err(input_too_large());
-    }
-    Ok(bytes)
-}
-
-fn input_too_large() -> io::Error {
-    io::Error::new(
-        ErrorKind::InvalidData,
-        format!("input exceeds {MAX_INPUT_BYTES} bytes"),
-    )
-}
-
 fn inspect_arc(path: &Path, output: &mut dyn Write) -> Result<(), Box<dyn Error>> {
     let bytes = read_input(path)?;
     let archive = WillV2Archive::parse(&bytes)?;
@@ -150,7 +122,7 @@ fn inspect_pna(path: &Path, output: &mut dyn Write) -> Result<(), Box<dyn Error>
 }
 
 fn inspect_game(path: &Path, output: &mut dyn Write) -> Result<(), Box<dyn Error>> {
-    let candidates = scan_game_directory(path)?;
+    let candidates = scan_game_directory(path, MAX_DIRECTORY_ENTRIES)?;
     writeln!(
         output,
         "{} resource candidates by extension (engine and version unverified)",
