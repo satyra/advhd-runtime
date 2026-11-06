@@ -1,0 +1,9 @@
+[package]
+name = "advhd-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+advhd-archive = { path = "../advhd-archive" }
+advhd-core = { path = "../advhd-core" }
+advhd-image = { path = "../advhd-image" }

@@ -1,0 +1,4 @@
+[package]
+name = "advhd-core"
+version.workspace = true
+edition.workspace = true

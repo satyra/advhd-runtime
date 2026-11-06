@@ -1,0 +1,45 @@
+# AdvHD Runtime
+
+当前增量提供只读资源检查。WillV2 ARC 和 PNAP 解析依据公开实现的格式调查。真实游戏验证样本数为 0，合成测试覆盖解析结构和边界条件。具体证据和范围见[文件格式与指令调查](docs/AdvHD%20文件格式与指令调查.md)与 [Phase 1 实施范围](docs/Phase1%20首个实现增量.md)。
+
+## 命令行
+
+```text
+cargo run -p advhd-cli -- inspect-arc path/to/file.arc
+cargo run -p advhd-cli -- inspect-pna path/to/file.pna
+cargo run -p advhd-cli -- inspect-game path/to/game
+```
+
+- `inspect-arc` 按 WillV2 / Pulltop 布局校验非空索引，列出 UTF-16LE 名称和原始 payload 范围。该布局无固定魔数，结构匹配仅是格式线索。
+- `inspect-pna` 按 `PNAP` 魔数读取记录，列出有符号坐标、尺寸和原始 payload 范围。空记录保留原始序号。
+- `inspect-game` 按扩展名列出指定目录直属的 `.arc`、`.pna` 和 `.ws2` 普通文件，扩展名比较忽略 ASCII 大小写。输出仅表示候选资源，未验证文件格式、引擎、版本或兼容性。
+
+当前 CLI 对单个普通文件设置 256 MiB 的读取上限，目录扫描最多枚举 10,000 个直属条目。读取上限只适用于命令行工具。三个命令均只读，结果输出到终端。检查失败时以非零状态退出。
+
+## Rust 接口
+
+- `advhd-archive` 提供 `WillV2Archive::parse`。条目保留原始名称字节、文件偏移与原始 payload。调用方可显式选择 `PayloadTransform::Raw` 或 `PayloadTransform::RotateRight2`，文件名和扩展名不参与变换决策。
+- `advhd-image` 提供 `Pna::parse`。记录借用完整的 40 字节元数据和原始 payload。容器还保留未知头部字节和最后一条 payload 之后的尾随字节。
+- `advhd-core` 提供 `scan_game_directory`，用于上述候选枚举。
+
+本增量的实现范围是资源索引和原始字节访问。旧 Will ARC、PSP 解压、图像像素解码、音频、WS2 脚本解码和执行、图形渲染、Android 与存档属于后续阶段。
+
+## 验证
+
+需要可用的 Rust 工具链。本次 Windows 开发环境安装在用户目录 `LocalAppData/RustGNU`，没有修改系统 PATH。在本机新开的 PowerShell 中可先执行：
+
+```powershell
+$env:RUSTUP_HOME = "$env:LOCALAPPDATA/RustGNU/rustup"
+$env:CARGO_HOME = "$env:LOCALAPPDATA/RustGNU/cargo"
+$env:Path = "$env:CARGO_HOME/bin;$env:Path"
+```
+
+其他已经安装 Rust 的环境直接使用自己的工具链，不需要上述本机路径。当前 workspace 没有外部 crate 依赖。
+
+```text
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+接入真实样本时，先用合法取得的本地游戏目录运行候选扫描，再分别检查目标 ARC 和 PNAP。记录样本版本和哈希，将条目名称、数量和原始数据范围与调查文档所列工具的结果对照。游戏资源保留在本地。
