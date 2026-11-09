@@ -1,6 +1,11 @@
-//! Read-only PNAP metadata and embedded image byte access.
+//! Read-only PNAP metadata, embedded image bytes, and raw PNG pixel decoding.
 
 mod parse;
+mod png_decode;
+
+pub use png_decode::{
+    decode_embedded_png_rgba8, decode_png_rgba8, DecodedImage, PngDecodeError, PngDecodeLimits,
+};
 
 use std::{error::Error, fmt};
 

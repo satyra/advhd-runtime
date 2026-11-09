@@ -20,10 +20,12 @@ cargo run -p advhd-cli -- inspect-game path/to/game
 
 - `advhd-archive` 提供 `WillV2Archive::parse`。条目保留原始名称字节、文件偏移与原始 payload。调用方可显式选择 `PayloadTransform::Raw` 或 `PayloadTransform::RotateRight2`，文件名和扩展名不参与变换决策。
 - `advhd-image` 提供 `Pna::parse`。记录借用完整的 40 字节元数据和原始 payload。容器还保留未知头部字节和最后一条 payload 之后的尾随字节。
+- `advhd-image::decode_png_rgba8` 提供带预算的静态 PNG 原始 RGBA8 解码；不做颜色管理或 PNA alpha 语义转换。16 位 PNG/APNG 显式拒绝。规格见 [PNG 解码](docs/PNG_DECODE_SPEC.md)。
+- `decode_embedded_png_rgba8` 同时返回 IEND 后的原始尾随切片，供存在尾随数据的 ARC 图像条目使用；严格单图入口仍拒绝尾随。尾随字节语义未知，不自动丢弃。
 - `advhd-core` 只提供平台无关的资源扩展名分类；本机目录扫描已移至 CLI 的 `host` 模块。
 - `advhd-resource` 提供资源源、随机读取及有界整文件读取接口。CLI 通过本机文件适配调用，核心接口不使用路径或 Android URI。ARC/PNA 的字节切片解析 API 保持不变。
 
-本增量的实现范围是资源索引和原始字节访问。旧 Will ARC、PSP 解压、图像像素解码、音频、WS2 脚本解码和执行、图形渲染、Android 与存档属于后续阶段。
+本增量的实现范围是资源索引、原始字节访问及静态 PNG 像素解码。旧 Will ARC、PSP 解压、PNA 演出/alpha 语义、音频、WS2/Lua 脚本解码和执行、图形渲染、Android 与存档属于后续阶段。
 
 ## 验证
 
@@ -35,7 +37,7 @@ $env:CARGO_HOME = "$env:LOCALAPPDATA/RustGNU/cargo"
 $env:Path = "$env:CARGO_HOME/bin;$env:Path"
 ```
 
-其他已经安装 Rust 的环境直接使用自己的工具链，不需要上述本机路径。当前 workspace 没有外部 crate 依赖。
+其他已经安装 Rust 的环境直接使用自己的工具链，不需要上述本机路径。PNG 解码使用开源 `png` crate，具体锁定版本、传递依赖和许可见[依赖清单](docs/THIRD_PARTY_DEPENDENCIES.md)。
 
 CI 显式使用 Rust 1.99.1，包含 Windows/Linux 宿主检查与 Android ARM64 库类型检查；本机 `stable` 不自动锁版本，复现时请核对 `rustc --version`。CI 配置存在不表示远端已运行通过。Android 检查尚不涉及 NDK 链接、JNI 或 APK。
 

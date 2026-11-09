@@ -1,0 +1,23 @@
+# 第三方依赖登记
+
+日期为 2026-11-09。本轮在 `advhd-image` 引入 `png` 解码静态 PNG，并复用其依赖树中的 `flate2` 验证完整的 IDAT zlib 流。版本与校验值见工作区 [Cargo.lock](../Cargo.lock)。下列许可证表达式取自已锁定发布包的 Cargo manifest，许可证文件也随发布包提供。
+
+## 参与构建的依赖
+
+- `png` 0.18.1，直接依赖，`MIT OR Apache-2.0`。`advhd-image` 设置 `default-features = false`。[发布包](https://docs.rs/crate/png/0.18.1/source/Cargo.toml)
+- `bitflags` 2.13.2，`MIT OR Apache-2.0`。[发布包](https://docs.rs/crate/bitflags/2.13.2/source/Cargo.toml)
+- `crc32fast` 1.5.4，`MIT OR Apache-2.0`。[发布包](https://docs.rs/crate/crc32fast/1.5.4/source/Cargo.toml)
+- `cfg-if` 1.0.5，`MIT OR Apache-2.0`。[发布包](https://docs.rs/crate/cfg-if/1.0.5/source/Cargo.toml)
+- `fdeflate` 0.3.7，`MIT OR Apache-2.0`。[发布包](https://docs.rs/crate/fdeflate/0.3.7/source/Cargo.toml)
+- `flate2` 1.1.10，直接依赖，也由 `png` 引入，`MIT OR Apache-2.0`。`advhd-image` 显式选用 `rust_backend`。[发布包](https://docs.rs/crate/flate2/1.1.10/source/Cargo.toml)
+- `miniz_oxide` 0.8.9 和 0.9.1，均为 `MIT OR Zlib OR Apache-2.0`，分别由 `png` 与 `flate2` 引入。[0.8.9 发布包](https://docs.rs/crate/miniz_oxide/0.8.9/source/Cargo.toml) [0.9.1 发布包](https://docs.rs/crate/miniz_oxide/0.9.1/source/Cargo.toml)
+- `adler2` 2.0.1，`0BSD OR MIT OR Apache-2.0`。[发布包](https://docs.rs/crate/adler2/2.0.1/source/Cargo.toml)
+- `simd-adler32` 0.3.10，`MIT`。[发布包](https://docs.rs/crate/simd-adler32/0.3.10/source/Cargo.toml)
+
+`zlib-rs` 0.6.8 记录在锁文件中，许可证为 `Zlib`。这是 `flate2` 的可选后端，在本轮 Windows GNU 和 Android ARM64 构建的依赖树中未启用。[发布包](https://docs.rs/crate/zlib-rs/0.6.8/source/Cargo.toml)
+
+## 构建与分发边界
+
+Windows GNU 与 Android ARM64 解析到相同的正常和构建依赖图。`flate2` 启用默认的 `rust_backend` 与 `runtime_detection`，压缩后端为 `miniz_oxide`。`crc32fast` 的 Rust 构建脚本查询编译器版本并配置 CPU 指令路径。该依赖图没有 C zlib 链接、Android 专属 crate 或额外系统库。[crc32fast 构建脚本](https://docs.rs/crate/crc32fast/1.5.4/source/build.rs)
+
+可以用 `cargo metadata --locked --format-version 1` 核对发布包 manifest 与许可证，用 `cargo tree --locked -p advhd-image --target aarch64-linux-android -e normal,build,features` 核对 Android 实际启用的依赖。发布二进制前，根据实际分发依赖整理对应许可证文本与版权声明。变更依赖版本或 features 时复核本登记。
