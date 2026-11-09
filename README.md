@@ -1,6 +1,6 @@
 # AdvHD Runtime
 
-当前增量提供只读资源检查。WillV2 ARC 和 PNAP 解析依据公开实现的格式调查。真实游戏验证样本数为 0，合成测试覆盖解析结构和边界条件。具体证据和范围见[文件格式与指令调查](docs/AdvHD%20文件格式与指令调查.md)与 [Phase 1 实施范围](docs/Phase1%20首个实现增量.md)。
+当前增量提供只读资源检查。WillV2 ARC 和 PNAP 解析依据公开实现的格式调查。已有 1 个用户提供的游戏目录通过 ARC/PNAP 结构验证：20 个 ARC、133 个 PNAP；这不代表游戏可运行。具体样本和证据见[首个真实样本报告](docs/compatibility/otohime-20261109.md)，历史调查见[文件格式与指令调查](docs/AdvHD%20文件格式与指令调查.md)与 [Phase 1 实施范围](docs/Phase1%20首个实现增量.md)。
 
 ## 命令行
 
