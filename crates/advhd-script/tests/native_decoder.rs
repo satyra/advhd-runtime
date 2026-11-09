@@ -1,0 +1,108 @@
+use advhd_script::{DecodeErrorKind, Decoder, Profile};
+
+const NATIVE: Profile = Profile::AdvHd19910Candidate;
+
+#[test]
+fn native_registry_and_all_record_boundaries() {
+    let records: &[&[u8]] = &[
+        b"\x04a\0",
+        b"\x05",
+        b"\x0B\xFF\x13\x33",
+        b"\x13",
+        b"\x16\xFF\x13",
+        b"\x1Ea\0b\0abcdefghijklmnopq",
+        b"\x33a\0b\0\x01\x01",
+        b"\x37*\0",
+        b"\x38a\0\xFF",
+        b"\x51a\0b\0abcdefg",
+        b"\x53a\0b\0",
+        b"\x64\xFF",
+        b"\x6F@a\0",
+        b"\xFF",
+    ];
+    assert_eq!(
+        NATIVE.supported_opcodes().collect::<Vec<_>>(),
+        vec![0x04, 0x05, 0x0B, 0x13, 0x16, 0x1E, 0x33, 0x37, 0x38, 0x51, 0x53, 0x64, 0x6F, 0xFF]
+    );
+    let bytes = records.concat();
+    let mut decoder = Decoder::new(&bytes, NATIVE);
+    let mut pc = 0;
+    for record in records {
+        let instruction = decoder.next_instruction().unwrap().unwrap();
+        assert_eq!(
+            (instruction.pc, instruction.next_pc, instruction.opcode),
+            (pc, pc + record.len(), record[0])
+        );
+        assert_eq!(instruction.operands, &record[1..]);
+        pc += record.len();
+    }
+    assert!(decoder.next_instruction().unwrap().is_none());
+    assert_eq!(decoder.position(), bytes.len());
+}
+
+#[test]
+fn native_ff_is_a_record_not_physical_eof_and_legacy_is_unchanged() {
+    let mut decoder = Decoder::new(&[0x13, 0xFF, 0x05], NATIVE);
+    for opcode in [0x13, 0xFF, 0x05] {
+        assert_eq!(decoder.next_instruction().unwrap().unwrap().opcode, opcode);
+    }
+    assert!(decoder.next_instruction().unwrap().is_none());
+    let error = Decoder::new(&[0x13], Profile::DarthFly19Candidate)
+        .next_instruction()
+        .unwrap_err();
+    assert_eq!(error.kind, DecodeErrorKind::UnknownOpcode);
+    assert!(matches!(
+        Decoder::new(&[0xFF], Profile::DarthFly19Candidate)
+            .next_instruction()
+            .unwrap_err()
+            .kind,
+        DecodeErrorKind::Truncated { .. }
+    ));
+}
+
+#[test]
+fn native_33_consumes_flags_before_reporting_next_unknown() {
+    let mut decoder = Decoder::new(b"\x33a\0b\0\x01\x01\xFB", NATIVE);
+    assert_eq!(decoder.next_instruction().unwrap().unwrap().next_pc, 7);
+    let error = decoder.next_instruction().unwrap_err();
+    assert_eq!(
+        (error.pc, error.opcode, error.kind),
+        (7, Some(0xFB), DecodeErrorKind::UnknownOpcode)
+    );
+    assert_eq!(decoder.next_instruction().unwrap_err(), error);
+    assert_eq!(decoder.position(), 7);
+}
+
+#[test]
+fn native_33_rejects_each_incomplete_field_without_advancing() {
+    let cases: &[(&[u8], DecodeErrorKind)] = &[
+        (b"\x33a", DecodeErrorKind::UnterminatedString { offset: 1 }),
+        (
+            b"\x33a\0b",
+            DecodeErrorKind::UnterminatedString { offset: 3 },
+        ),
+        (
+            b"\x33a\0b\0",
+            DecodeErrorKind::Truncated {
+                offset: 5,
+                needed: 2,
+                remaining: 0,
+            },
+        ),
+        (
+            b"\x33a\0b\0\x01",
+            DecodeErrorKind::Truncated {
+                offset: 5,
+                needed: 2,
+                remaining: 1,
+            },
+        ),
+    ];
+    for (bytes, kind) in cases {
+        let mut decoder = Decoder::new(bytes, NATIVE);
+        let error = decoder.next_instruction().unwrap_err();
+        assert_eq!(error.kind, *kind);
+        assert_eq!(decoder.position(), 0);
+        assert_eq!(decoder.next_instruction().unwrap_err(), error);
+    }
+}

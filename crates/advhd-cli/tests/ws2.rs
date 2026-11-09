@@ -86,3 +86,45 @@ fn truncated_fixed_operand_fails_with_structural_diagnostic() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("WS2 at 0x0, opcode 0xFF: truncated field"));
 }
+
+fn inspect_native(bytes: &[u8]) -> Output {
+    let scratch = Scratch::new();
+    Command::new(env!("CARGO_BIN_EXE_advhd-cli"))
+        .arg("inspect-ws2-19910-raw")
+        .arg(scratch.file(bytes))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn raw_command_restores_only_body_and_preserves_nonzero_footer() {
+    let body = b"\x33secret\0target\0\x01\x01\x13\xFF";
+    let mut raw: Vec<u8> = body.iter().map(|b| b.rotate_left(2)).collect();
+    raw.extend([1, 0, 0, 0, 2, 0, 0, 0]);
+    let output = inspect_native(&raw);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("profile=AdvHd19910Candidate body_bytes=19 raw_footer_words=[1, 2]"));
+    assert!(stdout.contains("pc=0x0 next=0x11 opcode=0x33 operands=16"));
+    assert!(stdout.contains("pc=0x12 next=0x13 opcode=0xFF operands=0"));
+    assert!(!stdout.contains("secret"));
+    assert!(!stdout.contains("target"));
+}
+
+#[test]
+fn raw_command_rejects_missing_footer() {
+    assert_eq!(inspect_native(&[0; 7]).status.code(), Some(1));
+}
+
+#[test]
+fn raw_command_reports_unknown_without_profile_fallback() {
+    let mut raw = vec![0x01u8.rotate_left(2)];
+    raw.extend([0; 8]);
+    let output = inspect_native(&raw);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("opcode 0x01: unknown opcode"));
+}

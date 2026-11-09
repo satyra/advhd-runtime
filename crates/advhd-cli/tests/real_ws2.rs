@@ -112,6 +112,16 @@ fn is_ws2(name: &str) -> bool {
 #[test]
 #[ignore = "requires game archives in ADVHD_SAMPLE_DIR"]
 fn decode_real_ws2_scripts_with_candidate_profile() {
+    scan_real_scripts(Profile::DarthFly19Candidate);
+}
+
+#[test]
+#[ignore = "requires game archives in ADVHD_SAMPLE_DIR"]
+fn decode_real_ws2_native_body() {
+    scan_real_scripts(Profile::AdvHd19910Candidate);
+}
+
+fn scan_real_scripts(profile: Profile) {
     let directory = PathBuf::from(env::var_os("ADVHD_SAMPLE_DIR").expect("set ADVHD_SAMPLE_DIR"));
     let archives = archive_paths(&directory)
         .unwrap_or_else(|error| panic!("cannot list sample ARC files: {error}"));
@@ -124,9 +134,7 @@ fn decode_real_ws2_scripts_with_candidate_profile() {
         archives: archives.len(),
         ..Counts::default()
     };
-    let mut log = String::from(
-        "WS2 Rust structural scan: profile=DarthFly19Candidate transform=RotateRight2\n",
-    );
+    let mut log = format!("WS2 Rust structural scan: profile={profile:?}\n");
     for path in &archives {
         let archive_name = path.file_name().unwrap().to_string_lossy();
         let bytes = read_archive(path).unwrap_or_else(|error| panic!("{archive_name:?}: {error}"));
@@ -137,9 +145,22 @@ fn decode_real_ws2_scripts_with_candidate_profile() {
                 continue;
             }
             counts.scripts += 1;
-            let payload = entry.payload(PayloadTransform::RotateRight2);
+            let payload = match profile {
+                Profile::DarthFly19Candidate => entry.payload(PayloadTransform::RotateRight2),
+                Profile::AdvHd19910Candidate => {
+                    let raw = entry.payload(PayloadTransform::Raw);
+                    let envelope = Footer8Envelope::split_raw(&raw).unwrap();
+                    std::borrow::Cow::Owned(
+                        envelope
+                            .encoded_body
+                            .iter()
+                            .map(|b| b.rotate_right(2))
+                            .collect(),
+                    )
+                }
+            };
             let byte_len = payload.len();
-            let mut decoder = Decoder::new(&payload, Profile::DarthFly19Candidate);
+            let mut decoder = Decoder::new(&payload, profile);
             let mut instructions = 0;
             let mut failure = None;
             loop {
@@ -182,7 +203,7 @@ fn decode_real_ws2_scripts_with_candidate_profile() {
                         .iter()
                         .map(|byte| format!("{byte:02X}"))
                         .collect::<String>();
-                    writeln!(log, "script archive={archive_name:?} entry={entry_index} profile=DarthFly19Candidate bytes={byte_len} instructions={instructions} status=partial kind={kind} pc=0x{:X} opcode={} context={context}", error.pc, error.opcode.map_or_else(|| "none".to_owned(), |opcode| format!("0x{opcode:02X}"))).unwrap();
+                    writeln!(log, "script archive={archive_name:?} entry={entry_index} profile={profile:?} bytes={byte_len} instructions={instructions} status=partial kind={kind} pc=0x{:X} opcode={} context={context}", error.pc, error.opcode.map_or_else(|| "none".to_owned(), |opcode| format!("0x{opcode:02X}"))).unwrap();
                 }
             }
         }

@@ -1,6 +1,6 @@
 # WS2 结构扫描复现
 
-本文件的工具 profile 扫描不等于原程序布局验证。另有同文件 ignored test `inspect_real_ws2_raw_footer_boundaries`：使用未变换的 payload 分割末尾 8 字节，统计正文长度、正文末字节 ROR2 后为 FF 的数量和非零原始尾部数量，不执行脚本。下列命令会运行这两项测试；历史输出应按各自 profile 与日期区分。
+本文件的工具 profile 扫描不等于原程序布局验证。另有同文件 ignored test `inspect_real_ws2_raw_footer_boundaries`：使用未变换的 payload 分割末尾 8 字节，统计正文长度、正文末字节 ROR2 后为 FF 的数量和非零原始尾部数量，不执行脚本。另有 `decode_real_ws2_native_body` 使用 `AdvHd19910Candidate`，仅还原去掉尾部后的正文。下列命令会运行这三项测试；历史输出应按各自 profile 与日期区分。
 
 CLI 命令 `inspect-ws2-19-decoded` 只扫描调用方已经还原的 WS2 字节，不做 ROR2 解旋，也不判断脚本是否可运行。
 
@@ -12,7 +12,7 @@ CLI 命令 `inspect-ws2-19-decoded` 只扫描调用方已经还原的 WS2 字节
 cargo test -p advhd-script -p advhd-cli
 ```
 
-这会覆盖 12 个已登记 opcode 的字段边界、原始字节保留、截断与字符串终止错误、错误粘滞行为，以及 CLI 对未知 opcode 和截断输入的非零退出诊断。
+这会分别覆盖旧工具配置的 12 个、原程序候选配置的 14 个已登记 opcode 的字段边界、原始字节保留、截断与字符串终止错误、错误粘滞行为，以及 CLI 对未知 opcode 和截断输入的非零退出诊断。
 
 ## 外部样本检查
 
@@ -23,4 +23,10 @@ $env:ADVHD_SAMPLE_DIR = 'D:\path\to\game'
 cargo test -p advhd-cli --test real_ws2 -- --ignored --nocapture *> 'D:\path\to\analysis\real-ws2-rust.log'
 ```
 
-测试遍历目录中的 ARC 文件，显式应用 `RotateRight2`，扫描所有 `.ws2` entry，并将每个脚本记为完整或部分。单个 ARC 大于 1 GiB 会显式失败；空目录、找不到 WS2 entry 或没有完整脚本也会失败。日志只包含 ARC 名、entry 序号、长度、指令数、状态、失败 PC/opcode 和最多 8 个上下文字节；不输出脚本文本。未知 opcode 是当前 profile 覆盖范围之外的证据，不能算作兼容成功；截断或未终止字符串会使测试失败。日志由命令重定向保存到仓库外。
+测试遍历目录中的 ARC 文件，工具配置对整个 payload 应用 `RotateRight2`，原程序候选配置先分割原始尾部再还原正文，扫描所有 `.ws2` entry，并将每个脚本记为完整或部分。单个 ARC 大于 1 GiB 会显式失败；空目录、找不到 WS2 entry 或没有完整脚本也会失败。日志只包含 ARC 名、entry 序号、长度、指令数、状态、失败 PC/opcode 和最多 8 个上下文字节；不输出脚本文本。未知 opcode 是当前 profile 覆盖范围之外的证据，不能算作兼容成功；截断或未终止字符串会使测试失败。日志由命令重定向保存到仓库外。
+
+## 2026-11-10 原程序候选配置回归
+
+`inspect-ws2-19910-raw` 接收未还原的 WS2 payload。CLI 报告原始尾部的两个小端整数，随后只列正文指令边界，不打印操作数文本。不可将已经 ROR2 的输入传入此命令。
+
+本轮普通测试 63 项通过，5 项真实样本测试默认忽略；显式运行 `real_ws2` 的 3 项全部通过。旧配置 71/203 个扫描到 EOF；新配置 108/203 个扫描到正文 EOF，余下 95 个均在未知 opcode 处停止。详见[第六轮记录](../../docs/compatibility/otohime-ws2-round6.md)。这些计数不代表已验证的剧情执行或控制流。

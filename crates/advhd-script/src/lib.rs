@@ -10,12 +10,15 @@ pub use envelope::{Footer8Envelope, MissingFooter};
 pub enum Profile {
     /// A sample-backed subset of the DarthFly 1.9 tool mode.
     DarthFly19Candidate,
+    /// Observed 1.9.9.10 executable layouts; decoded body excludes the raw footer.
+    AdvHd19910Candidate,
 }
 
 impl Profile {
     fn registry(self) -> &'static [(u8, &'static [Field])] {
         match self {
             Self::DarthFly19Candidate => DARTHFLY_19_CANDIDATE,
+            Self::AdvHd19910Candidate => ADVHD_19910_CANDIDATE,
         }
     }
 
@@ -50,6 +53,32 @@ const DARTHFLY_19_CANDIDATE: &[(u8, &[Field])] = &[
     (0x64, &[Field::Fixed(1)]),
     (0x6F, &[Field::NulTerminated]),
     (0xFF, &[Field::Fixed(8)]),
+];
+
+const ADVHD_19910_CANDIDATE: &[(u8, &[Field])] = &[
+    (0x04, &[Field::NulTerminated]),
+    (0x05, &[]),
+    (0x0B, &[Field::Fixed(3)]),
+    (0x13, &[]),
+    (0x16, &[Field::Fixed(2)]),
+    (
+        0x1E,
+        &[Field::NulTerminated, Field::NulTerminated, Field::Fixed(17)],
+    ),
+    (
+        0x33,
+        &[Field::NulTerminated, Field::NulTerminated, Field::Fixed(2)],
+    ),
+    (0x37, &[Field::NulTerminated]),
+    (0x38, &[Field::NulTerminated, Field::Fixed(1)]),
+    (
+        0x51,
+        &[Field::NulTerminated, Field::NulTerminated, Field::Fixed(7)],
+    ),
+    (0x53, &[Field::NulTerminated, Field::NulTerminated]),
+    (0x64, &[Field::Fixed(1)]),
+    (0x6F, &[Field::NulTerminated]),
+    (0xFF, &[]),
 ];
 
 /// A linear decoder. Only successful reads advance its position.
