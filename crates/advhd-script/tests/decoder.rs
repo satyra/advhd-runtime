@@ -5,6 +5,56 @@ fn decoder(bytes: &[u8]) -> Decoder<'_> {
 }
 
 #[test]
+fn added_layouts_preserve_operands_and_stop_at_the_next_unknown() {
+    assert_eq!(
+        Profile::DarthFly19Candidate
+            .supported_opcodes()
+            .collect::<Vec<_>>(),
+        [0x04, 0x05, 0x0B, 0x16, 0x1E, 0x38, 0x51, 0xFF]
+    );
+    let mut reader = decoder(&[0x16, 0xFF, 0x80, 0x38, 0xFE, 0, 0x53, 0x01, 2]);
+    let first = reader.next_instruction().unwrap().unwrap();
+    assert_eq!(
+        (first.pc, first.next_pc, first.operands),
+        (0, 3, &[0xFF, 0x80][..])
+    );
+    let second = reader.next_instruction().unwrap().unwrap();
+    assert_eq!(
+        (second.pc, second.next_pc, second.operands),
+        (3, 7, &[0xFE, 0, 0x53][..])
+    );
+    let error = reader.next_instruction().unwrap_err();
+    assert_eq!(
+        (error.pc, error.opcode, error.kind),
+        (7, Some(1), DecodeErrorKind::UnknownOpcode)
+    );
+    assert_eq!(reader.position(), 7);
+}
+
+#[test]
+fn added_layouts_reject_all_incomplete_fields() {
+    for bytes in [&[0x16][..], &[0x16, 1], &[0x38, 0], &[0x38, b'a', 0]] {
+        let mut reader = decoder(bytes);
+        let error = reader.next_instruction().unwrap_err();
+        assert!(matches!(error.kind, DecodeErrorKind::Truncated { .. }));
+        assert_eq!(reader.position(), 0);
+        assert_eq!(reader.next_instruction(), Err(error));
+    }
+    for bytes in [&[0x38][..], &[0x38, b'a']] {
+        assert_eq!(
+            decoder(bytes).next_instruction().unwrap_err().kind,
+            DecodeErrorKind::UnterminatedString { offset: 1 }
+        );
+    }
+    let mut reader = decoder(&[0x38, 0, 0]);
+    assert_eq!(
+        reader.next_instruction().unwrap().unwrap().operands,
+        &[0, 0]
+    );
+    assert_eq!(reader.next_instruction().unwrap(), None);
+}
+
+#[test]
 fn registered_opcodes_consume_the_sample_backed_operands() {
     let bytes = [
         0x04, b'a', 0,    // NUL terminated field

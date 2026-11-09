@@ -14,7 +14,7 @@
 
 ## Profile 登记
 
-结构来源是 [`DarthFly/advhd_ws2_tools@d30d48c`](https://github.com/DarthFly/advhd_ws2_tools/tree/d30d48c809b7c809fde21ab920aa5dd548a31d28) 的 1.9 工具模式。下文 `S` 表示一个字节 NUL 终止串（长度含终止符），`B[n]` 表示读取并保留 `n` 个原始字节。工具的类名只用于定位来源。下列六项由 `Profile::supported_opcodes()` 按 opcode 升序列出。
+结构来源是 [`DarthFly/advhd_ws2_tools@d30d48c`](https://github.com/DarthFly/advhd_ws2_tools/tree/d30d48c809b7c809fde21ab920aa5dd548a31d28) 的 1.9 工具模式。下文 `S` 表示一个字节 NUL 终止串（长度含终止符），`B[n]` 表示读取并保留 `n` 个原始字节。工具的类名只用于定位来源。下列八项由 `Profile::supported_opcodes()` 按 opcode 升序列出。
 
 - `0x04`：`S`，记录长度 `1 + len(S)`。来源：[RunFile](https://github.com/DarthFly/advhd_ws2_tools/blob/d30d48c809b7c809fde21ab920aa5dd548a31d28/Ws2/Opcodes/RunFile.php) 的 [AbstractNullByteText](https://github.com/DarthFly/advhd_ws2_tools/blob/d30d48c809b7c809fde21ab920aa5dd548a31d28/Ws2/Opcodes/AbstractNullByteText.php) 路径；样本 `Rio.arc #0` 偏移 `0`。
 - `0x05`：无操作数，记录长度 `1`。[Unk05](https://github.com/DarthFly/advhd_ws2_tools/blob/d30d48c809b7c809fde21ab920aa5dd548a31d28/Ws2/Opcodes/Unk05.php) 为 [AbstractUndefined](https://github.com/DarthFly/advhd_ws2_tools/blob/d30d48c809b7c809fde21ab920aa5dd548a31d28/Ws2/Opcodes/AbstractUndefined.php) 提供零字节操作数长度；样本 `Rio.arc #0` 偏移 `136`。
@@ -24,6 +24,13 @@
 - `0xFF`：`B[8]`，记录长度 `9`。[FileEnd](https://github.com/DarthFly/advhd_ws2_tools/blob/d30d48c809b7c809fde21ab920aa5dd548a31d28/Ws2/Opcodes/FileEnd.php) 读取小端 `u32` 和四个字节；本解码器原样返回八字节。样本 `Rio.arc #0` 偏移 `137`。若记录后还有字节，下一次读取仍会从 `next_pc` 开始。
 
 ## 样本观察
+
+新增两条候选布局（2026-11-09）：
+
+- `0x16`：`B[2]`，总长 3 字节。[Unk16.php](https://github.com/DarthFly/advhd_ws2_tools/blob/d30d48c809b7c809fde21ab920aa5dd548a31d28/Ws2/Opcodes/Unk16.php) 的实际分支是版本 `>1.06` 时读取两字节；旧分支只读一字节，本 profile 不支持旧分支。样本 `Rio1.arc #1` 的 `[0,3)` 符合此候选布局，随后为未知 `64`。
+- `0x38`：`S, B[1]`，总长 `2 + len(S)`。[VariableUnk3.php](https://github.com/DarthFly/advhd_ws2_tools/blob/d30d48c809b7c809fde21ab920aa5dd548a31d28/Ws2/Opcodes/VariableUnk3.php) 读取 NUL 字节串后再读一个字节。样本 `Rio.arc #71` 的 `[0,19)` 符合此候选布局，随后为未知 `53`。
+
+这两条的运行含义仍未知。`0x01` 尚未登记：来源存在按配置和下一字节决定长度的启发式分支，不能将其直接当成通用格式。详见[第二轮排查](compatibility/otohime-ws2-round2.md)。
 
 样本来源见 [Otohime 静态证据](compatibility/otohime-script-evidence.md)。以下位置均为十进制、区间右端不包含在当前记录中。未将样本操作数写入仓库。
 

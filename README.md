@@ -14,7 +14,7 @@ cargo run -p advhd-cli -- inspect-ws2-19-decoded path/to/already-restored.ws2
 - `inspect-arc` 按 WillV2 / Pulltop 布局校验非空索引，列出 UTF-16LE 名称和原始 payload 范围。该布局无固定魔数，结构匹配仅是格式线索。
 - `inspect-pna` 按 `PNAP` 魔数读取记录，列出有符号坐标、尺寸和原始 payload 范围。空记录保留原始序号。
 - `inspect-game` 按扩展名列出指定目录直属的 `.arc`、`.pna` 和 `.ws2` 普通文件，扩展名比较忽略 ASCII 大小写。输出仅表示候选资源，未验证文件格式、引擎、版本或兼容性。
-- `inspect-ws2-19-decoded` 只读取已还原的脚本，显式使用 `DarthFly19Candidate` 的六种结构规则。输出指令边界，不输出字符串，也不执行脚本。它不自动解旋、不探测版本；遇到未知或截断指令返回失败。
+- `inspect-ws2-19-decoded` 只读取已还原的脚本，显式使用 `DarthFly19Candidate` 的八种结构规则。输出指令边界，不输出字符串，也不执行脚本。它不自动解旋、不探测版本；遇到未知或截断指令返回失败。
 
 当前 CLI 对单个普通文件设置 256 MiB 的读取上限，目录扫描最多枚举 10,000 个直属条目。读取上限只适用于命令行工具。命令均只读，结果输出到终端。检查失败时以非零状态退出。
 
@@ -28,7 +28,7 @@ cargo run -p advhd-cli -- inspect-ws2-19-decoded path/to/already-restored.ws2
 - `advhd-resource` 提供资源源、随机读取及有界整文件读取接口。CLI 通过本机文件适配调用，核心接口不使用路径或 Android URI。ARC/PNA 的字节切片解析 API 保持不变。
 - `advhd-script` 提供候选 profile 下的 WS2 字节结构解码，返回借用的原始操作数与 PC，保留未知字段，不执行变量/控制流。支持范围见 [WS2 解码规格](docs/WS2_DECODE_SPEC.md)。
 
-本增量的实现范围是资源索引、原始字节访问、静态 PNG 像素解码和六种 WS2 指令的结构读取。旧 Will ARC、PSP 解压、PNA 演出/alpha 语义、音频、完整 WS2 解码、WS2/Lua 执行、图形渲染、Android 与存档属于后续阶段。
+本增量的实现范围是资源索引、原始字节访问、静态 PNG 像素解码和八种 WS2 指令的结构读取。旧 Will ARC、PSP 解压、PNA 演出/alpha 语义、音频、完整 WS2 解码、WS2/Lua 执行、图形渲染、Android 与存档属于后续阶段。
 
 ## 验证
 
