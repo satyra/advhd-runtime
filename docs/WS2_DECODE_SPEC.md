@@ -14,7 +14,7 @@
 
 ## Profile 登记
 
-结构来源是 [`DarthFly/advhd_ws2_tools@d30d48c`](https://github.com/DarthFly/advhd_ws2_tools/tree/d30d48c809b7c809fde21ab920aa5dd548a31d28) 的 1.9 工具模式。下文 `S` 表示一个字节 NUL 终止串（长度含终止符），`B[n]` 表示读取并保留 `n` 个原始字节。工具的类名只用于定位来源。下列十项由 `Profile::supported_opcodes()` 按 opcode 升序列出。
+结构来源是 [`DarthFly/advhd_ws2_tools@d30d48c`](https://github.com/DarthFly/advhd_ws2_tools/tree/d30d48c809b7c809fde21ab920aa5dd548a31d28) 的 1.9 工具模式。下文 `S` 表示一个字节 NUL 终止串（长度含终止符），`B[n]` 表示读取并保留 `n` 个原始字节。工具的类名只用于定位来源。下列十二项由 `Profile::supported_opcodes()` 按 opcode 升序列出。
 
 - `0x04`：`S`，记录长度 `1 + len(S)`。来源：[RunFile](https://github.com/DarthFly/advhd_ws2_tools/blob/d30d48c809b7c809fde21ab920aa5dd548a31d28/Ws2/Opcodes/RunFile.php) 的 [AbstractNullByteText](https://github.com/DarthFly/advhd_ws2_tools/blob/d30d48c809b7c809fde21ab920aa5dd548a31d28/Ws2/Opcodes/AbstractNullByteText.php) 路径；样本 `Rio.arc #0` 偏移 `0`。
 - `0x05`：无操作数，记录长度 `1`。[Unk05](https://github.com/DarthFly/advhd_ws2_tools/blob/d30d48c809b7c809fde21ab920aa5dd548a31d28/Ws2/Opcodes/Unk05.php) 为 [AbstractUndefined](https://github.com/DarthFly/advhd_ws2_tools/blob/d30d48c809b7c809fde21ab920aa5dd548a31d28/Ws2/Opcodes/AbstractUndefined.php) 提供零字节操作数长度；样本 `Rio.arc #0` 偏移 `136`。
@@ -24,6 +24,8 @@
 - `0xFF`：`B[8]`，记录长度 `9`。[FileEnd](https://github.com/DarthFly/advhd_ws2_tools/blob/d30d48c809b7c809fde21ab920aa5dd548a31d28/Ws2/Opcodes/FileEnd.php) 读取小端 `u32` 和四个字节；本解码器原样返回八字节。样本 `Rio.arc #0` 偏移 `137`。若记录后还有字节，下一次读取仍会从 `next_pc` 开始。
 
 ## 样本观察
+
+第四轮（2026-11-10）新增 `0x37 = S`、`0x6F = S`：均为一个 NUL 终止字节串，总长 `1 + len(S)`。固定来源的 `ClearLayer.php`、`VariableUnk.php` 均继承 `AbstractNullByteText.php`。类名不是执行语义证明。样本 `Rio1.arc #1` 为 `37 [5,8)`；`Rio.arc #71` 为 `6F [59,77)`，随后还有一条 `6F`。运行时观察与证据限制见[第四轮记录](compatibility/otohime-ws2-round4.md)。
 
 第三轮新增候选布局：`0x53 = S, S`，总长 `1 + len(S1) + len(S2)`，来源固定提交的 `VariableUnk4.php`；`0x64 = B[1]`，总长 2，来源 `Unk64.php` 和 `AbstractUndefined.php`。`Rio.arc #71` 的 `53 [19,59)` 后为未知 `6F`；`Rio1.arc #1` 的 `64 [3,5)` 后为未知 `37`。两者的执行语义均未知，详见[第三轮记录](compatibility/otohime-ws2-round3.md)。
 

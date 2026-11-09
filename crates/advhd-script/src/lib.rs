@@ -37,6 +37,7 @@ const DARTHFLY_19_CANDIDATE: &[(u8, &[Field])] = &[
         0x1E,
         &[Field::NulTerminated, Field::NulTerminated, Field::Fixed(17)],
     ),
+    (0x37, &[Field::NulTerminated]),
     (0x38, &[Field::NulTerminated, Field::Fixed(1)]),
     (
         0x51,
@@ -44,6 +45,7 @@ const DARTHFLY_19_CANDIDATE: &[(u8, &[Field])] = &[
     ),
     (0x53, &[Field::NulTerminated, Field::NulTerminated]),
     (0x64, &[Field::Fixed(1)]),
+    (0x6F, &[Field::NulTerminated]),
     (0xFF, &[Field::Fixed(8)]),
 ];
 

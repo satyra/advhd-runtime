@@ -5,6 +5,33 @@ fn decoder(bytes: &[u8]) -> Decoder<'_> {
 }
 
 #[test]
+fn fourth_round_string_layouts_preserve_bytes_and_reject_unterminated_input() {
+    for opcode in [0x37, 0x6F] {
+        for payload in [vec![0], vec![0xFF, 0x80, 0]] {
+            let mut bytes = vec![opcode];
+            bytes.extend_from_slice(&payload);
+            bytes.push(0x05);
+            let mut reader = decoder(&bytes);
+            let item = reader.next_instruction().unwrap().unwrap();
+            assert_eq!(item.operands, payload);
+            assert_eq!(item.next_pc, payload.len() + 1);
+            assert_eq!(reader.next_instruction().unwrap().unwrap().opcode, 0x05);
+            assert_eq!(reader.next_instruction().unwrap(), None);
+        }
+        for bytes in [vec![opcode], vec![opcode, 0xFF]] {
+            let mut reader = decoder(&bytes);
+            let error = reader.next_instruction().unwrap_err();
+            assert_eq!(
+                error.kind,
+                DecodeErrorKind::UnterminatedString { offset: 1 }
+            );
+            assert_eq!(reader.position(), 0);
+            assert_eq!(reader.next_instruction(), Err(error));
+        }
+    }
+}
+
+#[test]
 fn two_strings_and_single_byte_layouts_preserve_boundaries() {
     let mut reader = decoder(&[0x53, 0xFF, 0, 0, 0x64, 0x37, 0x05]);
     let item = reader.next_instruction().unwrap().unwrap();
@@ -52,7 +79,7 @@ fn added_layouts_preserve_operands_and_stop_at_the_next_unknown() {
         Profile::DarthFly19Candidate
             .supported_opcodes()
             .collect::<Vec<_>>(),
-        [0x04, 0x05, 0x0B, 0x16, 0x1E, 0x38, 0x51, 0x53, 0x64, 0xFF]
+        [0x04, 0x05, 0x0B, 0x16, 0x1E, 0x37, 0x38, 0x51, 0x53, 0x64, 0x6F, 0xFF]
     );
     let mut reader = decoder(&[0x16, 0xFF, 0x80, 0x38, 0xFE, 0, 0x53, 0x01, 2]);
     let first = reader.next_instruction().unwrap().unwrap();
