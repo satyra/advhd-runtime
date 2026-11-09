@@ -1,5 +1,7 @@
 # WS2 结构扫描复现
 
+本文件的工具 profile 扫描不等于原程序布局验证。另有同文件 ignored test `inspect_real_ws2_raw_footer_boundaries`：使用未变换的 payload 分割末尾 8 字节，统计正文长度、正文末字节 ROR2 后为 FF 的数量和非零原始尾部数量，不执行脚本。下列命令会运行这两项测试；历史输出应按各自 profile 与日期区分。
+
 CLI 命令 `inspect-ws2-19-decoded` 只扫描调用方已经还原的 WS2 字节，不做 ROR2 解旋，也不判断脚本是否可运行。
 
 ## 合成检查

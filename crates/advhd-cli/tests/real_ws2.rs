@@ -8,7 +8,38 @@ use std::{
 };
 
 use advhd_archive::{PayloadTransform, WillV2Archive};
-use advhd_script::{DecodeErrorKind, Decoder, Profile};
+use advhd_script::{DecodeErrorKind, Decoder, Footer8Envelope, Profile};
+
+#[test]
+#[ignore = "requires game archives in ADVHD_SAMPLE_DIR"]
+fn inspect_real_ws2_raw_footer_boundaries() {
+    let directory = PathBuf::from(env::var_os("ADVHD_SAMPLE_DIR").expect("set ADVHD_SAMPLE_DIR"));
+    let paths = archive_paths(&directory).unwrap();
+    let (mut scripts, mut body_bytes, mut ends_ff, mut nonzero_footer) = (0, 0, 0, 0);
+    for path in paths {
+        let bytes = read_archive(&path).unwrap();
+        let archive = WillV2Archive::parse(&bytes).unwrap();
+        for (index, entry) in archive.entries().iter().enumerate() {
+            if !is_ws2(entry.name()) {
+                continue;
+            }
+            let raw = entry.payload(PayloadTransform::Raw);
+            let envelope = Footer8Envelope::split_raw(&raw)
+                .unwrap_or_else(|error| panic!("{path:?} entry={index}: {error}"));
+            scripts += 1;
+            body_bytes += envelope.encoded_body.len();
+            ends_ff += usize::from(
+                envelope
+                    .encoded_body
+                    .last()
+                    .is_some_and(|b| b.rotate_right(2) == 0xFF),
+            );
+            nonzero_footer += usize::from(envelope.footer_words_le() != [0, 0]);
+        }
+    }
+    assert!(scripts > 0, "no WS2 entries found");
+    println!("FOOTER scripts={scripts} body_bytes={body_bytes} ends_ff={ends_ff} nonzero_footer={nonzero_footer}");
+}
 
 const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 

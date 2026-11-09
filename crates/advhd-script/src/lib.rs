@@ -2,6 +2,9 @@
 
 use std::{error::Error, fmt};
 
+mod envelope;
+pub use envelope::{Footer8Envelope, MissingFooter};
+
 /// An explicitly selected set of WS2 record layouts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Profile {

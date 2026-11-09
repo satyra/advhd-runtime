@@ -1,5 +1,7 @@
 # WS2 字节结构解码规格
 
+**2026-11-10 更正与限制：** 原程序证据显示正文与末尾 8 字节分开加载，且 `33`、`13` 的原程序布局与公开工具并不一致。现有 `DarthFly19Candidate` 保留为工具兼容的调查模式；尤其 `FF + B[8]` 不能用作原引擎执行规格。历史扫描到 EOF 不代表正确识别了全部真实指令。新文件边界入口见 [WS2 外层规格](WS2_ENVELOPE_SPEC.md)，本轮没有把有冲突的 `33`、`13` 加入该 profile。
+
 ## 输入与边界
 
 `advhd_script::Decoder::new(bytes, Profile::DarthFly19Candidate)` 接收调用方已经还原的 WS2 字节。对于当前调查的 Otohime ARC 条目，还原是逐字节循环右移 2 位（ROR2）。解码器不依扩展名或 EXE 版本选择 profile，也不尝试还原或探测输入。`DarthFly19Candidate` 只登记固定版本工具和下述样本证据共同支持的结构，不表示通用 AdvHD 1.9 兼容。

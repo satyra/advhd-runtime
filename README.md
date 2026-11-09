@@ -20,6 +20,8 @@ cargo run -p advhd-cli -- inspect-ws2-19-decoded path/to/already-restored.ws2
 
 ## Rust 接口
 
+- `advhd-script::Footer8Envelope::split_raw` 对未变换的 WS2 payload 显式分割编码正文与 8 字节原始尾部。两字段用途未知，详见 [外层规格](docs/WS2_ENVELOPE_SPEC.md)。原程序证据与旧工具 profile 有差异，不能用旧 `FF` 布局驱动 VM。
+
 - `advhd-archive` 提供 `WillV2Archive::parse`。条目保留原始名称字节、文件偏移与原始 payload。调用方可显式选择 `PayloadTransform::Raw` 或 `PayloadTransform::RotateRight2`，文件名和扩展名不参与变换决策。
 - `advhd-image` 提供 `Pna::parse`。记录借用完整的 40 字节元数据和原始 payload。容器还保留未知头部字节和最后一条 payload 之后的尾随字节。
 - `advhd-image::decode_png_rgba8` 提供带预算的静态 PNG 原始 RGBA8 解码；不做颜色管理或 PNA alpha 语义转换。16 位 PNG/APNG 显式拒绝。规格见 [PNG 解码](docs/PNG_DECODE_SPEC.md)。
