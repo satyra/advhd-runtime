@@ -1,6 +1,12 @@
 # 第三方依赖登记
 
-日期为 2026-11-09。本轮在 `advhd-image` 引入 `png` 解码静态 PNG，并复用其依赖树中的 `flate2` 验证完整的 IDAT zlib 流。版本与校验值见工作区 [Cargo.lock](../Cargo.lock)。下列许可证表达式取自已锁定发布包的 Cargo manifest，许可证文件也随发布包提供。
+## WS2 格式参考（非运行时依赖）
+
+新增 WS2 结构解码器参考 `DarthFly/advhd_ws2_tools` 固定提交 `d30d48c809b7c809fde21ab920aa5dd548a31d28` 的 1.9 模式中六个操作码读取规则；以 Rust 独立实现边界检查与借用字节 API，不引入 PHP 或该工具为运行时依赖。来源文件和样本偏移见 [WS2 规格](WS2_DECODE_SPEC.md)。保留上游 [MIT 许可全文](licenses/advhd_ws2_tools-MIT.txt)及原有版权行；不将该许可误用于商业游戏资源。[上游 LICENSE](https://github.com/DarthFly/advhd_ws2_tools/blob/d30d48c809b7c809fde21ab920aa5dd548a31d28/LICENSE)。
+
+## PNG 解码依赖
+
+日期为 2026-11-09。`advhd-image` 使用 `png` 解码静态 PNG，并复用其依赖树中的 `flate2` 验证完整的 IDAT zlib 流。版本与校验值见工作区 [Cargo.lock](../Cargo.lock)。下列许可证表达式取自已锁定发布包的 Cargo manifest，许可证文件也随发布包提供。
 
 ## 参与构建的依赖
 

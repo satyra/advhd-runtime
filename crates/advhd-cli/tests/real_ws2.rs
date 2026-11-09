@@ -1,0 +1,183 @@
+use std::{
+    collections::BTreeMap,
+    env,
+    fmt::Write as _,
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
+use advhd_archive::{PayloadTransform, WillV2Archive};
+use advhd_script::{DecodeErrorKind, Decoder, Profile};
+
+const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[derive(Default)]
+struct Counts {
+    archives: usize,
+    scripts: usize,
+    completed: usize,
+    partial: usize,
+    unknown: usize,
+    truncated: usize,
+    unterminated: usize,
+    instructions: usize,
+    opcodes: BTreeMap<u8, usize>,
+}
+
+impl std::fmt::Display for Counts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "archives={} scripts={} completed={} partial={} unknown={} truncated={} unterminated={} instructions={}",
+            self.archives, self.scripts, self.completed, self.partial, self.unknown,
+            self.truncated, self.unterminated, self.instructions)
+    }
+}
+
+fn archive_paths(directory: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for item in fs::read_dir(directory)? {
+        let item = item?;
+        let path = item.path();
+        if item.file_type()?.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("arc"))
+        {
+            paths.push(path);
+        }
+    }
+    paths.sort_unstable();
+    Ok(paths)
+}
+
+fn read_archive(path: &Path) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > MAX_ARCHIVE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("archive exceeds {MAX_ARCHIVE_BYTES} bytes"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(MAX_ARCHIVE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("archive exceeds {MAX_ARCHIVE_BYTES} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn is_ws2(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ws2"))
+}
+
+#[test]
+#[ignore = "requires game archives in ADVHD_SAMPLE_DIR"]
+fn decode_real_ws2_scripts_with_candidate_profile() {
+    let directory = PathBuf::from(env::var_os("ADVHD_SAMPLE_DIR").expect("set ADVHD_SAMPLE_DIR"));
+    let archives = archive_paths(&directory)
+        .unwrap_or_else(|error| panic!("cannot list sample ARC files: {error}"));
+    assert!(
+        !archives.is_empty(),
+        "ADVHD_SAMPLE_DIR has no ARC files <= 1 GiB"
+    );
+
+    let mut counts = Counts {
+        archives: archives.len(),
+        ..Counts::default()
+    };
+    let mut log = String::from(
+        "WS2 Rust structural scan: profile=DarthFly19Candidate transform=RotateRight2\n",
+    );
+    for path in &archives {
+        let archive_name = path.file_name().unwrap().to_string_lossy();
+        let bytes = read_archive(path).unwrap_or_else(|error| panic!("{archive_name:?}: {error}"));
+        let archive = WillV2Archive::parse(&bytes)
+            .unwrap_or_else(|error| panic!("{archive_name:?}: {error}"));
+        for (entry_index, entry) in archive.entries().iter().enumerate() {
+            if !is_ws2(entry.name()) {
+                continue;
+            }
+            counts.scripts += 1;
+            let payload = entry.payload(PayloadTransform::RotateRight2);
+            let byte_len = payload.len();
+            let mut decoder = Decoder::new(&payload, Profile::DarthFly19Candidate);
+            let mut instructions = 0;
+            let mut failure = None;
+            loop {
+                match decoder.next_instruction() {
+                    Ok(Some(instruction)) => {
+                        instructions += 1;
+                        counts.instructions += 1;
+                        *counts.opcodes.entry(instruction.opcode).or_default() += 1;
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            match failure {
+                None => {
+                    counts.completed += 1;
+                    writeln!(log, "script archive={archive_name:?} entry={entry_index} bytes={byte_len} instructions={instructions} status=complete").unwrap();
+                }
+                Some(error) => {
+                    counts.partial += 1;
+                    let kind = match error.kind {
+                        DecodeErrorKind::UnknownOpcode => {
+                            counts.unknown += 1;
+                            "unknown"
+                        }
+                        DecodeErrorKind::Truncated { .. } => {
+                            counts.truncated += 1;
+                            "truncated"
+                        }
+                        DecodeErrorKind::UnterminatedString { .. } => {
+                            counts.unterminated += 1;
+                            "unterminated"
+                        }
+                    };
+                    let context = error
+                        .context()
+                        .iter()
+                        .map(|byte| format!("{byte:02X}"))
+                        .collect::<String>();
+                    writeln!(log, "script archive={archive_name:?} entry={entry_index} profile=DarthFly19Candidate bytes={byte_len} instructions={instructions} status=partial kind={kind} pc=0x{:X} opcode={} context={context}", error.pc, error.opcode.map_or_else(|| "none".to_owned(), |opcode| format!("0x{opcode:02X}"))).unwrap();
+                }
+            }
+        }
+    }
+
+    let opcode_counts = counts
+        .opcodes
+        .iter()
+        .map(|(opcode, count)| format!("{opcode:02X}:{count}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let total = format!("TOTAL {counts} opcode_counts={opcode_counts}\n");
+    log.push_str(&total);
+    print!("{log}");
+    assert!(counts.scripts > 0, "no .ws2 entries found");
+    assert!(
+        counts.completed > 0,
+        "no scripts completed under the candidate profile"
+    );
+    assert_eq!(
+        counts.truncated, 0,
+        "truncated script layouts indicate a possible layout error; see log"
+    );
+    assert_eq!(
+        counts.unterminated, 0,
+        "unterminated strings indicate a possible layout error; see log"
+    );
+    let _ = io::stdout().flush();
+}

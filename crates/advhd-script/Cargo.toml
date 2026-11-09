@@ -1,0 +1,4 @@
+[package]
+name = "advhd-script"
+version.workspace = true
+edition.workspace = true

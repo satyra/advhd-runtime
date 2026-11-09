@@ -20,6 +20,7 @@ dependencies = [
  "advhd-core",
  "advhd-image",
  "advhd-resource",
+ "advhd-script",
 ]
 
 [[package]]
@@ -36,6 +37,10 @@ dependencies = [
 
 [[package]]
 name = "advhd-resource"
+version = "0.1.0"
+
+[[package]]
+name = "advhd-script"
 version = "0.1.0"
 
 [[package]]

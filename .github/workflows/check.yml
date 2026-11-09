@@ -38,4 +38,4 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
           rustup target add aarch64-linux-android --toolchain 1.99.1
       - name: Check library for Android
-        run: cargo +1.99.1 check --locked --target aarch64-linux-android --package advhd-archive --package advhd-image --package advhd-core --package advhd-resource --lib
+        run: cargo +1.99.1 check --locked --target aarch64-linux-android --package advhd-archive --package advhd-image --package advhd-core --package advhd-resource --package advhd-script --lib

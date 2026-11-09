@@ -1,0 +1,172 @@
+use advhd_script::{DecodeErrorKind, Decoder, Profile};
+
+fn decoder(bytes: &[u8]) -> Decoder<'_> {
+    Decoder::new(bytes, Profile::DarthFly19Candidate)
+}
+
+#[test]
+fn registered_opcodes_consume_the_sample_backed_operands() {
+    let bytes = [
+        0x04, b'a', 0,    // NUL terminated field
+        0x05, // no operands
+        0x0B, 1, 2, 3, // fixed 3 bytes
+        0x1E, b'b', 0, b'c', 0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 0x51,
+        b'd', 0, b'e', 0, 21, 22, 23, 24, 25, 26, 27, 0xFF, 28, 29, 30, 31, 32, 33, 34, 35,
+    ];
+    let expected = [
+        (0x04, 0, 3, &[b'a', 0][..]),
+        (0x05, 3, 4, &[][..]),
+        (0x0B, 4, 8, &[1, 2, 3][..]),
+        (
+            0x1E,
+            8,
+            30,
+            &[
+                b'b', 0, b'c', 0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+            ][..],
+        ),
+        (
+            0x51,
+            30,
+            42,
+            &[b'd', 0, b'e', 0, 21, 22, 23, 24, 25, 26, 27][..],
+        ),
+        (0xFF, 42, 51, &[28, 29, 30, 31, 32, 33, 34, 35][..]),
+    ];
+    let mut decoder = decoder(&bytes);
+    for (opcode, pc, next_pc, operands) in expected {
+        let instruction = decoder.next_instruction().unwrap().unwrap();
+        assert_eq!(instruction.opcode, opcode);
+        assert_eq!(instruction.pc, pc);
+        assert_eq!(instruction.next_pc, next_pc);
+        assert_eq!(instruction.operands, operands);
+        assert_eq!(decoder.position(), next_pc);
+    }
+    assert_eq!(decoder.next_instruction().unwrap(), None);
+    assert_eq!(decoder.position(), bytes.len());
+}
+
+#[test]
+fn empty_input_and_opcode_ff_follow_cursor_end_semantics() {
+    let mut empty = decoder(&[]);
+    assert_eq!(empty.next_instruction().unwrap(), None);
+    assert_eq!(empty.position(), 0);
+
+    let mut records = decoder(&[0xFF, 1, 2, 3, 4, 5, 6, 7, 8, 0x05]);
+    let instruction = records.next_instruction().unwrap().unwrap();
+    assert_eq!(
+        (instruction.opcode, instruction.pc, instruction.next_pc),
+        (0xFF, 0, 9)
+    );
+    assert_eq!(instruction.operands, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    let instruction = records.next_instruction().unwrap().unwrap();
+    assert_eq!(
+        (instruction.opcode, instruction.pc, instruction.next_pc),
+        (0x05, 9, 10)
+    );
+    assert_eq!(records.next_instruction().unwrap(), None);
+}
+
+#[test]
+fn empty_and_non_utf8_strings_are_kept_as_raw_bytes() {
+    let mut decoder = decoder(&[0x04, 0, 0x04, 0xFF, 0]);
+    let empty = decoder.next_instruction().unwrap().unwrap();
+    assert_eq!(empty.operands, &[0]);
+    let non_utf8 = decoder.next_instruction().unwrap().unwrap();
+    assert_eq!(non_utf8.operands, &[0xFF, 0]);
+    assert_eq!(decoder.next_instruction().unwrap(), None);
+}
+
+#[test]
+fn second_string_without_nul_reports_its_field_offset() {
+    let mut decoder = decoder(&[0x1E, b'a', 0, b'b']);
+    let error = decoder.next_instruction().unwrap_err();
+    assert_eq!(
+        error.kind,
+        DecodeErrorKind::UnterminatedString { offset: 3 }
+    );
+    assert_eq!(decoder.position(), 0);
+    assert_eq!(decoder.next_instruction(), Err(error));
+}
+
+#[test]
+fn every_short_fixed_tail_reports_the_full_field_width() {
+    for (opcode, prefix, width) in [
+        (0x1E, vec![0x1E, 0, 0], 17),
+        (0x51, vec![0x51, 0, 0], 7),
+        (0xFF, vec![0xFF], 8),
+    ] {
+        for remaining in 0..width {
+            let mut bytes = prefix.clone();
+            bytes.extend((0..remaining).map(|value| value as u8));
+            let field_offset = bytes.len() - remaining;
+            let mut decoder = decoder(&bytes);
+            let error = decoder.next_instruction().unwrap_err();
+            assert_eq!(error.opcode, Some(opcode));
+            assert_eq!(
+                error.kind,
+                DecodeErrorKind::Truncated {
+                    offset: field_offset,
+                    needed: width,
+                    remaining,
+                }
+            );
+            assert_eq!(decoder.position(), 0);
+        }
+    }
+}
+
+#[test]
+fn error_after_success_keeps_the_failed_record_pc() {
+    let mut decoder = decoder(&[0x05, 0x14, 0xAA]);
+    let instruction = decoder.next_instruction().unwrap().unwrap();
+    assert_eq!((instruction.pc, instruction.next_pc), (0, 1));
+    let error = decoder.next_instruction().unwrap_err();
+    assert_eq!(error.pc, 1);
+    assert_eq!(decoder.position(), 1);
+    assert_eq!(decoder.next_instruction(), Err(error));
+}
+
+#[test]
+fn unknown_opcode_is_sticky_and_keeps_bounded_context() {
+    let mut decoder = decoder(&[0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let error = decoder.next_instruction().unwrap_err();
+    assert_eq!(error.pc, 0);
+    assert_eq!(error.opcode, Some(0x14));
+    assert_eq!(error.kind, DecodeErrorKind::UnknownOpcode);
+    assert_eq!(error.context(), &[0x14, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(decoder.position(), 0);
+    assert_eq!(decoder.next_instruction(), Err(error));
+}
+
+#[test]
+fn fixed_width_truncation_is_sticky_without_advancing() {
+    let mut decoder = decoder(&[0x0B, 1, 2]);
+    let error = decoder.next_instruction().unwrap_err();
+    assert_eq!(error.pc, 0);
+    assert_eq!(error.opcode, Some(0x0B));
+    assert_eq!(
+        error.kind,
+        DecodeErrorKind::Truncated {
+            offset: 1,
+            needed: 3,
+            remaining: 2
+        }
+    );
+    assert_eq!(decoder.position(), 0);
+    assert_eq!(decoder.next_instruction(), Err(error));
+}
+
+#[test]
+fn unterminated_string_is_sticky_without_advancing() {
+    let mut decoder = decoder(&[0x04, b'x', b'y']);
+    let error = decoder.next_instruction().unwrap_err();
+    assert_eq!(error.pc, 0);
+    assert_eq!(error.opcode, Some(0x04));
+    assert_eq!(
+        error.kind,
+        DecodeErrorKind::UnterminatedString { offset: 1 }
+    );
+    assert_eq!(decoder.position(), 0);
+    assert_eq!(decoder.next_instruction(), Err(error));
+}

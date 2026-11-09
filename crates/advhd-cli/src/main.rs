@@ -12,6 +12,7 @@ use std::{
 use advhd_archive::WillV2Archive;
 use advhd_core::CandidateKind;
 use advhd_image::Pna;
+use advhd_script::{Decoder, Profile};
 
 use host::{read_input, scan_game_directory, MAX_DIRECTORY_ENTRIES, MAX_INPUT_BYTES};
 
@@ -30,6 +31,7 @@ fn main() -> ExitCode {
         (Some("inspect-arc"), Some(path), None) => (inspect_arc, path),
         (Some("inspect-pna"), Some(path), None) => (inspect_pna, path),
         (Some("inspect-game"), Some(path), None) => (inspect_game, path),
+        (Some("inspect-ws2-19-decoded"), Some(path), None) => (inspect_ws2_19_decoded, path),
         _ => {
             let _ = usage(&mut io::stderr().lock());
             return ExitCode::from(2);
@@ -62,12 +64,34 @@ fn report<E: std::fmt::Display>(result: Result<(), E>, path: Option<&Path>) -> E
 fn usage(output: &mut dyn Write) -> io::Result<()> {
     writeln!(
         output,
-        "Usage: advhd-cli <inspect-arc|inspect-pna|inspect-game> <path>\n\
+        "Usage: advhd-cli <inspect-arc|inspect-pna|inspect-game|inspect-ws2-19-decoded> <path>\n\
          inspect-arc   WillV2 ARC index and raw payload ranges\n\
          inspect-pna   PNAP records and raw payload ranges\n\
          inspect-game  Resource extension candidates in the immediate directory\n\
+         inspect-ws2-19-decoded  Structural scan of already restored WS2 bytes (DarthFly 1.9 candidate)\n\
          File size limit: {MAX_INPUT_BYTES} bytes. Directory entry limit: {MAX_DIRECTORY_ENTRIES}."
     )
+}
+
+fn inspect_ws2_19_decoded(path: &Path, output: &mut dyn Write) -> Result<(), Box<dyn Error>> {
+    let bytes = read_input(path)?;
+    let profile = Profile::DarthFly19Candidate;
+    writeln!(
+        output,
+        "WS2 structural scan (input already restored; profile=DarthFly19Candidate)"
+    )?;
+    let mut decoder = Decoder::new(&bytes, profile);
+    while let Some(instruction) = decoder.next_instruction()? {
+        writeln!(
+            output,
+            "pc=0x{:X} next=0x{:X} opcode=0x{:02X} operands={}",
+            instruction.pc,
+            instruction.next_pc,
+            instruction.opcode,
+            instruction.operands.len(),
+        )?;
+    }
+    Ok(())
 }
 
 fn inspect_arc(path: &Path, output: &mut dyn Write) -> Result<(), Box<dyn Error>> {
