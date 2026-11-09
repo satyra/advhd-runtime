@@ -122,9 +122,9 @@ fn raw_command_rejects_missing_footer() {
 
 #[test]
 fn raw_command_reports_unknown_without_profile_fallback() {
-    let mut raw = vec![0x01u8.rotate_left(2)];
+    let mut raw = vec![0x02u8.rotate_left(2)];
     raw.extend([0; 8]);
     let output = inspect_native(&raw);
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("opcode 0x01: unknown opcode"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("opcode 0x02: unknown opcode"));
 }

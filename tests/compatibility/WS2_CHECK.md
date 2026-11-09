@@ -12,7 +12,7 @@ CLI 命令 `inspect-ws2-19-decoded` 只扫描调用方已经还原的 WS2 字节
 cargo test -p advhd-script -p advhd-cli
 ```
 
-这会分别覆盖旧工具配置的 12 个、原程序候选配置的 14 个已登记 opcode 的字段边界、原始字节保留、截断与字符串终止错误、错误粘滞行为，以及 CLI 对未知 opcode 和截断输入的非零退出诊断。
+这会分别覆盖旧工具配置的 12 个、原程序候选配置的 16 个已登记 opcode 的字段边界、原始字节保留、截断与字符串终止错误、错误粘滞行为，以及 CLI 对未知 opcode 和截断输入的非零退出诊断。
 
 ## 外部样本检查
 
@@ -30,3 +30,6 @@ cargo test -p advhd-cli --test real_ws2 -- --ignored --nocapture *> 'D:\path\to\
 `inspect-ws2-19910-raw` 接收未还原的 WS2 payload。CLI 报告原始尾部的两个小端整数，随后只列正文指令边界，不打印操作数文本。不可将已经 ROR2 的输入传入此命令。
 
 本轮普通测试 63 项通过，5 项真实样本测试默认忽略；显式运行 `real_ws2` 的 3 项全部通过。旧配置 71/203 个扫描到 EOF；新配置 108/203 个扫描到正文 EOF，余下 95 个均在未知 opcode 处停止。详见[第六轮记录](../../docs/compatibility/otohime-ws2-round6.md)。这些计数不代表已验证的剧情执行或控制流。
+
+
+第七轮追加：原程序候选配置新增 `01`、`46`，普通测试增至 65 项通过，真实 WS2 三项检查通过；203 条 Rust 记录与独立探针一致，已读指令增至 1,370 条，完整扫描仍为 108。历史第六轮数据不覆盖本轮结果，详见[第七轮记录](../../docs/compatibility/otohime-ws2-round7.md)。
