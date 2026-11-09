@@ -5,12 +5,54 @@ fn decoder(bytes: &[u8]) -> Decoder<'_> {
 }
 
 #[test]
+fn two_strings_and_single_byte_layouts_preserve_boundaries() {
+    let mut reader = decoder(&[0x53, 0xFF, 0, 0, 0x64, 0x37, 0x05]);
+    let item = reader.next_instruction().unwrap().unwrap();
+    assert_eq!(
+        (item.pc, item.next_pc, item.operands),
+        (0, 4, &[0xFF, 0, 0][..])
+    );
+    let item = reader.next_instruction().unwrap().unwrap();
+    assert_eq!((item.pc, item.next_pc, item.operands), (4, 6, &[0x37][..]));
+    assert_eq!(reader.next_instruction().unwrap().unwrap().opcode, 0x05);
+    assert_eq!(reader.next_instruction().unwrap(), None);
+}
+
+#[test]
+fn third_round_layouts_reject_missing_fields_without_advancing() {
+    for (bytes, offset) in [
+        (&[0x53][..], 1),
+        (&[0x53, b'a'][..], 1),
+        (&[0x53, 0][..], 2),
+        (&[0x53, 0, b'b'][..], 2),
+    ] {
+        let mut reader = decoder(bytes);
+        let error = reader.next_instruction().unwrap_err();
+        assert_eq!(error.kind, DecodeErrorKind::UnterminatedString { offset });
+        assert_eq!(reader.position(), 0);
+        assert_eq!(reader.next_instruction(), Err(error));
+    }
+    let mut reader = decoder(&[0x64]);
+    let error = reader.next_instruction().unwrap_err();
+    assert_eq!(
+        error.kind,
+        DecodeErrorKind::Truncated {
+            offset: 1,
+            needed: 1,
+            remaining: 0
+        }
+    );
+    assert_eq!(reader.position(), 0);
+    assert_eq!(reader.next_instruction(), Err(error));
+}
+
+#[test]
 fn added_layouts_preserve_operands_and_stop_at_the_next_unknown() {
     assert_eq!(
         Profile::DarthFly19Candidate
             .supported_opcodes()
             .collect::<Vec<_>>(),
-        [0x04, 0x05, 0x0B, 0x16, 0x1E, 0x38, 0x51, 0xFF]
+        [0x04, 0x05, 0x0B, 0x16, 0x1E, 0x38, 0x51, 0x53, 0x64, 0xFF]
     );
     let mut reader = decoder(&[0x16, 0xFF, 0x80, 0x38, 0xFE, 0, 0x53, 0x01, 2]);
     let first = reader.next_instruction().unwrap().unwrap();

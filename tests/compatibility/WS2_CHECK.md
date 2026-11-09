@@ -10,7 +10,7 @@ CLI 命令 `inspect-ws2-19-decoded` 只扫描调用方已经还原的 WS2 字节
 cargo test -p advhd-script -p advhd-cli
 ```
 
-这会覆盖 8 个已登记 opcode 的字段边界、原始字节保留、截断与字符串终止错误、错误粘滞行为，以及 CLI 对未知 opcode 和截断输入的非零退出诊断。
+这会覆盖 10 个已登记 opcode 的字段边界、原始字节保留、截断与字符串终止错误、错误粘滞行为，以及 CLI 对未知 opcode 和截断输入的非零退出诊断。
 
 ## 外部样本检查
 
