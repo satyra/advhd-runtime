@@ -11,7 +11,6 @@ import android.graphics.Bitmap
 import android.widget.ImageView
 import android.widget.FrameLayout
 import android.view.Gravity
-import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -33,7 +32,37 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var subtitle: TextView
     private lateinit var background: ImageView
+    private lateinit var saveButton: Button
+    private lateinit var loadButton: Button
     private var waitId: Long? = null
+    private var currentPc: Int? = null
+    private var restorePc: Int? = null
+    private val saves by lazy { getSharedPreferences("opening_checkpoint_v1", MODE_PRIVATE) }
+
+    private fun sampleIdentity(): String =
+        listOf("AdvHD.cmv", "Chip1.arc", "Chip2.arc", "Chip3.arc", "Chip4.arc",
+            "Chip7.arc", "Rio.arc", "Bgm.arc", "Se.arc").joinToString(":") {
+            val file = File(gameRoot, it)
+            "${file.length()}@${file.lastModified()}"
+        }
+
+    private fun startOpening(target: Int? = null) {
+        handler.removeCallbacks(poll)
+        nativeStop()
+        releaseMusic()
+        running = false
+        waitId = null
+        currentPc = null
+        restorePc = target
+        subtitle.isClickable = false
+        saveButton.isEnabled = false
+        background.setImageDrawable(null)
+        subtitle.text = ""
+        nativeStart(gameRoot.absolutePath)
+        running = true
+        status.text = if (target == null) "正在开始游戏…" else "正在恢复存档…"
+        handler.post(poll)
+    }
     private var running = false
     private lateinit var gameRoot: File
     private var music: MediaPlayer? = null
@@ -80,6 +109,16 @@ class MainActivity : Activity() {
                         "B" -> playMusic(event)
                         "T" -> {
                             val fields = event.split('\t', limit = 5)
+                            val pc = fields[2].toInt()
+                            val target = restorePc
+                            if (target != null && pc != target) {
+                                check(pc < target && fields[3].toBooleanStrict()) { "存档位置与当前脚本不匹配" }
+                                nativeAdvance(fields[1].toLong())
+                                handler.postDelayed(this, 50)
+                                return
+                            }
+                            restorePc = null
+                            currentPc = pc
                             val pixels = nativeTakeFrame()
                             val image = Bitmap.createBitmap(pixels, 2, pixels[0], pixels[0], pixels[1], Bitmap.Config.ARGB_8888)
                             background.setImageBitmap(image)
@@ -88,6 +127,7 @@ class MainActivity : Activity() {
                             status.text = "真实脚本 · PC ${fields[2]} · " +
                                 if (waitId != null) "点击字幕继续" else "第十六句已显示"
                             subtitle.isClickable = waitId != null
+                            saveButton.isEnabled = true
                         }
                         "D", "E" -> {
                             if (event.startsWith("E")) releaseMusic()
@@ -100,7 +140,8 @@ class MainActivity : Activity() {
                     }
                 }
             } catch (e: Exception) {
-                status.text = "验证失败：${e.message}"
+                status.text = "运行失败：${e.message}"
+                saveButton.isEnabled = false
                 running = false
                 waitId = null
                 subtitle.isClickable = false
@@ -118,11 +159,41 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.rgb(22, 26, 35))
         }
         status = TextView(this).apply {
-            text = "AdvHD 场景调试 · 真实图层静态帧与字幕\nBGM 播放 · 静态场景验证"
+            text = "AdvHD · 开场"
             setTextColor(Color.LTGRAY)
             textSize = 16f
         }
-        val start = Button(this).apply { text = "运行开场验证" }
+        gameRoot = File(requireNotNull(getExternalFilesDir(null)), "game")
+        val start = Button(this).apply { text = "开始游戏" }
+        val next = Button(this).apply {
+            text = "继续剧情"
+            setOnClickListener { if (waitId != null) subtitle.performClick() }
+        }
+        saveButton = Button(this).apply {
+            text = "存档"
+            isEnabled = false
+            setOnClickListener {
+                val pc = currentPc ?: return@setOnClickListener
+                val saved = saves.edit().putInt("pc", pc).putString("sample", sampleIdentity()).commit()
+                if (saved) loadButton.isEnabled = true
+                status.text = if (saved) "已存档 · PC $pc" else "写入存档失败"
+            }
+        }
+        loadButton = Button(this).apply {
+            text = "读档"
+            isEnabled = saves.contains("pc")
+            setOnClickListener {
+                if (saves.getString("sample", null) != sampleIdentity()) {
+                    status.text = "游戏资源与存档记录不匹配"
+                    return@setOnClickListener
+                }
+                try {
+                    startOpening(saves.getInt("pc", 0))
+                } catch (e: IllegalStateException) {
+                    status.text = "读档失败：${e.message}"
+                }
+            }
+        }
         subtitle = TextView(this).apply {
             textSize = 24f
             setTextColor(Color.WHITE)
@@ -134,6 +205,7 @@ class MainActivity : Activity() {
                 val id = waitId ?: return@setOnClickListener
                 waitId = null
                 isClickable = false
+                saveButton.isEnabled = false
                 try {
                     nativeAdvance(id)
                     status.text = "正在执行下一句…"
@@ -147,16 +219,18 @@ class MainActivity : Activity() {
         }
         start.setOnClickListener {
             try {
-                gameRoot = File(requireNotNull(getExternalFilesDir(null)), "game")
-                nativeStart(gameRoot.absolutePath)
-                running = true
-                start.visibility = View.GONE
-                status.text = "Rust 正在从 PC0 执行真实开场…"
-                handler.post(poll)
-            } catch (e: Exception) { status.text = e.message }
+                startOpening()
+            } catch (e: IllegalStateException) {
+                status.text = "开始失败：${e.message}"
+            }
         }
         layout.addView(status, LinearLayout.LayoutParams(-1, -2))
-        layout.addView(start, LinearLayout.LayoutParams(-1, -2))
+        val menu = LinearLayout(this).apply {
+            for (button in listOf(start, next, saveButton, loadButton)) {
+                addView(button, LinearLayout.LayoutParams(0, -2, 1f))
+            }
+        }
+        layout.addView(menu, LinearLayout.LayoutParams(-1, -2))
         val scene = FrameLayout(this)
         background = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
