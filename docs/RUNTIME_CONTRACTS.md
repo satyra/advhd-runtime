@@ -27,3 +27,8 @@ CLI 的 `inspect-arc` 明确调用 `WillV2Archive::parse`，`inspect-pna` 明确
 ## 验证层级
 
 宿主单元测试验证接口行为；Android ARM64 `cargo check` 仅验证目标类型检查，不生成 APK、不链接 NDK，也不证明真机可运行。真正的宿主阶段需选定 NDK/API、完成链接、设备生命周期与真实游戏验证。参见 [Rust Android 目标说明](https://doc.rust-lang.org/rustc/platform-support/android.html)。
+
+
+## 2026-11-10 首个执行子集
+
+已新增平台无关 `advhd-vm`，以真实样本单步测试为首个消费者。它借用已解码程序，由调用方显式提供标志初始状态和入口 PC，支持范围严格限定于[控制 VM 规格](WS2_CONTROL_VM.md)。不存在自动游戏版本推断、未知指令跳过、隐式标志容量或 Android API 依赖。该增量不替代上文尚待实现的设备事件、存档和完整运行时约定。

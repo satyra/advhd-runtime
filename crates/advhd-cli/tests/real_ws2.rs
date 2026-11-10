@@ -272,3 +272,103 @@ fn audit_real_ws2_direct_transfers() {
     assert!(transfers > 0);
     println!("FLOW scripts={scripts} transfers={transfers} all_targets_at_instruction_starts=true");
 }
+
+#[test]
+#[ignore = "requires native-profile archives; isolated steps with injected flag state, not gameplay"]
+fn step_real_ws2_control_subset() {
+    use advhd_vm::{NativeControlVm, NativeProgram, VmError};
+    let directory = PathBuf::from(env::var_os("ADVHD_SAMPLE_DIR").expect("set ADVHD_SAMPLE_DIR"));
+    let (mut scripts, mut writes, mut jumps, mut conditions, mut unsupported_conditions) =
+        (0, 0, 0, 0, 0);
+    for path in archive_paths(&directory).unwrap() {
+        let bytes = read_archive(&path).unwrap();
+        let archive = WillV2Archive::parse(&bytes).unwrap();
+        for entry in archive.entries() {
+            if !is_ws2(entry.name()) {
+                continue;
+            }
+            let envelope = Footer8Envelope::split_raw(entry.raw_payload()).unwrap();
+            let body: Vec<u8> = envelope
+                .encoded_body
+                .iter()
+                .map(|b| b.rotate_right(2))
+                .collect();
+            let program = NativeProgram::decode(&body, 1_000_000).unwrap();
+            let mut decoder = Decoder::new(&body, Profile::AdvHd19910Candidate);
+            scripts += 1;
+            while let Some(i) = decoder.next_instruction().unwrap() {
+                match i.opcode {
+                    0x02 | 0x06 => {
+                        let mut vm = NativeControlVm::new(&program, vec![], i.pc).unwrap();
+                        vm.step().unwrap();
+                        assert_eq!(
+                            vm.pc(),
+                            u32::from_le_bytes(i.operands[..4].try_into().unwrap()) as usize
+                        );
+                        jumps += 1;
+                    }
+                    0x0B => {
+                        let index = i16::from_le_bytes(i.operands[..2].try_into().unwrap());
+                        assert!(index >= 0);
+                        let mut vm =
+                            NativeControlVm::new(&program, vec![true; index as usize + 2], i.pc)
+                                .unwrap();
+                        vm.step().unwrap();
+                        assert_eq!(vm.flags()[index as usize], i.operands[2] != 0);
+                        assert!(vm.flags()[index as usize + 1]);
+                        assert_eq!(vm.pc(), i.next_pc);
+                        writes += 1;
+                    }
+                    0x01 => {
+                        let config = i.operands[0];
+                        if config > 5 {
+                            let mut vm = NativeControlVm::new(&program, vec![], i.pc).unwrap();
+                            assert_eq!(
+                                vm.step().unwrap_err(),
+                                VmError::UnsupportedCondition { pc: i.pc, config }
+                            );
+                            assert_eq!(vm.pc(), i.pc);
+                            unsupported_conditions += 1;
+                            continue;
+                        }
+                        let index = i16::from_le_bytes(i.operands[1..3].try_into().unwrap());
+                        assert!(index >= 0);
+                        let rhs = f32::from_le_bytes(i.operands[3..7].try_into().unwrap()) != 0.0;
+                        let primary = u32::from_le_bytes(i.operands[7..11].try_into().unwrap());
+                        let fallback = u32::from_le_bytes(i.operands[11..15].try_into().unwrap());
+                        for left in [false, true] {
+                            let expected = match config {
+                                0 => left >= rhs,
+                                1 => left <= rhs,
+                                2 => left == rhs,
+                                3 => left != rhs,
+                                4 => left & !rhs,
+                                5 => !left & rhs,
+                                _ => unreachable!(),
+                            };
+                            let mut vm = NativeControlVm::new(
+                                &program,
+                                vec![left; index as usize + 1],
+                                i.pc,
+                            )
+                            .unwrap();
+                            vm.step().unwrap();
+                            assert_eq!(
+                                vm.pc(),
+                                if expected {
+                                    i.next_pc
+                                } else {
+                                    (if primary != 0 { primary } else { fallback }) as usize
+                                }
+                            );
+                            conditions += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(scripts > 0 && writes > 0 && jumps > 0 && conditions > 0);
+    println!("CONTROL scripts={scripts} flag_writes={writes} direct_jumps={jumps} flag_condition_steps={conditions} unsupported_condition_records={unsupported_conditions}");
+}

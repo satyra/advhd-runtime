@@ -1,0 +1,7 @@
+[package]
+name = "advhd-vm"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+advhd-script = { path = "../advhd-script" }

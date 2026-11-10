@@ -1,6 +1,6 @@
 # WS2 结构扫描复现
 
-本文件的工具 profile 扫描不等于原程序布局验证。另有同文件 ignored test `inspect_real_ws2_raw_footer_boundaries`：使用未变换的 payload 分割末尾 8 字节，统计正文长度、正文末字节 ROR2 后为 FF 的数量和非零原始尾部数量，不执行脚本。另有 `decode_real_ws2_native_body` 使用 `AdvHd19910Candidate`，仅还原去掉尾部后的正文。另有直接转移审计测试 `audit_real_ws2_direct_transfers`。下列命令现在会运行这四项测试；历史输出应按各自 profile 与日期区分。
+本文件的工具 profile 扫描不等于原程序布局验证。另有同文件 ignored test `inspect_real_ws2_raw_footer_boundaries`：使用未变换的 payload 分割末尾 8 字节，统计正文长度、正文末字节 ROR2 后为 FF 的数量和非零原始尾部数量，不执行脚本。另有 `decode_real_ws2_native_body` 使用 `AdvHd19910Candidate`，仅还原去掉尾部后的正文。另有直接转移审计测试 `audit_real_ws2_direct_transfers`。新增 `step_real_ws2_control_subset` 后，下列命令现在会运行五项测试；历史输出应按各自 profile 与日期区分。
 
 CLI 命令 `inspect-ws2-19-decoded` 只扫描调用方已经还原的 WS2 字节，不做 ROR2 解旋，也不判断脚本是否可运行。
 
@@ -52,3 +52,10 @@ cargo test -p advhd-cli --test real_ws2 -- --ignored --nocapture *> 'D:\path\to\
 `audit_real_ws2_direct_transfers` 完整解码样本后检查顶层 `01/02/06` 的候选目标均处于记录起点；这是当前样本的严格回归条件，不是所有格式的普遍有效性规则。当前样本 203 个脚本、3,474 个目标全部通过。其余三个真实扫描测试结果保持不变。
 
 当前普通测试 81 项通过、6 项默认忽略。CLI `inspect-ws2-19910-flow-raw` 对位置异常仍正常输出分类，遇到格式错误或索引预算超限才失败；没有执行循环，回跳到 0 不会挂起检查。详见[第十轮报告](../../docs/compatibility/otohime-ws2-round10.md)。
+
+
+## 第十一轮控制子集单步
+
+普通测试合计 88 项通过，7 项默认忽略；`real_ws2` 五项显式运行全部通过。新增单步测试使用原始脚本记录和人为注入的标志状态：5,636 条写入、1,335 条跳转、1,330 条条件各测试两个左值（2,660 次），809 条不支持配置显式拒绝。不是从游戏入口连续运行，不表示这些注入状态在剧情中可达。
+
+独立原程序片段模拟执行覆盖 2,112 个比较案例和 384 个标志写入案例；该研究工具不属于 Cargo 或 Android 依赖。见[第十一轮报告](../../docs/compatibility/otohime-ws2-round11.md)。

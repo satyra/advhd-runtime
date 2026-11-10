@@ -32,13 +32,14 @@ cargo run -p advhd-cli -- inspect-ws2-19910-flow-raw path/to/raw.ws2
 - `advhd-image` 提供 `Pna::parse`。记录借用完整的 40 字节元数据和原始 payload。容器还保留未知头部字节和最后一条 payload 之后的尾随字节。
 - `advhd-image::decode_png_rgba8` 提供带预算的静态 PNG 原始 RGBA8 解码；不做颜色管理或 PNA alpha 语义转换。16 位 PNG/APNG 显式拒绝。规格见 [PNG 解码](docs/PNG_DECODE_SPEC.md)。
 - `decode_embedded_png_rgba8` 同时返回 IEND 后的原始尾随切片，供存在尾随数据的 ARC 图像条目使用；严格单图入口仍拒绝尾随。尾随字节语义未知，不自动丢弃。
+- `advhd-vm` 提供实验性的 `NativeProgram` / `NativeControlVm`：仅支持 `02/06` 直接跳转、`0B` 标志写入和 `01` 配置 0..5 的标志对常量比较。初始标志状态由调用方提供，其余指令明确停止；不是游戏播放器，见[控制 VM 规格](docs/WS2_CONTROL_VM.md)。
 - `advhd-core` 只提供平台无关的资源扩展名分类；本机目录扫描已移至 CLI 的 `host` 模块。
 - `advhd-resource` 提供资源源、随机读取及有界整文件读取接口。CLI 通过本机文件适配调用，核心接口不使用路径或 Android URI。ARC/PNA 的字节切片解析 API 保持不变。
 - `advhd-script` 提供候选 profile 下的 WS2 字节结构解码，返回借用的原始操作数与 PC，保留未知字段，不执行变量/控制流。支持范围见 [WS2 解码规格](docs/WS2_DECODE_SPEC.md)与[当前样本布局全集](docs/WS2_NATIVE_LAYOUTS.md)。
 
-本增量的实现范围是资源索引、原始字节访问、静态 PNG 像素解码和分版本候选 WS2 指令的结构读取（旧工具配置十二种、原程序配置 74 种）。旧 Will ARC、PSP 解压、PNA 演出/alpha 语义、音频、完整 WS2 解码、WS2/Lua 执行、图形渲染、Android 与存档属于后续阶段。
+本增量的实现范围是资源索引、原始字节访问、静态 PNG 像素解码和分版本候选 WS2 指令的结构读取（旧工具配置十二种、原程序配置 74 种）。旧 Will ARC、PSP 解压、PNA 演出/alpha 语义、音频、其他版本的完整 WS2 解码、完整 WS2 执行、Lua 执行、图形渲染、Android 与存档属于后续阶段。
 
-当前样本的 203 个 WS2 已全部扫描到正文 EOF，共 348,526 条结构记录，覆盖 74 个 opcode；其中只有 141 个不同正文。逐条边界与独立探针一致。这仅消除了当前样本的已知结构解码阻塞，尚未实现剧情执行。见[集中推进报告](docs/compatibility/otohime-ws2-round9.md)。
+当前样本的 203 个 WS2 已全部扫描到正文 EOF，共 348,526 条结构记录，覆盖 74 个 opcode；其中只有 141 个不同正文。逐条边界与独立探针一致。这仅消除了当前样本的已知结构解码阻塞，仅有受限控制指令单步执行，尚未实现完整剧情执行。见[集中推进报告](docs/compatibility/otohime-ws2-round9.md)。
 
 ## 验证
 

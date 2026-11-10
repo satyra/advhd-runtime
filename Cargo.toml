@@ -6,6 +6,7 @@ members = [
     "crates/advhd-image",
     "crates/advhd-resource",
     "crates/advhd-script",
+    "crates/advhd-vm",
 ]
 resolver = "2"
 

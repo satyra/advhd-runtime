@@ -21,6 +21,7 @@ dependencies = [
  "advhd-image",
  "advhd-resource",
  "advhd-script",
+ "advhd-vm",
 ]
 
 [[package]]
@@ -42,6 +43,13 @@ version = "0.1.0"
 [[package]]
 name = "advhd-script"
 version = "0.1.0"
+
+[[package]]
+name = "advhd-vm"
+version = "0.1.0"
+dependencies = [
+ "advhd-script",
+]
 
 [[package]]
 name = "bitflags"
