@@ -1,7 +1,9 @@
 //! Experimental native-profile control subset. Unsupported effects always stop.
 use advhd_script::{DecodeError, Decoder, Instruction, Profile};
 
+mod clear_layer;
 mod coverage;
+pub use clear_layer::clear_layer_cancels_event;
 mod transition_clock;
 pub use transition_clock::{TransitionClock, TransitionClockPhase};
 mod scene_capture;

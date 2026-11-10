@@ -1,5 +1,9 @@
 # WS2 推进阻塞清单
 
+第十九轮增量：37 的精确同名事件过滤已通过原 x86 函数的 1,024 个事件观察比对；
+场景对象销毁仍未接入，VM 仍停在 PC=5 / 37。33 已确认调用
+`getGraphicsArcFileName`，尚无执行支持。见 [第十九轮](compatibility/otohime-ws2-round19.md)。
+
 最新增量：第十八轮为 64 00 接入 SceneCaptureHost 等待与恢复，其他模式仍停止；注入捕获完成事件后的开场下一阻塞为 PC=5 / 37，实际 Renderer 尚未实现。详见 [第十八轮](compatibility/otohime-ws2-round18.md)。下文数量和 PC=3 记录保留为 ef29079/05377ce 阶段的历史基线。
 
 2026-11-10，执行能力基线 ef29079，限定 AdvHd19910Candidate。目标是逐步消除真实脚本的运行阻塞；本清单不表示这些功能已实现。
