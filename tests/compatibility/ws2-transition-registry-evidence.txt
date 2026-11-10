@@ -1,0 +1,10 @@
+# Original 1.9.9.10 live title scene; PID 54760 on 2026-11-10.
+# scene base + B0 + index*4; constructor EDI is scene+24.
+0 005160c0
+22 005196f0
+33 0051c790
+34 0051c900
+38 0051cdb0
+91 00000000
+92 00000000
+93 00000000

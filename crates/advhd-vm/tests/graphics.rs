@@ -310,3 +310,101 @@ fn direct_vectors_match_original_native_memory_bits() {
         assert_eq!(bits, &values[5..]);
     }
 }
+
+#[test]
+fn read_vectors_match_native_bits_and_ordered_alias_writes() {
+    for line in
+        include_str!("../../../tests/compatibility/ws2-graphics-read-vector-evidence.txt").lines()
+    {
+        let v: Vec<u32> = line
+            .split_whitespace()
+            .map(|x| x.parse().unwrap())
+            .collect();
+        let mut bytes = b"\x45a\0".to_vec();
+        bytes.extend_from_slice(&(v[0] as u16).to_le_bytes());
+        for bits in &v[4..8] {
+            bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+        let p = NativeProgram::decode(&bytes, 10).unwrap();
+        let mut vm = NativeScriptVm::new(
+            NativeControlVm::with_numbers(&p, vec![], vec![99.0; 8], 0).unwrap(),
+            2,
+        );
+        let mut host = Host::default();
+        let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+        let mut vectors = [[0.0; 3]; 3];
+        vectors[v[0] as usize] = [
+            f32::from_bits(v[1]),
+            f32::from_bits(v[2]),
+            f32::from_bits(v[3]),
+        ];
+        assert!(scene
+            .insert_layer(
+                wide(b"a"),
+                SceneLayer {
+                    associated_name: vec![],
+                    payload: StandardGraphic {
+                        identity: identity(b"image"),
+                        enabled: true,
+                        option: 0,
+                        association_mode: 0,
+                        vectors,
+                        payload: Resource(0, host.dropped.clone()),
+                    }
+                }
+            )
+            .is_ok());
+        scene.take_dirty();
+        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+            .unwrap();
+        assert_eq!(
+            vm.control()
+                .numbers()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            v[8..]
+        );
+        assert_eq!(vm.control().pc(), bytes.len());
+        assert_eq!(host.loads, 0);
+        assert!(!scene.take_dirty()); // no layer mutation; native global redraw flag is separate
+    }
+}
+
+#[test]
+fn read_vector_validates_unused_destination_even_when_layer_missing() {
+    for fourth in [8.0f32, -1.0, f32::NAN, f32::INFINITY] {
+        let mut bytes = b"\x45absent\0\x00\x00".to_vec();
+        for value in [1.0f32, 2.0, 3.0, fourth] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let p = NativeProgram::decode(&bytes, 10).unwrap();
+        let mut vm = NativeScriptVm::new(
+            NativeControlVm::with_numbers(&p, vec![], vec![99.0; 8], 0).unwrap(),
+            2,
+        );
+        let mut host = Host::default();
+        let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+        assert!(matches!(
+            vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None),
+            Err(GraphicsStepError::Session(SessionError::Control(_)))
+        ));
+        assert_eq!(vm.control().pc(), 0);
+        assert_eq!(vm.control().numbers(), [99.0; 8]);
+    }
+    let mut bytes = b"\x45absent\0\xff\xff".to_vec();
+    for value in [1.0f32, 2.0, 3.0, 4.0] {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let p = NativeProgram::decode(&bytes, 10).unwrap();
+    let mut vm = NativeScriptVm::new(
+        NativeControlVm::with_numbers(&p, vec![], vec![99.0; 8], 0).unwrap(),
+        2,
+    );
+    let mut host = Host::default();
+    let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    assert_eq!(vm.control().pc(), bytes.len());
+    assert_eq!(vm.control().numbers(), [99.0; 8]);
+}

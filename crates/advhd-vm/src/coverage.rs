@@ -63,7 +63,7 @@ impl NativeProgram<'_> {
                 }
                 0x33 => StandardGraphicsHost,
                 0x3f => SingleLayerOrderScene,
-                0x46 => {
+                0x45 | 0x46 => {
                     let start = instruction.operands.iter().position(|&b| b == 0).unwrap() + 1;
                     let property = u16::from_le_bytes(
                         instruction.operands[start..start + 2].try_into().unwrap(),

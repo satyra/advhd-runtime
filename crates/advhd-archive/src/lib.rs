@@ -4,6 +4,50 @@ mod parse;
 
 use std::{borrow::Cow, error::Error, fmt};
 
+/// Index-only view for random-access hosts. `bytes` must include the header and
+/// complete index; payload ranges are checked against the actual source length.
+/// Parsing does not read or allocate the potentially large payload area.
+#[derive(Debug)]
+pub struct WillV2Index<'a> {
+    data_offset: usize,
+    entries: Vec<ArcIndexEntry<'a>>,
+}
+
+impl<'a> WillV2Index<'a> {
+    pub fn parse(bytes: &'a [u8], source_length: u64) -> Result<Self, ArcError> {
+        parse::parse_index(bytes, source_length)
+    }
+    pub fn data_offset(&self) -> usize {
+        self.data_offset
+    }
+    pub fn entries(&self) -> &[ArcIndexEntry<'a>] {
+        &self.entries
+    }
+}
+
+#[derive(Debug)]
+pub struct ArcIndexEntry<'a> {
+    name: String,
+    raw_name: &'a [u8],
+    payload_offset: usize,
+    payload_size: usize,
+}
+
+impl ArcIndexEntry<'_> {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn raw_name(&self) -> &[u8] {
+        self.raw_name
+    }
+    pub fn payload_offset(&self) -> usize {
+        self.payload_offset
+    }
+    pub fn payload_size(&self) -> usize {
+        self.payload_size
+    }
+}
+
 #[derive(Debug)]
 pub struct WillV2Archive<'a> {
     data_offset: usize,

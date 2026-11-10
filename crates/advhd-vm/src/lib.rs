@@ -235,6 +235,10 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
     }
 
     fn indirect_number(&self, value: f32) -> Result<f32, VmError> {
+        Ok(self.numbers[self.float_number_index(value)?])
+    }
+
+    fn float_number_index(&self, value: f32) -> Result<usize, VmError> {
         // CVTTSS2SI is not Rust's saturating float-to-int cast.
         if !(-2147483648.0..2147483648.0).contains(&value) {
             return Err(VmError::InvalidIndirectNumberIndex {
@@ -250,7 +254,7 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
                 count: self.numbers.len(),
             });
         }
-        Ok(self.numbers[index as usize])
+        Ok(index as usize)
     }
 
     fn indirect_flag(&self, value: f32) -> Result<bool, VmError> {

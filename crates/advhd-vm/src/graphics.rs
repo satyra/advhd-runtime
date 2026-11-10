@@ -84,6 +84,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 .step_with_scene(scene, resolve_script)
                 .map_err(GraphicsStepError::Session);
         }
+        if self.location().opcode == Some(0x45) {
+            return self.get_graphic_vector(scene, host);
+        }
         if self.location().opcode == Some(0x46) {
             return self.set_graphic_vector(scene, host);
         }
@@ -179,6 +182,55 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             from,
             to: instruction.next_pc,
             opcode: 0x33,
+        }))
+    }
+
+    /// 0x45 validates all four float-encoded destination indices first. For
+    /// properties 0..2 only three variables are written, in operand order.
+    fn get_graphic_vector<H: GraphicsHost, E>(
+        &mut self,
+        scene: &SceneState<StandardGraphic<H::Payload>, E>,
+        host: &mut H,
+    ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
+        let from = self.control.pc;
+        let index = self
+            .control
+            .program
+            .index(from)
+            .map_err(|e| GraphicsStepError::Session(SessionError::Control(e)))?;
+        let instruction = self.control.program.instructions[index];
+        let name_end = instruction.operands.iter().position(|&b| b == 0).unwrap();
+        let name = host
+            .decode_layer_name(&instruction.operands[..name_end])
+            .map_err(GraphicsStepError::Host)?;
+        let args = &instruction.operands[name_end + 1..];
+        let property = u16::from_le_bytes(args[..2].try_into().unwrap());
+        let mut destinations = [0; 4];
+        for (i, destination) in destinations.iter_mut().enumerate() {
+            let value = f32::from_le_bytes(args[2 + i * 4..6 + i * 4].try_into().unwrap());
+            *destination = self
+                .control
+                .float_number_index(value)
+                .map_err(|e| GraphicsStepError::Session(SessionError::Control(e)))?;
+        }
+        if let Some(layer) = scene.layers.get(&name) {
+            if property > 2 {
+                return Err(GraphicsStepError::Session(
+                    SessionError::UnsupportedLayerProperty { pc: from, property },
+                ));
+            }
+            for (&destination, &value) in destinations[..3]
+                .iter()
+                .zip(&layer.payload.vectors[usize::from(property)])
+            {
+                self.control.numbers[destination] = value;
+            }
+        }
+        self.control.pc = instruction.next_pc;
+        Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+            from,
+            to: instruction.next_pc,
+            opcode: 0x45,
         }))
     }
 

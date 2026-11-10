@@ -780,15 +780,39 @@ fn decode_real_opening_graphics_resource() {
 #[test]
 #[ignore = "requires explicit script, Lua-resolved graphics, and call archives; CPU-only graphics host"]
 fn execute_real_opening_standard_layer() {
+    opening_state_trace(false, false);
+}
+
+#[test]
+#[ignore = "real scripts and pixels, explicit prepared-state host fixture; no renderer or native prefetch"]
+fn execute_real_opening_through_transition_and_timer() {
+    opening_state_trace(true, false);
+}
+
+#[test]
+#[ignore = "requires Lua-resolved next graphics archive; prepared-state fixture without rendering"]
+fn execute_real_opening_next_layer() {
+    opening_state_trace(true, true);
+}
+
+fn opening_state_trace(include_transition: bool, include_next_layer: bool) {
     use advhd_script::native_graphics::GraphicsLoadParameters;
     use advhd_vm::*;
+    use std::rc::Rc;
     struct Host<'a> {
         archive: WillV2Archive<'a>,
         archive_name: Vec<u16>,
         notices: Vec<bool>,
+        cached_images: BTreeMap<Vec<u16>, Rc<advhd_image::DecodedImage>>,
+        scene_snapshot: Vec<GraphicIdentity>,
+        injected_capture: bool,
+        selected_effect: Option<(u16, u8)>,
+        special_resets: usize,
+        next_archive: Option<PathBuf>,
+        next_resource: Vec<u8>,
     }
     impl GraphicsHost for Host<'_> {
-        type Payload = advhd_image::DecodedImage;
+        type Payload = Rc<advhd_image::DecodedImage>;
         type Error = String;
         fn decode_layer_name(&mut self, name: &[u8]) -> Result<Vec<u16>, String> {
             if !name.is_ascii() {
@@ -797,10 +821,22 @@ fn execute_real_opening_standard_layer() {
             Ok(name.iter().map(|&b| u16::from(b)).collect())
         }
         fn resolve(&mut self, p: GraphicsLoadParameters<'_>) -> Result<ResolvedGraphic, String> {
+            let archive_name = if p.resource_name == self.next_resource {
+                self.next_archive
+                    .as_ref()
+                    .ok_or("next archive is not configured")?
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .collect()
+            } else {
+                self.archive_name.clone()
+            };
             Ok(ResolvedGraphic {
                 layer_name: self.decode_layer_name(p.layer_name)?,
                 identity: GraphicIdentity {
-                    archive: self.archive_name.clone(),
+                    archive: archive_name,
                     resource: self.decode_layer_name(p.resource_name)?,
                 },
             })
@@ -812,6 +848,20 @@ fn execute_real_opening_standard_layer() {
             _: u8,
         ) -> Result<Self::Payload, String> {
             let name = String::from_utf16(&id.resource).map_err(|e| e.to_string())?;
+            if id.archive != self.archive_name {
+                let path = self
+                    .next_archive
+                    .as_ref()
+                    .ok_or("next archive is not configured")?;
+                let data = streamed_graphic_payload(path, &name).map_err(|e| e.to_string())?;
+                let image = Rc::new(
+                    advhd_image::decode_png_rgba8(&data, Default::default())
+                        .map_err(|e| e.to_string())?,
+                );
+                self.cached_images
+                    .insert(id.resource.clone(), image.clone());
+                return Ok(image);
+            }
             let matches: Vec<_> = self
                 .archive
                 .entries()
@@ -824,14 +874,33 @@ fn execute_real_opening_standard_layer() {
                     matches.len()
                 ));
             }
-            advhd_image::decode_png_rgba8(matches[0].raw_payload(), Default::default())
-                .map_err(|e| e.to_string())
+            let image = Rc::new(
+                advhd_image::decode_png_rgba8(matches[0].raw_payload(), Default::default())
+                    .map_err(|e| e.to_string())?,
+            );
+            self.cached_images
+                .insert(id.resource.clone(), image.clone());
+            Ok(image)
         }
         fn has_mos(&mut self, id: &GraphicIdentity) -> Result<bool, String> {
             let name = String::from_utf16(&id.resource).map_err(|e| e.to_string())?;
             let file = name.rsplit(['\\', '/']).next().unwrap();
             let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
             let companion = format!("{stem}.mos");
+            if id.archive != self.archive_name {
+                let path = self
+                    .next_archive
+                    .as_ref()
+                    .ok_or("next archive is not configured")?;
+                let mut file = File::open(path).map_err(|e| e.to_string())?;
+                let (prefix, length) = read_index_prefix(&mut file).map_err(|e| e.to_string())?;
+                let index = advhd_archive::WillV2Index::parse(&prefix, length)
+                    .map_err(|e| e.to_string())?;
+                return Ok(index
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.name().eq_ignore_ascii_case(&companion)));
+            }
             Ok(self
                 .archive
                 .entries()
@@ -840,6 +909,60 @@ fn execute_real_opening_standard_layer() {
         }
         fn notify_mos(&mut self, present: bool) {
             self.notices.push(present);
+        }
+    }
+    // This is a prepared-resource fixture for VM state tracing, not a renderer.
+    // The actual prefetch loop and image capture are not simulated as supported.
+    impl TransitionCompletionHost for Host<'_> {
+        fn clear_transition_capture(&mut self) {
+            self.injected_capture = false;
+            self.selected_effect = None;
+        }
+        fn has_mos(&mut self) -> bool {
+            self.scene_snapshot
+                .clone()
+                .iter()
+                .any(|id| GraphicsHost::has_mos(self, id).unwrap())
+        }
+        fn notify_mos(&mut self, present: bool) {
+            self.notices.push(present);
+        }
+        fn reset_special_layers(&mut self) {
+            // This fixture's scene type only permits standard layers, so there
+            // are no native type-12 objects to reset.
+            self.special_resets += 1;
+        }
+    }
+    impl TransitionHost for Host<'_> {
+        type Error = String;
+        fn prepare_transition_resources(&mut self) -> Result<(), String> {
+            if !self.injected_capture || self.scene_snapshot.is_empty() {
+                return Err("prepared-state fixture lacks capture or scene".into());
+            }
+            for id in &self.scene_snapshot {
+                if !self.cached_images.contains_key(&id.resource) {
+                    return Err("scene resource is not retained in decoded fixture cache".into());
+                }
+            }
+            Ok(())
+        }
+        fn capture_present(&self) -> bool {
+            self.injected_capture
+        }
+        fn effect_available(&self, index: u16) -> bool {
+            // Live scene table and constructor (EDI = scene + 0x24) agree:
+            // 0 -> 5160C0, 38 -> 51CDB0. Controller state only, no pixels.
+            matches!(index, 0 | 38)
+        }
+        fn select_transition(&mut self, index: u16, style: u8) -> Result<(), String> {
+            if !matches!((index, style), (0 | 38, 0)) {
+                return Err("unverified fixture effect/style".into());
+            }
+            self.selected_effect = Some((index, style));
+            Ok(())
+        }
+        fn clear_captured_layer(&mut self) {
+            self.injected_capture = false;
         }
     }
     let opening_path = PathBuf::from(env::var_os("ADVHD_ARCHIVE_PATH").unwrap());
@@ -868,6 +991,21 @@ fn execute_real_opening_standard_layer() {
             break i.operands[..i.operands.len() - 1].to_vec();
         }
     };
+    let mut scan = Decoder::new(&body, Profile::AdvHd19910Candidate);
+    let mut graphics_names = Vec::new();
+    while let Some(i) = scan.next_instruction().unwrap() {
+        if i.opcode == 0x33 {
+            graphics_names.push(
+                GraphicsLoadParameters::parse(i.operands)
+                    .unwrap()
+                    .resource_name
+                    .to_vec(),
+            );
+            if graphics_names.len() == 2 {
+                break;
+            }
+        }
+    }
     assert!(call_name.is_ascii());
     let call_file = format!("{}.ws2", std::str::from_utf8(&call_name).unwrap());
     let calls_bytes = read_archive(&calls_path).unwrap();
@@ -895,14 +1033,111 @@ fn execute_real_opening_standard_layer() {
             .encode_utf16()
             .collect(),
         notices: vec![],
+        cached_images: BTreeMap::new(),
+        scene_snapshot: vec![],
+        injected_capture: false,
+        selected_effect: None,
+        special_resets: 0,
+        next_archive: if include_next_layer {
+            Some(PathBuf::from(
+                env::var_os("ADVHD_NEXT_GRAPHICS_ARCHIVE_PATH").unwrap(),
+            ))
+        } else {
+            None
+        },
+        next_resource: graphics_names[1].clone(),
     };
-    let mut scene: SceneState<StandardGraphic<advhd_image::DecodedImage>, ()> = Default::default();
-    // Continuous entry-prefix regression on one VM. Window/capture events are
-    // explicit test injections, not a claim that this CPU host rendered a frame.
-    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 8);
+    let mut scene: SceneState<StandardGraphic<Rc<advhd_image::DecodedImage>>, ()> =
+        Default::default();
+    // Explicit initial-state fixture, not a save-state importer. The observed
+    // prefix writes its numeric inputs before using them. Capture is injected.
+    let mut vm = NativeScriptVm::new(
+        NativeControlVm::with_numbers(&program, vec![false; 2048], vec![0.0; 64], 0).unwrap(),
+        8,
+    );
     let mut executed = vec![];
     for _ in 0..100 {
         let location = vm.location();
+        if include_next_layer && location.pc == 331 {
+            break;
+        }
+        if include_transition && location.opcode == Some(0x65) {
+            host.scene_snapshot = scene
+                .layer_order()
+                .iter()
+                .map(|name| scene.layer(name).unwrap().payload.identity.clone())
+                .collect();
+            let settings = TransitionSettings {
+                speed: 0,
+                first_tick_cap: 16,
+            };
+            assert!(matches!(
+                vm.step_transition(&mut host, settings).unwrap(),
+                ScriptStepOutcome::TransitionDispatched {
+                    started: true,
+                    batch_end: true,
+                    ..
+                }
+            ));
+            if location.pc == 237 {
+                // Mode zero starts the controller and ends this batch, but
+                // does not register a wait. No completion event is invented.
+                assert_eq!(host.selected_effect, Some((38, 0)));
+                assert!(!vm.consume_transition_completion(&mut host, true));
+                executed.push(0x65);
+                continue;
+            }
+            assert_eq!(
+                vm.step(|_| None).unwrap(),
+                ScriptStepOutcome::WaitingForTransition
+            );
+            assert!(!vm.consume_transition_completion(&mut host, true));
+            let mut completed = false;
+            for _ in 0..1000 {
+                let tick = vm.advance_transition(16);
+                if tick.completion_event {
+                    completed = true;
+                    break;
+                }
+            }
+            assert!(completed, "transition exceeded bounded frame budget");
+            assert_eq!(
+                vm.step(|_| None).unwrap(),
+                ScriptStepOutcome::WaitingForTransition
+            );
+            assert!(vm.consume_transition_completion(&mut host, true));
+            assert_eq!(host.selected_effect, Some((0, 0)));
+            assert!(host.injected_capture); // normal completion does not clear capture
+            assert_eq!(host.special_resets, 1);
+            executed.push(0x65);
+            continue;
+        }
+        if include_transition && matches!(location.opcode, Some(0x11 | 0x12)) {
+            vm.step_timer(
+                |name| host.decode_layer_name(name),
+                TimerSettings {
+                    speed: 0,
+                    fast: false,
+                },
+            )
+            .unwrap();
+            if location.opcode == Some(0x12) {
+                assert_eq!(
+                    vm.step(|_| None).unwrap(),
+                    ScriptStepOutcome::WaitingForTimer
+                );
+                assert_eq!(vm.advance_timers(499), 0);
+                assert_eq!(vm.consume_timer_events(), 0);
+                assert_eq!(vm.advance_timers(1), 1);
+                assert_eq!(
+                    vm.step(|_| None).unwrap(),
+                    ScriptStepOutcome::WaitingForTimer
+                );
+                assert_eq!(vm.consume_timer_events(), 1);
+            }
+            executed.push(location.opcode.unwrap());
+            continue;
+        }
         let outcome = vm.step_with_graphics(
             &mut scene,
             &mut host,
@@ -929,7 +1164,11 @@ fn execute_real_opening_standard_layer() {
                 executed.push(0x16);
             }
             Ok(ScriptStepOutcome::SceneCaptureRequested(request)) => {
-                assert_eq!(location.pc, 3);
+                if include_transition && !include_next_layer && location.pc == 106 {
+                    break;
+                }
+                assert!(location.pc == 3 || (include_next_layer && location.pc == 106));
+                host.injected_capture = true;
                 vm.scene_captured(request.id).unwrap(); // test-only injected completion
                 executed.push(0x64);
             }
@@ -943,20 +1182,46 @@ fn execute_real_opening_standard_layer() {
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
     }
-    assert_eq!(executed, [0x16, 0x64, 0x37, 0x33, 0x04, 0x3f, 0x05, 0x46]);
-    assert_eq!(vm.control().pc(), 67);
+    let mut expected = vec![0x16, 0x64, 0x37, 0x33, 0x04, 0x3f, 0x05, 0x46];
+    if include_transition {
+        expected.extend([0x65, 0x11, 0x12]);
+    }
+    if include_next_layer {
+        expected.extend([
+            0x64, 0x37, 0x33, 0x0b, 0x0b, 0x04, 0x3f, 0x05, 0x09, 0x09, 0x09, 0x09, 0x46, 0x46,
+            0x65, 0x45, 0x09, 0x09, 0x45, 0x09, 0x09,
+        ]);
+    }
+    assert_eq!(executed, expected);
+    assert_eq!(
+        vm.control().pc(),
+        if include_next_layer {
+            331
+        } else if include_transition {
+            106
+        } else {
+            67
+        }
+    );
     assert_eq!(vm.depth(), 0);
     assert_eq!(scene.layer_order().len(), 1);
     let layer = scene.layer(&scene.layer_order()[0]).unwrap();
-    assert_eq!(
-        (
-            layer.payload.payload.width(),
-            layer.payload.payload.height()
-        ),
-        (1280, 720)
-    );
-    assert_eq!(layer.payload.vectors[0], [0.0; 3]);
-    println!("OPENING_STANDARD_GRAPHIC from_pc=0 resumed_pc=67 executed=16,64,37,33,04,3f,05,46 host_events=injected resource=original next_blocker=65 rendered=false text_wait_reached=false");
+    if !include_next_layer {
+        assert_eq!(
+            (
+                layer.payload.payload.width(),
+                layer.payload.payload.height()
+            ),
+            (1280, 720)
+        );
+        assert_eq!(layer.payload.vectors[0], [0.0; 3]);
+    } else {
+        assert_eq!(layer.payload.vectors[0], [-200.0, -610.0, 0.0]);
+        assert_eq!(layer.payload.vectors[2], [0.85, 0.85, 0.0]);
+        assert!(vm.control().flags()[1500] && vm.control().flags()[1632]);
+        assert_eq!(&vm.control().numbers()[10..14], &[1.0; 4]);
+    }
+    println!("OPENING_STATE_TRACE from_pc=0 resumed_pc={} transition_fixture={} host_events=injected resource=original rendered=false native_prefetch=false text_wait_reached=false", vm.control().pc(), include_transition);
 }
 
 #[test]
@@ -1022,4 +1287,58 @@ fn execute_real_opening_timer_pair() {
         ScriptStepOutcome::SceneCaptureRequested(_)
     ));
     println!("OPENING_TIMER_SEGMENT from_pc={start} resumed_pc=106 elapsed_ticks={duration} completion=queued_and_consumed next_wait=scene_capture entry_prefix_executed=false rendered=false text_wait_reached=false");
+}
+
+fn read_index_prefix(file: &mut File) -> io::Result<(Vec<u8>, u64)> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let length = file.metadata()?.len();
+    let mut header = [0; 8];
+    file.read_exact(&mut header)?;
+    let index_size = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+    if index_size > 16 * 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "test index limit exceeded",
+        ));
+    }
+    let mut prefix = vec![0; 8 + index_size];
+    prefix[..8].copy_from_slice(&header);
+    file.read_exact(&mut prefix[8..])?;
+    Ok((prefix, length))
+}
+
+fn streamed_graphic_payload(path: &Path, name: &str) -> io::Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(path)?;
+    let (prefix, length) = read_index_prefix(&mut file)?;
+    let index = advhd_archive::WillV2Index::parse(&prefix, length)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let entries: Vec<_> = index
+        .entries()
+        .iter()
+        .filter(|e| e.name().eq_ignore_ascii_case(name))
+        .collect();
+    if entries.len() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected one graphics entry",
+        ));
+    }
+    let entry = entries[0];
+    if entry.payload_size() > 64 * 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "test image payload limit exceeded",
+        ));
+    }
+    file.seek(SeekFrom::Start(entry.payload_offset() as u64))?;
+    let mut payload = vec![0; entry.payload_size()];
+    file.read_exact(&mut payload)?;
+    println!(
+        "STREAMED_GRAPHIC archive_bytes={length} index_bytes={} payload_bytes={}",
+        prefix.len(),
+        payload.len()
+    );
+    Ok(payload)
 }

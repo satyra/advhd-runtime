@@ -1,9 +1,26 @@
-use crate::{ArcEntry, ArcError, ArcErrorKind, WillV2Archive};
+use crate::{ArcEntry, ArcError, ArcErrorKind, ArcIndexEntry, WillV2Archive, WillV2Index};
 
 const HEADER_SIZE: usize = 8;
 const MIN_ENTRY_SIZE: usize = 12; // size + relative offset + one UTF-16 unit + NUL
 
 pub(super) fn parse(bytes: &[u8]) -> Result<WillV2Archive<'_>, ArcError> {
+    let index = parse_index(bytes, bytes.len() as u64)?;
+    Ok(WillV2Archive {
+        data_offset: index.data_offset,
+        entries: index
+            .entries
+            .into_iter()
+            .map(|entry| ArcEntry {
+                name: entry.name,
+                raw_name: entry.raw_name,
+                payload_offset: entry.payload_offset,
+                payload: &bytes[entry.payload_offset..entry.payload_offset + entry.payload_size],
+            })
+            .collect(),
+    })
+}
+
+pub(super) fn parse_index(bytes: &[u8], source_length: u64) -> Result<WillV2Index<'_>, ArcError> {
     if bytes.len() < HEADER_SIZE {
         return Err(error(bytes.len(), ArcErrorKind::TruncatedHeader));
     }
@@ -17,7 +34,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<WillV2Archive<'_>, ArcError> {
     let index_end = HEADER_SIZE
         .checked_add(index_size)
         .ok_or_else(|| error(4, ArcErrorKind::IndexOutOfBounds))?;
-    if index_end > bytes.len() {
+    if index_end > bytes.len() || index_end as u64 > source_length {
         return Err(error(4, ArcErrorKind::IndexOutOfBounds));
     }
 
@@ -80,15 +97,15 @@ pub(super) fn parse(bytes: &[u8]) -> Result<WillV2Archive<'_>, ArcError> {
         let payload_end = payload_offset
             .checked_add(size)
             .ok_or_else(|| error(payload_offset, ArcErrorKind::PayloadOutOfBounds))?;
-        if payload_end > bytes.len() {
+        if payload_end as u64 > source_length {
             return Err(error(payload_offset, ArcErrorKind::PayloadOutOfBounds));
         }
 
-        entries.push(ArcEntry {
+        entries.push(ArcIndexEntry {
             name,
             raw_name,
             payload_offset,
-            payload: &bytes[payload_offset..payload_end],
+            payload_size: size,
         });
     }
 
@@ -96,7 +113,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<WillV2Archive<'_>, ArcError> {
         return Err(error(cursor, ArcErrorKind::IndexSizeMismatch));
     }
 
-    Ok(WillV2Archive {
+    Ok(WillV2Index {
         data_offset: index_end,
         entries,
     })
