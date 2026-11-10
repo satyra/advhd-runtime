@@ -6,12 +6,14 @@ use crate::{
     clear_layer_cancels_event, NativeScriptVm, ScriptStepOutcome, SessionError, StepOutcome,
 };
 
+#[derive(Clone)]
 pub struct SceneLayer<T> {
     /// Native object +0x168; its higher-level meaning is not yet established.
     pub associated_name: Vec<u16>,
     pub payload: T,
 }
 
+#[derive(Clone)]
 pub struct NamedSceneEvent<T> {
     pub kind: u32,
     pub name: Vec<u16>,
@@ -20,6 +22,10 @@ pub struct NamedSceneEvent<T> {
 
 /// The host supplies the actual scene; the VM never invents an empty one.
 /// Names are decoded UTF-16 without a terminating NUL.
+/// Clone copies scene structure; payload cloning follows L/E's contracts. A
+/// checkpoint adapter must use immutable shared resources or independent owned
+/// payloads, not shared mutable device state.
+#[derive(Clone)]
 pub struct SceneState<L, E> {
     pub(crate) layers: BTreeMap<Vec<u16>, SceneLayer<L>>,
     pub(crate) order: Vec<Vec<u16>>,

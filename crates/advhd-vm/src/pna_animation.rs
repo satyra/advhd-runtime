@@ -11,7 +11,7 @@ pub struct PnaKey {
     pub fraction: f32,
     pub flag: bool,
 }
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct PnaTrack {
     keys: Vec<PnaKey>,
     unique_frames: Vec<i16>,
@@ -25,7 +25,7 @@ impl PnaTrack {
         &self.unique_frames
     }
 }
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct PnaAnimationBank {
     tracks: BTreeMap<Vec<u16>, PnaTrack>,
 }

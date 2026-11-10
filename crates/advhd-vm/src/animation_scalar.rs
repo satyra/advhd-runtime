@@ -36,6 +36,7 @@ impl AnimationCurve {
 /// One started, nonrepeating scalar track. Queueing, property application and
 /// completion events belong to the animation manager and are not implied here.
 /// Native 427FE0 returns an incremental displacement, not an absolute position.
+#[derive(Clone)]
 pub struct OneShotAnimationScalar {
     clock: TransitionClock,
     duration: u32,

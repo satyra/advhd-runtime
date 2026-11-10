@@ -24,6 +24,7 @@ pub enum GraphicKind {
 }
 
 /// Common layer state; payload owns the kind-specific image resources.
+#[derive(Clone)]
 pub struct StandardGraphic<P> {
     pub kind: GraphicKind,
     /// Present exactly for kind Pna; retained on reuse, reset on replacement.

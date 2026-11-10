@@ -868,6 +868,7 @@ fn opening_state_trace(
     use advhd_script::native_graphics::GraphicsLoadParameters;
     use advhd_vm::*;
     use std::rc::Rc;
+    #[derive(Clone)]
     enum ImagePayload {
         Standard(Rc<advhd_image::DecodedImage>),
         Pna {
@@ -1890,6 +1891,34 @@ fn opening_state_trace(
         }
     );
     assert_eq!(vm.depth(), 0);
+    if extended_stop == 2220 {
+        // Synchronous in-memory component snapshots. This is not yet a full
+        // text checkpoint: message objects and history are not dispatched here.
+        let saved_vm = vm.clone();
+        let mut saved_scene = scene.clone();
+        let mut saved_audio = audio.as_ref().unwrap().clone();
+        assert_eq!(saved_vm.location(), vm.location());
+        assert_eq!(saved_scene.layer_order(), scene.layer_order());
+        let name = &scene.layer_order()[0];
+        assert_eq!(
+            saved_scene.layer(name).unwrap().payload.vectors,
+            scene.layer(name).unwrap().payload.vectors
+        );
+        saved_scene.clear_all_layers();
+        assert_eq!(scene.layer_order().len(), 1);
+        let original_voice = &audio.as_ref().unwrap().voice.as_ref().unwrap().2;
+        let saved_voice = &mut saved_audio.voice.as_mut().unwrap().2;
+        assert_eq!(
+            saved_voice.position_frames(),
+            original_voice.position_frames()
+        );
+        let before = original_voice.position_frames();
+        assert_eq!(saved_voice.read_into(&mut [0; 2]).unwrap(), 2);
+        assert_eq!(original_voice.position_frames(), before);
+        assert_eq!(saved_voice.position_frames(), before + 1);
+        assert_eq!(saved_audio.detached_sounds.len(), 3);
+        println!("OPENING_COMPONENT_CHECKPOINT pc=2220 scene_and_pcm_independent=true full_runtime_checkpoint=false text_wait_reached=false");
+    }
     if extended_stop > 1770 {
         assert_eq!(
             scene.layer_order(),
@@ -2142,6 +2171,7 @@ fn streamed_resource_payload(path: &Path, name: &str) -> io::Result<Vec<u8>> {
 
 // Explicit unity-volume, full-clip state fixture. Routing comes from the
 // externally evaluated original Lua; this is not a production Lua adapter.
+#[derive(Clone)]
 struct OpeningAudioFixture {
     archive: PathBuf,
     voice: Option<(Vec<u16>, Vec<u16>, advhd_audio::PcmVoice)>,
@@ -2238,6 +2268,7 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
     }
 }
 
+#[derive(Clone)]
 struct FixtureSound {
     voice: advhd_audio::PcmVoice,
     associated_name: Vec<u16>,

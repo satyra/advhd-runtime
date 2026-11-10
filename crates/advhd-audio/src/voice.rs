@@ -10,6 +10,9 @@ pub enum VoiceError {
 
 /// Resident full-clip playback at the clip's sample rate and unity gain.
 /// No fades, resampling, loop tags, device output or WS2 completion events.
+/// Clone retains cursor/replay/EOF state and copies the resident PCM clip. This
+/// is an in-memory checkpoint, with memory cost proportional to the clip size.
+#[derive(Clone)]
 pub struct PcmVoice {
     clip: PcmClip,
     cursor: usize,
@@ -87,6 +90,22 @@ mod tests {
             samples: vec![11, 12, 21, 22],
             comments: vec![],
         }
+    }
+    #[test]
+    fn checkpoint_keeps_pcm_cursor_repeat_and_eof_independent() {
+        let mut voice = PcmVoice::new(clip(), 1).unwrap();
+        voice.read_into(&mut [0; 2]).unwrap();
+        let mut saved = voice.clone();
+        let mut expected = [0; 8];
+        assert_eq!(voice.read_into(&mut expected).unwrap(), 6);
+        assert!(voice.finished());
+        assert_eq!(saved.position_frames(), 1);
+        assert_eq!(saved.remaining_replays(), 1);
+        assert!(!saved.finished());
+        let mut restored = [0; 8];
+        assert_eq!(saved.read_into(&mut restored).unwrap(), 6);
+        assert_eq!(expected, restored);
+        assert!(saved.finished());
     }
     #[test]
     fn eof_repeat_branch_matches_native_observations() {

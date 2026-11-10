@@ -16,7 +16,7 @@ pub enum PositionAnimationError {
     UnsupportedHistoryLimit(i16),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct NamedPositionAnimation {
     segments: Vec<PositionAnimationSegment>,
     queue: VecDeque<PositionAnimationSegment>,
@@ -27,7 +27,7 @@ struct NamedPositionAnimation {
 
 /// Group-1 paired XY channels and finite whole-sequence replay subset.
 /// Register/start while running is not modeled. No hidden script wait release.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct PositionAnimationBank {
     named: BTreeMap<Vec<u16>, NamedPositionAnimation>,
 }

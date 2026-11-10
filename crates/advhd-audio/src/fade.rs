@@ -12,6 +12,7 @@ pub struct FadeTick {
     pub finished: bool,
 }
 
+#[derive(Clone)]
 pub struct FadeOut {
     start: u32,
     duration: NonZeroU32,

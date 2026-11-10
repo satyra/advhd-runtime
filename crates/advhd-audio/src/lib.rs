@@ -17,7 +17,7 @@ pub enum DecodeError {
     FrameLimit { limit: usize },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PcmClip {
     sample_rate: u32,
     channels: u8,
