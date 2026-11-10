@@ -124,10 +124,7 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
             }
             0x01 => {
                 let config = args[0];
-                if config > 5
-                    && !(0x80..=0x85).contains(&config)
-                    && !(0xc0..=0xc5).contains(&config)
-                {
+                if config & 0x3f > 5 {
                     return Err(VmError::UnsupportedCondition {
                         pc: self.pc,
                         config,
@@ -150,8 +147,12 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
                     }
                 } else {
                     let left = self.flags[self.flag_index(&args[1..])?];
-                    let right = right != 0.0;
-                    match config {
+                    let right = if config & 0x40 != 0 {
+                        self.indirect_flag(right)?
+                    } else {
+                        right != 0.0
+                    };
+                    match config & 0x3f {
                         0 => left >= right,
                         1 => left <= right,
                         2 => left == right,
@@ -209,6 +210,24 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
         Ok(self.numbers[index as usize])
     }
 
+    fn indirect_flag(&self, value: f32) -> Result<bool, VmError> {
+        if !(-2147483648.0..2147483648.0).contains(&value) {
+            return Err(VmError::InvalidIndirectFlagIndex {
+                pc: self.pc,
+                bits: value.to_bits(),
+            });
+        }
+        let index = value as i32;
+        if index < 0 || index as usize >= self.flags.len() {
+            return Err(VmError::IndirectFlagIndexOutOfBounds {
+                pc: self.pc,
+                index,
+                count: self.flags.len(),
+            });
+        }
+        Ok(self.flags[index as usize])
+    }
+
     fn number_index(&self, bytes: &[u8]) -> Result<usize, VmError> {
         let index = i16::from_le_bytes(bytes[..2].try_into().unwrap());
         if index < 0 || index as usize >= self.numbers.len() {
@@ -250,6 +269,8 @@ pub enum VmError {
     UnsupportedArithmetic { pc: usize, config: u8 },
     DivisionByZero { pc: usize },
     InvalidIndirectNumberIndex { pc: usize, bits: u32 },
+    InvalidIndirectFlagIndex { pc: usize, bits: u32 },
+    IndirectFlagIndexOutOfBounds { pc: usize, index: i32, count: usize },
     IndirectNumberIndexOutOfBounds { pc: usize, index: i32, count: usize },
     NumberIndexOutOfBounds { pc: usize, index: i16, count: usize },
     FlagIndexOutOfBounds { pc: usize, index: i16, count: usize },
@@ -278,6 +299,14 @@ impl std::fmt::Display for VmError {
             Self::UnsupportedArithmetic { pc, config } => {
                 write!(f, "VM at 0x{pc:X}: unsupported arithmetic 0x{config:02X}")
             }
+            Self::InvalidIndirectFlagIndex { pc, bits } => write!(
+                f,
+                "VM at 0x{pc:X}: invalid indirect flag index bits 0x{bits:08X}"
+            ),
+            Self::IndirectFlagIndexOutOfBounds { pc, index, count } => write!(
+                f,
+                "VM at 0x{pc:X}: indirect flag index {index} outside count {count}"
+            ),
             Self::DivisionByZero { pc } => write!(f, "VM at 0x{pc:X}: division by zero"),
             Self::InvalidIndirectNumberIndex { pc, bits } => write!(
                 f,

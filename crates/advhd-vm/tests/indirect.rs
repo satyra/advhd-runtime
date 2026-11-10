@@ -1,6 +1,76 @@
 use advhd_vm::{NativeControlVm, NativeProgram, VmError};
 
 #[test]
+fn indirect_flags_match_original_fragment_truth_table() {
+    let truth = [
+        [true, false, true, true],
+        [true, true, false, true],
+        [true, false, false, true],
+        [false, true, true, false],
+        [false, false, true, false],
+        [false, true, false, false],
+    ];
+    for op in 0..6u8 {
+        for left in [false, true] {
+            for index in 0..32 {
+                for right in [false, true] {
+                    for fraction in [0.0, 0.5, 0.99] {
+                        let mut body = vec![1, 0x40 | op, 32, 0];
+                        body.extend((index as f32 + fraction).to_le_bytes());
+                        body.extend(17u32.to_le_bytes());
+                        body.extend(0u32.to_le_bytes());
+                        body.extend([5, 5]);
+                        let program = NativeProgram::decode(&body, 3).unwrap();
+                        let mut flags = vec![!right; 33];
+                        flags[index] = right;
+                        flags[32] = left;
+                        let mut vm = NativeControlVm::new(&program, flags.clone(), 0).unwrap();
+                        vm.step().unwrap();
+                        let expected =
+                            truth[op as usize][usize::from(left) * 2 + usize::from(right)];
+                        assert_eq!(vm.pc(), if expected { 16 } else { 17 });
+                        assert_eq!(vm.flags(), flags);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn indirect_flag_errors_are_atomic_and_negative_fraction_can_address_zero() {
+    for value in [-1.0, 1.0, f32::NAN, f32::INFINITY, 2147483648.0] {
+        let mut body = vec![1, 0x42, 0, 0];
+        body.extend(value.to_le_bytes());
+        body.extend([0; 8]);
+        let program = NativeProgram::decode(&body, 1).unwrap();
+        let mut vm = NativeControlVm::new(&program, vec![true], 0).unwrap();
+        let error = if value == -1.0 || value == 1.0 {
+            VmError::IndirectFlagIndexOutOfBounds {
+                pc: 0,
+                index: value as i32,
+                count: 1,
+            }
+        } else {
+            VmError::InvalidIndirectFlagIndex {
+                pc: 0,
+                bits: value.to_bits(),
+            }
+        };
+        assert_eq!(vm.step(), Err(error));
+        assert_eq!(vm.pc(), 0);
+        assert_eq!(vm.flags(), &[true]);
+    }
+    let mut body = vec![1, 0x42, 0, 0];
+    body.extend((-0.5f32).to_le_bytes());
+    body.extend([0; 8]);
+    let program = NativeProgram::decode(&body, 1).unwrap();
+    let mut vm = NativeControlVm::new(&program, vec![true], 0).unwrap();
+    vm.step().unwrap();
+    assert_eq!(vm.pc(), 16);
+}
+
+#[test]
 fn indirect_indices_match_original_conversion_vectors() {
     let cases = [
         (0, 0),

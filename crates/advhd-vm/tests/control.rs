@@ -111,7 +111,7 @@ fn unsupported_instructions_and_conditions_stop_without_mutation() {
         assert_eq!(vm.pc(), 0);
         assert_eq!(vm.flags(), &[true]);
     }
-    for config in [6, 63, 64, 134, 255] {
+    for config in [6, 63, 70, 134, 255] {
         let body = condition(config, 0, 0, 0);
         let program = NativeProgram::decode(&body, 1).unwrap();
         let mut vm = NativeControlVm::new(&program, vec![true], 0).unwrap();

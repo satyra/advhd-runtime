@@ -11,6 +11,46 @@ use advhd_archive::{PayloadTransform, WillV2Archive};
 use advhd_script::{DecodeErrorKind, Decoder, Footer8Envelope, Profile};
 
 #[test]
+#[ignore = "requires explicit archive path, reference entry name and external captured body"]
+fn verify_explicit_archive_against_runtime_body() {
+    use advhd_script::{audit_native_direct_transfers, TargetLocation};
+    let path = PathBuf::from(env::var_os("ADVHD_ARCHIVE_PATH").expect("set ADVHD_ARCHIVE_PATH"));
+    let reference_name = env::var("ADVHD_REFERENCE_ENTRY").expect("set ADVHD_REFERENCE_ENTRY");
+    let reference = read_archive(&PathBuf::from(
+        env::var_os("ADVHD_REFERENCE_BODY").expect("set ADVHD_REFERENCE_BODY"),
+    ))
+    .unwrap();
+    let bytes = read_archive(&path).unwrap();
+    let archive = WillV2Archive::parse(&bytes).unwrap();
+    let (mut scripts, mut instructions, mut transfers, mut matches) = (0, 0, 0, 0);
+    for entry in archive.entries().iter().filter(|e| is_ws2(e.name())) {
+        let envelope = Footer8Envelope::split_raw(entry.raw_payload()).unwrap();
+        let body: Vec<_> = envelope
+            .encoded_body
+            .iter()
+            .map(|b| b.rotate_right(2))
+            .collect();
+        let mut decoder = Decoder::new(&body, Profile::AdvHd19910Candidate);
+        while decoder.next_instruction().unwrap().is_some() {
+            instructions += 1;
+        }
+        let audit = audit_native_direct_transfers(&body, 1_000_000).unwrap();
+        assert!(audit
+            .transfers
+            .iter()
+            .all(|t| t.location == TargetLocation::InstructionStart));
+        transfers += audit.transfers.len();
+        scripts += 1;
+        if entry.name().eq_ignore_ascii_case(&reference_name) {
+            assert_eq!(body, reference);
+            matches += 1;
+        }
+    }
+    assert_eq!(matches, 1, "reference entry must be unambiguous");
+    println!("EXPLICIT_ARCHIVE entries={} scripts={scripts} instructions={instructions} transfers={transfers} runtime_body_matches={matches}",archive.entries().len());
+}
+
+#[test]
 #[ignore = "requires game archives; isolated calls with explicit sample name mapping, not gameplay"]
 fn step_real_ws2_calls() {
     use advhd_vm::{
