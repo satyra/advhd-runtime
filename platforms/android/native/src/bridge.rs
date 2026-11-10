@@ -53,7 +53,7 @@ fn start(root: String) -> Result<(), String> {
         let result = std::panic::catch_unwind(|| {
             advhd_probe::run_opening_scene_probe_with_bgm(
                 &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
-                advhd_probe::ProbeScope::first_sixteen_pages(),
+                advhd_probe::ProbeScope::through_opening_bgm_stop(),
                 |text, wait, can_continue, frame| {
                     let body = String::from_utf16(&text.markup.text).expect("validated text");
                     if events
@@ -77,15 +77,18 @@ fn start(root: String) -> Result<(), String> {
                     }
                 },
                 |bgm| {
-                    let _ = events.send((
-                        format!("B\t{}\t{}\t{}", bgm.offset, bgm.length, bgm.looping),
-                        None,
-                    ));
+                    let event = match bgm {
+                        advhd_probe::BgmEvent::Play(track) => {
+                            format!("B\t{}\t{}\t{}", track.offset, track.length, track.looping)
+                        }
+                        advhd_probe::BgmEvent::Stop { fade_ticks } => format!("F\t{fade_ticks}"),
+                    };
+                    let _ = events.send((event, None));
                 },
             )
         });
         let outcome = match result {
-            Ok(true) => "D\t十六页真实脚本与背景验证完成；后续剧情尚未接入此调试入口".into(),
+            Ok(true) => "D\t已到达 PC8396 · 开场音乐淡出".into(),
             Ok(false) => "D\t已停止".into(),
             Err(error) => format!(
                 "E\tProbe failed: {}",

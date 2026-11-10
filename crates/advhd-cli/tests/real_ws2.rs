@@ -1092,3 +1092,20 @@ fn real_opening_sixteen_pages_with_scene() {
     assert_eq!(pages.len(), 16);
     assert_eq!(pages[14..], [(14, 7931), (15, 8334)]);
 }
+
+#[test]
+#[ignore = "requires legally supplied original game archives"]
+fn real_opening_normal_mode_fades_bgm_after_page_sixteen() {
+    use advhd_probe::BgmEvent;
+    let mut events = Vec::new();
+    assert!(advhd_probe::run_opening_scene_probe_with_bgm(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::through_opening_bgm_stop(),
+        |_, _, can_continue, _| can_continue,
+        |event| events.push(event),
+    ));
+    assert!(matches!(
+        events.as_slice(),
+        [BgmEvent::Play(_), BgmEvent::Stop { fade_ticks: 500 }]
+    ));
+}

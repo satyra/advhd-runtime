@@ -1,5 +1,8 @@
 package org.advhd.probe
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.media.AudioAttributes
 import android.media.MediaPlayer
@@ -11,6 +14,7 @@ import android.graphics.Bitmap
 import android.widget.ImageView
 import android.widget.FrameLayout
 import android.view.Gravity
+import android.view.animation.LinearInterpolator
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -67,9 +71,13 @@ class MainActivity : Activity() {
     private lateinit var gameRoot: File
     private var music: MediaPlayer? = null
     private var musicReady = false
+    private var musicFade: ValueAnimator? = null
     private var foreground = false
 
     private fun releaseMusic() {
+        val fade = musicFade
+        musicFade = null
+        fade?.cancel()
         music?.release()
         music = null
         musicReady = false
@@ -99,6 +107,33 @@ class MainActivity : Activity() {
         }
         player.prepareAsync()
     }
+    private fun stopMusic(fadeMillis: Long) {
+        val player = music ?: return
+        if (fadeMillis == 0L) {
+            releaseMusic()
+            return
+        }
+        val fade = ValueAnimator.ofFloat(1f, 0f).apply {
+            duration = fadeMillis
+            interpolator = LinearInterpolator()
+            addUpdateListener {
+                val gain = it.animatedValue as Float
+                player.setVolume(gain, gain)
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (musicFade === animation) {
+                        musicFade = null
+                        releaseMusic()
+                    }
+                }
+            })
+        }
+        musicFade = fade
+        fade.start()
+        if (!foreground) fade.pause()
+    }
+
     private val poll = object : Runnable {
         override fun run() {
             if (!running) return
@@ -107,6 +142,7 @@ class MainActivity : Activity() {
                 if (event.isNotEmpty()) {
                     when (event.substringBefore('\t')) {
                         "B" -> playMusic(event)
+                        "F" -> stopMusic(event.substringAfter('\t').toLong())
                         "T" -> {
                             val fields = event.split('\t', limit = 5)
                             val pc = fields[2].toInt()
@@ -245,10 +281,12 @@ class MainActivity : Activity() {
         super.onResume()
         foreground = true
         if (musicReady) music?.start()
+        musicFade?.resume()
     }
 
     override fun onPause() {
         foreground = false
+        musicFade?.pause()
         if (musicReady) music?.pause()
         super.onPause()
     }
