@@ -89,6 +89,7 @@ fn reuse_preserves_payload_enabled_association_and_events_replacement_keeps_slot
                     association_mode: 0,
                     vectors: [[0.0; 3], [0.0; 3], [1.0; 3]],
                     color: [1.0; 4],
+                    effects: Vec::new(),
                     payload: Resource(98, host.dropped.clone())
                 }
             }
@@ -141,6 +142,7 @@ fn replacement_preserves_association_and_failed_prepare_keeps_old_state() {
                     association_mode: 19,
                     vectors: [[0.0; 3], [0.0; 3], [1.0; 3]],
                     color: [1.0; 4],
+                    effects: Vec::new(),
                     payload: Resource(99, host.dropped.clone())
                 }
             }
@@ -361,6 +363,7 @@ fn read_vectors_match_native_bits_and_ordered_alias_writes() {
                         association_mode: 0,
                         vectors,
                         color: [1.0; 4],
+                        effects: Vec::new(),
                         payload: Resource(0, host.dropped.clone()),
                     }
                 }
@@ -629,4 +632,32 @@ fn pna_failure_preserves_existing_layer_pc_and_notifications() {
         assert!(!scene.take_dirty());
         assert_eq!(host.notices, [false]);
     }
+}
+
+#[test]
+fn layer_effects_append_in_order_and_clear_without_replacing_image() {
+    let program = NativeProgram::decode(
+        b"\x33st01\0one.png\0\x01\x01\x42st01\0\0\0\x42st01\0\0\0\x43st01\0\x42st01\0\x01\0",
+        10,
+    )
+    .unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+    let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+    let mut host = Host::default();
+    let name = wide(b"st01");
+    for count in [0, 1, 2, 0] {
+        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+            .unwrap();
+        assert_eq!(
+            scene.layer(&name).unwrap().payload.effects,
+            vec![LayerEffect::Monochrome; count]
+        );
+    }
+    let pc = vm.control().pc();
+    assert!(matches!(
+        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None),
+        Err(GraphicsStepError::UnsupportedLayerEffect { id: 1, .. })
+    ));
+    assert_eq!(vm.control().pc(), pc);
+    assert_eq!(host.loads, 1);
 }

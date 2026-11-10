@@ -22,12 +22,21 @@ impl Frame {
 
     /// Native 48B560 + standard-image default pivots from 4E65A8:
     /// image centre remains at (position + image centre) while scaling.
-    pub fn standard(&mut self, size: [u32; 2], rgba: &[u8], position: [f32; 2], scale: [f32; 2]) {
+    pub fn standard(
+        &mut self,
+        size: [u32; 2],
+        rgba: &[u8],
+        position: [f32; 2],
+        scale: [f32; 2],
+        color: [f32; 4],
+        effects: &[advhd_vm::LayerEffect],
+    ) {
         let [w, h] = size;
         assert!(w > 0 && h > 0);
         assert_eq!(rgba.len() as u64, u64::from(w) * u64::from(h) * 4);
         assert!(position.iter().all(|v| v.is_finite()));
         assert!(scale.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(color.iter().all(|value| value.is_finite()));
         let left = position[0] + w as f32 * 0.5 * (1.0 - scale[0]);
         let top = position[1] + h as f32 * 0.5 * (1.0 - scale[1]);
         for y in 0..self.height {
@@ -42,12 +51,28 @@ impl Frame {
                 }
                 let src = &rgba[((sy as usize * w as usize + sx as usize) * 4)..][..4];
                 let dst = &mut self.argb[y as usize * self.width as usize + x as usize];
-                let a = u32::from(src[3]);
+                let mut sample = [src[0], src[1], src[2], src[3]];
+                if color != [1.0; 4] {
+                    for (value, gain) in sample.iter_mut().zip(color) {
+                        *value = (f32::from(*value) * gain).round() as u8;
+                    }
+                }
+                for effect in effects {
+                    match effect {
+                        advhd_vm::LayerEffect::Monochrome => {
+                            let luminance = f32::from(sample[0]) * f32::from_bits(0x3e990afe)
+                                + f32::from(sample[1]) * f32::from_bits(0x3f162c23)
+                                + f32::from(sample[2]) * f32::from_bits(0x3dea7371);
+                            sample[..3].fill(luminance.round() as u8);
+                        }
+                    }
+                }
+                let a = u32::from(sample[3]);
                 let old = *dst as u32;
                 let mut result = 0xff000000;
                 for (channel, shift) in [(0, 16), (1, 8), (2, 0)] {
                     let mixed =
-                        (u32::from(src[channel]) * a + ((old >> shift) & 255) * (255 - a) + 127)
+                        (u32::from(sample[channel]) * a + ((old >> shift) & 255) * (255 - a) + 127)
                             / 255;
                     result |= mixed << shift;
                 }
@@ -68,15 +93,33 @@ mod tests {
             &[255, 0, 0, 255, 0, 255, 0, 255],
             [-1.0, 0.0],
             [1.0, 1.0],
+            [1.0; 4],
+            &[],
         );
         f.standard(
             [2, 1],
             &[0, 0, 255, 128, 255, 255, 255, 0],
             [0.0, 0.0],
             [1.0, 1.0],
+            [1.0; 4],
+            &[],
         );
         assert_eq!(f.argb, [0xff007f80u32 as i32, 0xff000000u32 as i32]);
     }
+    #[test]
+    fn monochrome_uses_original_weights_and_retains_alpha() {
+        let mut frame = Frame::black(1, 1);
+        frame.standard(
+            [1, 1],
+            &[255, 0, 0, 128],
+            [0.0; 2],
+            [1.0; 2],
+            [1.0; 4],
+            &[advhd_vm::LayerEffect::Monochrome],
+        );
+        assert_eq!(frame.argb, [0xff262626u32 as i32]);
+    }
+
     #[test]
     fn scaling_uses_image_centre_not_top_left() {
         let mut f = Frame::black(4, 1);
@@ -85,6 +128,8 @@ mod tests {
             &[255, 0, 0, 255, 0, 255, 0, 255],
             [1.0, 0.0],
             [2.0, 1.0],
+            [1.0; 4],
+            &[],
         );
         assert_eq!(
             f.argb,

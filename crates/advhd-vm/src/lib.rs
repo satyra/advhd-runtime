@@ -25,7 +25,7 @@ pub use position_animation::{
 };
 mod scene;
 pub use graphics::{
-    GraphicIdentity, GraphicKind, GraphicsHost, GraphicsHostState, GraphicsStepError,
+    GraphicIdentity, GraphicKind, GraphicsHost, GraphicsHostState, GraphicsStepError, LayerEffect,
     PnaGraphicsHost, ResolvedGraphic, StandardGraphic,
 };
 pub use scene::{NamedSceneEvent, SceneLayer, SceneState};

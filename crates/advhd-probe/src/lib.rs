@@ -944,10 +944,6 @@ pub fn run_opening_scene_probe_with_bgm(
                     continue;
                 }
                 assert_eq!(g.vectors[1], [0.0; 3], "still-frame rotation unsupported");
-                assert_eq!(
-                    g.color, [1.0; 4],
-                    "still-frame color modulation unsupported"
-                );
                 let ImagePayload::Standard(image) = &g.payload else {
                     panic!(
                         "PNA still-frame presentation unsupported at PC {}",
@@ -959,6 +955,8 @@ pub fn run_opening_scene_probe_with_bgm(
                     image.rgba(),
                     [g.vectors[0][0], g.vectors[0][1]],
                     [g.vectors[2][0], g.vectors[2][1]],
+                    g.color,
+                    &g.effects,
                 );
             }
             let advance = present(

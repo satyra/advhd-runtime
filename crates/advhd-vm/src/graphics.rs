@@ -23,6 +23,11 @@ pub enum GraphicKind {
     Pna,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerEffect {
+    Monochrome,
+}
+
 /// Common layer state; payload owns the kind-specific image resources.
 #[derive(Clone)]
 pub struct StandardGraphic<P> {
@@ -40,6 +45,7 @@ pub struct StandardGraphic<P> {
     pub vectors: [[f32; 3]; 3],
     /// Native RGBA at +38, exposed as property 6.
     pub color: [f32; 4],
+    pub effects: Vec<LayerEffect>,
     pub payload: P,
     pub animations: crate::PositionAnimationBank,
 }
@@ -104,6 +110,7 @@ pub enum GraphicsStepError<E> {
     Session(SessionError),
     Host(E),
     Name(crate::NamedStringError),
+    UnsupportedLayerEffect { pc: usize, id: i16 },
 }
 
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
@@ -125,6 +132,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             return self
                 .step_with_scene(scene, resolve_script)
                 .map_err(GraphicsStepError::Session);
+        }
+        if matches!(self.location().opcode, Some(0x42 | 0x43)) {
+            return self.step_layer_effect(scene, host);
         }
         if self.location().opcode == Some(0x45) {
             return self.get_graphic_vector(scene, host);
@@ -292,6 +302,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     association_mode,
                     vectors: [[0.0; 3], [0.0; 3], [1.0; 3]],
                     color: [1.0; 4],
+                    effects: Vec::new(),
                     animations: Default::default(),
                     payload,
                 },
@@ -319,6 +330,45 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             from,
             to: next_pc,
             opcode,
+        }))
+    }
+
+    fn step_layer_effect<H: GraphicsHost, E>(
+        &mut self,
+        scene: &mut SceneState<StandardGraphic<H::Payload>, E>,
+        host: &mut H,
+    ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
+        let pc = self.control.pc;
+        let index = self
+            .control
+            .program
+            .index(pc)
+            .map_err(|e| GraphicsStepError::Session(SessionError::Control(e)))?;
+        let instruction = self.control.program.instructions[index];
+        let end = instruction
+            .operands
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap();
+        let name = host
+            .decode_layer_name(&instruction.operands[..end])
+            .map_err(GraphicsStepError::Host)?;
+        if let Some(layer) = scene.layers.get_mut(&name) {
+            if instruction.opcode == 0x43 {
+                layer.payload.effects.clear();
+            } else {
+                let id = i16::from_le_bytes(instruction.operands[end + 1..].try_into().unwrap());
+                if id != 0 {
+                    return Err(GraphicsStepError::UnsupportedLayerEffect { pc, id });
+                }
+                layer.payload.effects.push(LayerEffect::Monochrome);
+            }
+        }
+        self.control.pc = instruction.next_pc;
+        Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+            from: pc,
+            to: instruction.next_pc,
+            opcode: instruction.opcode,
         }))
     }
 

@@ -88,6 +88,7 @@ fn scene(enabled: bool) -> SceneState<StandardGraphic<Vec<i16>>, ()> {
                     association_mode: 0,
                     vectors: [[0.0; 3], [0.0; 3], [1.0; 3]],
                     color: [1.0; 4],
+                    effects: Vec::new(),
                     payload: vec![],
                     animations: Default::default(),
                 }
