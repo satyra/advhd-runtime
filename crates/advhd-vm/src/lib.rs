@@ -2,6 +2,8 @@
 use advhd_script::{DecodeError, Decoder, Instruction, Profile};
 
 mod clear_layer;
+mod scene;
+pub use scene::{NamedSceneEvent, SceneLayer, SceneState};
 mod coverage;
 pub use clear_layer::clear_layer_cancels_event;
 mod transition_clock;

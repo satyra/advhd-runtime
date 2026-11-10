@@ -120,7 +120,29 @@ fn resume_real_opening_message_window() {
             opcode: 0x37
         }))
     );
-    println!("OPENING window_request=close scene_capture=stage1 host_events=injected resumed_pc=5 next_blocker=0x37 text_wait_reached=false rendered=false");
+    // Explicit synthetic scene: exercises real script execution and owned state
+    // deletion, but is not a reconstruction of the original title-menu scene.
+    let mut scene: advhd_vm::SceneState<(), ()> = Default::default();
+    assert!(scene
+        .insert_layer(
+            vec![97],
+            advhd_vm::SceneLayer {
+                associated_name: vec![],
+                payload: ()
+            }
+        )
+        .is_ok());
+    let result = vm.run_with_scene(&mut scene, 100, |_| None, |_| {});
+    assert_eq!(result.steps, 1);
+    assert!(scene.layer_order().is_empty());
+    assert_eq!(
+        result.stop,
+        RunStop::Blocked(SessionError::Control(VmError::UnsupportedOpcode {
+            pc: 8,
+            opcode: 0x33
+        }))
+    );
+    println!("OPENING window_request=close scene_capture=stage1 host_events=injected scene=synthetic clear_layers=executed resumed_pc=8 next_blocker=0x33 text_wait_reached=false rendered=false");
 }
 
 #[test]

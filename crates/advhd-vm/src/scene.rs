@@ -1,0 +1,153 @@
+//! Owned scene subset for the candidate 1.9.9.10 profile.
+//! Backend resources belong to layer payloads and are released by their Drop.
+use std::collections::BTreeMap;
+
+use crate::{
+    clear_layer_cancels_event, NativeScriptVm, ScriptStepOutcome, SessionError, StepOutcome,
+};
+
+pub struct SceneLayer<T> {
+    /// Native object +0x168; its higher-level meaning is not yet established.
+    pub associated_name: Vec<u16>,
+    pub payload: T,
+}
+
+pub struct NamedSceneEvent<T> {
+    pub kind: u32,
+    pub name: Vec<u16>,
+    pub payload: T,
+}
+
+/// The host supplies the actual scene; the VM never invents an empty one.
+/// Names are decoded UTF-16 without a terminating NUL.
+pub struct SceneState<L, E> {
+    layers: BTreeMap<Vec<u16>, SceneLayer<L>>,
+    order: Vec<Vec<u16>>,
+    events: Vec<NamedSceneEvent<E>>,
+    dirty: bool,
+}
+
+impl<L, E> Default for SceneState<L, E> {
+    fn default() -> Self {
+        Self {
+            layers: BTreeMap::new(),
+            order: Vec::new(),
+            events: Vec::new(),
+            dirty: false,
+        }
+    }
+}
+
+impl<L, E> SceneState<L, E> {
+    /// Duplicate names are rejected without replacing/releasing the old layer.
+    pub fn insert_layer(
+        &mut self,
+        name: Vec<u16>,
+        layer: SceneLayer<L>,
+    ) -> Result<(), SceneLayer<L>> {
+        match self.layers.entry(name.clone()) {
+            std::collections::btree_map::Entry::Occupied(_) => Err(layer),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(layer);
+                self.order.push(name);
+                self.dirty = true;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn layer(&self, name: &[u16]) -> Option<&SceneLayer<L>> {
+        self.layers.get(name)
+    }
+    pub fn layer_order(&self) -> &[Vec<u16>] {
+        &self.order
+    }
+    pub fn events(&self) -> &[NamedSceneEvent<E>] {
+        &self.events
+    }
+    pub fn push_event(&mut self, event: NamedSceneEvent<E>) {
+        self.events.push(event);
+    }
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    fn remove_layer(&mut self, name: &[u16]) {
+        if let Some(layer) = self.layers.remove(name) {
+            self.order.retain(|item| item != name);
+            drop(layer);
+            self.dirty = true;
+        }
+    }
+
+    /// One scan of remaining objects, mirroring 0x498180. This is deliberately
+    /// not recursive. Returned names are for the caller's subsequent event pass.
+    pub fn remove_associated_layers(&mut self, selector: &[u16]) -> Vec<Vec<u16>> {
+        let names: Vec<_> = self
+            .layers
+            .iter()
+            .filter(|(_, layer)| layer.associated_name == selector)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in &names {
+            self.remove_layer(name);
+        }
+        names
+    }
+
+    pub fn cancel_layer_events(&mut self, selector: &[u16]) {
+        self.events
+            .retain(|event| !clear_layer_cancels_event(event.kind, &event.name, selector));
+    }
+
+    /// Opcode 37's verified wildcard branch. Captured transition images are
+    /// owned separately by the renderer and must not be attached as layers.
+    pub fn clear_all_layers(&mut self) {
+        while let Some((name, layer)) = self.layers.pop_first() {
+            self.order.retain(|item| item != &name);
+            drop(layer);
+        }
+        self.dirty = true;
+        self.cancel_layer_events(&[42]);
+        // The native associated-layer pass now sees an empty layer map.
+    }
+}
+
+impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
+    /// Execute with an explicitly supplied scene. Non-scene instructions retain
+    /// the usual pending-window/capture and call-resolution behavior.
+    /// Payloads must own their backend resources; metadata-only payloads only
+    /// provide a headless state test, not graphics execution.
+    pub fn step_with_scene<L, E>(
+        &mut self,
+        scene: &mut SceneState<L, E>,
+        resolve: impl FnMut(&[u8]) -> Option<&'program crate::NativeProgram<'bytes>>,
+    ) -> Result<ScriptStepOutcome, SessionError> {
+        if self.pending_window.is_some() || self.pending_capture.is_some() {
+            return self.step(resolve);
+        }
+        let pc = self.control.pc;
+        let index = self
+            .control
+            .program
+            .index(pc)
+            .map_err(SessionError::Control)?;
+        let Some(instruction) = self.control.program.instructions.get(index) else {
+            return self.step(resolve);
+        };
+        if instruction.opcode != 0x37 {
+            return self.step(resolve);
+        }
+        if instruction.operands != b"*\0" {
+            return Err(SessionError::UnsupportedLayerSelector { pc });
+        }
+        let next = instruction.next_pc;
+        scene.clear_all_layers();
+        self.control.pc = next;
+        Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+            from: pc,
+            to: next,
+            opcode: 0x37,
+        }))
+    }
+}

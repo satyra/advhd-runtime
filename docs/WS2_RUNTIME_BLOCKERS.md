@@ -1,5 +1,10 @@
 # WS2 推进阻塞清单
 
+第二十轮增量：显式 SceneState 支持 37 星号全清及独立关联删除子步骤。
+真实开场脚本搭配合成场景和注入的 16/64 完成事件，推进至 PC=8 / 33；
+尚无实际渲染，37 的其他选择器和类型专属后端清理仍未完成。
+见 [第二十轮](compatibility/otohime-ws2-round20.md)。
+
 第十九轮增量：37 的精确同名事件过滤已通过原 x86 函数的 1,024 个事件观察比对；
 场景对象销毁仍未接入，VM 仍停在 PC=5 / 37。33 已确认调用
 `getGraphicsArcFileName`，尚无执行支持。见 [第十九轮](compatibility/otohime-ws2-round19.md)。

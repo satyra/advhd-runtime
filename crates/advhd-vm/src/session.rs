@@ -116,6 +116,7 @@ pub enum ScriptStepOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionError {
+    UnsupportedLayerSelector { pc: usize },
     NoSceneCaptureRequest,
     SceneCaptureTokenMismatch { expected: u64, received: u64 },
     SceneCaptureIdsExhausted,
@@ -133,6 +134,10 @@ pub enum SessionError {
 impl std::fmt::Display for SessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::UnsupportedLayerSelector { pc } => write!(
+                f,
+                "VM at 0x{pc:X}: unverified layer selector; only * is supported"
+            ),
             Self::NoSceneCaptureRequest => write!(f, "no pending scene capture request"),
             Self::SceneCaptureTokenMismatch { expected, received } => write!(
                 f,

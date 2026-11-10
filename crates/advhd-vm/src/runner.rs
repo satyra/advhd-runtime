@@ -62,11 +62,36 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         &mut self,
         max_steps: usize,
         mut resolve: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
+        trace: impl FnMut(StepTrace<'program>),
+    ) -> RunOutcome {
+        self.run_using(max_steps, |vm| vm.step(&mut resolve), trace)
+    }
+
+    /// Run against the host's explicit scene; retains the same budget and trace
+    /// semantics as `run`. No implicit scene or renderer completion is supplied.
+    pub fn run_with_scene<L, E>(
+        &mut self,
+        scene: &mut crate::SceneState<L, E>,
+        max_steps: usize,
+        mut resolve: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
+        trace: impl FnMut(StepTrace<'program>),
+    ) -> RunOutcome {
+        self.run_using(
+            max_steps,
+            |vm| vm.step_with_scene(scene, &mut resolve),
+            trace,
+        )
+    }
+
+    fn run_using(
+        &mut self,
+        max_steps: usize,
+        mut step: impl FnMut(&mut Self) -> Result<ScriptStepOutcome, SessionError>,
         mut trace: impl FnMut(StepTrace<'program>),
     ) -> RunOutcome {
         for steps in 0..max_steps {
             let before = self.location();
-            let result = self.step(&mut resolve);
+            let result = step(self);
             trace(StepTrace {
                 before,
                 after: self.location(),
