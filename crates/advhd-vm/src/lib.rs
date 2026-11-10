@@ -57,6 +57,8 @@ mod text_markup;
 pub use text_markup::{TextMarkup, UnsupportedTextMarkup};
 mod speaker;
 pub use speaker::{SpeakerError, SpeakerHost};
+mod read_lines;
+pub use read_lines::{InvalidReadLine, ReadLines};
 mod runner;
 pub use message_window::{
     MessageWindowOperation, MessageWindowPhase, MessageWindowProgress, MessageWindowRequest,
