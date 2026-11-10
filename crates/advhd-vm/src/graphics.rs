@@ -28,6 +28,7 @@ pub struct StandardGraphic<P> {
     /// Native vectors at +08, +14, +20 (position/rotation/scale candidates).
     pub vectors: [[f32; 3]; 3],
     pub payload: P,
+    pub animations: crate::PositionAnimationBank,
 }
 
 /// The host implements actual name conversion/configuration, resource loading,
@@ -79,6 +80,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.pending_capture.is_some()
             || self.transition.waiting
             || self.timers.waiting.is_some()
+            || self.animations.waiting.is_some()
         {
             return self
                 .step_with_scene(scene, resolve_script)
@@ -156,6 +158,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     option: parameters.option_value,
                     association_mode,
                     vectors: [[0.0; 3], [0.0; 3], [1.0; 3]],
+                    animations: Default::default(),
                     payload,
                 },
             };

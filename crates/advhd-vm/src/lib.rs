@@ -2,6 +2,8 @@
 use advhd_script::{DecodeError, Decoder, Instruction, Profile};
 
 mod animation_scalar;
+mod animation_session;
+pub use animation_session::AnimationError;
 mod clear_layer;
 pub use animation_scalar::{AnimationCurve, OneShotAnimationScalar};
 mod graphics;

@@ -16,6 +16,8 @@ pub enum RuntimeRequirement {
     StandardGraphicsHost,
     SingleLayerOrderScene,
     LayerVectorHost,
+    AnimationHost,
+    UnsupportedAnimationParameters,
     UnsupportedLayerProperty(u16),
     UnsupportedLayerSelector,
     UnsupportedSceneCaptureMode(u8),
@@ -59,6 +61,32 @@ impl NativeProgram<'_> {
                         TimerStateHost
                     } else {
                         UnsupportedTimerCallback
+                    }
+                }
+                0x47 => {
+                    let p = advhd_script::native_animation::AnimationParameters::parse(
+                        instruction.operands,
+                    )
+                    .unwrap();
+                    if p.group == 1 && p.curve <= 3 && p.repeat == 0 {
+                        AnimationHost
+                    } else {
+                        UnsupportedAnimationParameters
+                    }
+                }
+                0x48 => {
+                    let p = advhd_script::native_animation::AnimationWaitParameters::parse(
+                        instruction.operands,
+                    )
+                    .unwrap();
+                    if p.flag == 0
+                        && p.callback.is_empty()
+                        && matches!(p.wait_mode, 0 | 2)
+                        && p.repeat_override >= 0
+                    {
+                        AnimationHost
+                    } else {
+                        UnsupportedAnimationParameters
                     }
                 }
                 0x33 => StandardGraphicsHost,

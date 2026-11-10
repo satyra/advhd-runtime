@@ -1018,7 +1018,7 @@ fn opening_state_trace(include_transition: bool, include_next_layer: bool) {
             }
         }
         assert_eq!(counts, [9, 4]);
-        eprintln!("OPENING_ANIMATION_PARAMETERS create=9 start=4 parsed=true executed=false");
+        eprintln!("OPENING_ANIMATION_PARAMETERS create=9 start=4 parsed=true scope=linear_scan_not_execution");
     }
     let mut graphics_names = Vec::new();
     while let Some(i) = scan.next_instruction().unwrap() {
@@ -1086,8 +1086,62 @@ fn opening_state_trace(include_transition: bool, include_next_layer: bool) {
     let mut executed = vec![];
     for _ in 0..100 {
         let location = vm.location();
-        if include_next_layer && location.pc == 331 {
+        if include_next_layer && location.pc == 396 {
             break;
+        }
+        if include_next_layer && matches!(location.opcode, Some(0x47 | 0x48)) {
+            vm.step_animation(
+                &mut scene,
+                |name| {
+                    if name.is_ascii() {
+                        Ok(name.iter().map(|&b| u16::from(b)).collect())
+                    } else {
+                        Err("fixture only supports observed ASCII names".to_string())
+                    }
+                },
+                || host.prepare_transition_resources(),
+            )
+            .unwrap();
+            executed.push(location.opcode.unwrap());
+            if location.opcode == Some(0x48) {
+                assert_eq!(
+                    vm.step(|_| None).unwrap(),
+                    ScriptStepOutcome::WaitingForAnimation
+                );
+                assert_eq!(
+                    vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                        .unwrap(),
+                    0
+                );
+                let mut completed = false;
+                for _ in 0..1000 {
+                    let count = vm.advance_animations(&mut scene, 16, 16, -1);
+                    if vm.advance_transition(16).completion_event {
+                        assert!(vm.consume_transition_completion(&mut host, true));
+                    }
+                    assert_eq!(
+                        vm.step(|_| None).unwrap(),
+                        ScriptStepOutcome::WaitingForAnimation
+                    );
+                    if count != 0 {
+                        assert_eq!(count, 1);
+                        assert_eq!(
+                            vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                                .unwrap(),
+                            1
+                        );
+                        completed = true;
+                        break;
+                    }
+                    assert_eq!(
+                        vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                            .unwrap(),
+                        0
+                    );
+                }
+                assert!(completed, "animation exceeded bounded frame budget");
+            }
+            continue;
         }
         if include_transition && location.opcode == Some(0x65) {
             host.scene_snapshot = scene
@@ -1217,14 +1271,14 @@ fn opening_state_trace(include_transition: bool, include_next_layer: bool) {
     if include_next_layer {
         expected.extend([
             0x64, 0x37, 0x33, 0x0b, 0x0b, 0x04, 0x3f, 0x05, 0x09, 0x09, 0x09, 0x09, 0x46, 0x46,
-            0x65, 0x45, 0x09, 0x09, 0x45, 0x09, 0x09,
+            0x65, 0x45, 0x09, 0x09, 0x45, 0x09, 0x09, 0x47, 0x48,
         ]);
     }
     assert_eq!(executed, expected);
     assert_eq!(
         vm.control().pc(),
         if include_next_layer {
-            331
+            396
         } else if include_transition {
             106
         } else {
@@ -1244,7 +1298,13 @@ fn opening_state_trace(include_transition: bool, include_next_layer: bool) {
         );
         assert_eq!(layer.payload.vectors[0], [0.0; 3]);
     } else {
-        assert_eq!(layer.payload.vectors[0], [-200.0, -610.0, 0.0]);
+        for (actual, expected) in layer.payload.vectors[0].iter().zip([-1080.0, -610.0, 0.0]) {
+            assert!((*actual - expected).abs() < 0.001);
+        }
+        assert!(!layer
+            .payload
+            .animations
+            .contains(&"effect01".encode_utf16().collect::<Vec<_>>()));
         assert_eq!(layer.payload.vectors[2], [0.85, 0.85, 0.0]);
         assert!(vm.control().flags()[1500] && vm.control().flags()[1632]);
         assert_eq!(&vm.control().numbers()[10..14], &[1.0; 4]);

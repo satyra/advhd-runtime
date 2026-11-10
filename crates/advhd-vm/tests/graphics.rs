@@ -80,6 +80,7 @@ fn reuse_preserves_payload_enabled_association_and_events_replacement_keeps_slot
             SceneLayer {
                 associated_name: vec![],
                 payload: StandardGraphic {
+                    animations: Default::default(),
                     identity: identity(b"b.png"),
                     enabled: true,
                     option: 0,
@@ -128,6 +129,7 @@ fn replacement_preserves_association_and_failed_prepare_keeps_old_state() {
             SceneLayer {
                 associated_name: wide(b"parent"),
                 payload: StandardGraphic {
+                    animations: Default::default(),
                     identity: identity(b"old.png"),
                     enabled: false,
                     option: 7,
@@ -344,6 +346,7 @@ fn read_vectors_match_native_bits_and_ordered_alias_writes() {
                 SceneLayer {
                     associated_name: vec![],
                     payload: StandardGraphic {
+                        animations: Default::default(),
                         identity: identity(b"image"),
                         enabled: true,
                         option: 0,
@@ -407,4 +410,51 @@ fn read_vector_validates_unused_destination_even_when_layer_missing() {
         .unwrap();
     assert_eq!(vm.control().pc(), bytes.len());
     assert_eq!(vm.control().numbers(), [99.0; 8]);
+}
+
+#[test]
+fn standard_graphic_reuse_preserves_running_animation_replacement_drops_it() {
+    let mut bytes = b"\x33a\0one.png\0\x01\x01\x47a\0effect\0\x01\0\x00\x00".to_vec();
+    for value in [10.0f32, 20.0, 0.0, 0.0, 1.0] {
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes.extend(0i16.to_le_bytes());
+    bytes.extend(0.0f32.to_le_bytes());
+    bytes.extend(b"\x48a\0effect\0\0\0\0\0\0\x33a\0one.png\0\x00\x02\x33a\0two.png\0\x01\x01");
+    let program = NativeProgram::decode(&bytes, 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+    let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+    let mut host = Host::default();
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    for _ in 0..2 {
+        vm.step_animation(&mut scene, |name| Ok::<_, ()>(wide(name)), || Ok(()))
+            .unwrap();
+    }
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    assert!(scene
+        .layer(&wide(b"a"))
+        .unwrap()
+        .payload
+        .animations
+        .contains(&wide(b"effect")));
+    assert_eq!(vm.advance_animations(&mut scene, 100, 100, -1), 0);
+    assert_eq!(
+        scene.layer(&wide(b"a")).unwrap().payload.vectors[0],
+        [1.0, 2.0, 0.0]
+    );
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    assert!(!scene
+        .layer(&wide(b"a"))
+        .unwrap()
+        .payload
+        .animations
+        .contains(&wide(b"effect")));
+    assert_eq!(vm.advance_animations(&mut scene, 1000, 1000, -1), 0);
+    assert_eq!(
+        scene.layer(&wide(b"a")).unwrap().payload.vectors[0],
+        [0.0; 3]
+    );
 }

@@ -45,6 +45,16 @@ impl PositionAnimationBank {
         Ok(())
     }
     /// Nonzero override counts additional complete sequence replays.
+    pub fn check_start(&self, name: &[u16]) -> Result<(), PositionAnimationError> {
+        let animation = self
+            .named
+            .get(name)
+            .ok_or(PositionAnimationError::MissingName)?;
+        if animation.running {
+            return Err(PositionAnimationError::AlreadyRunning);
+        }
+        Ok(())
+    }
     pub fn start(&mut self, name: &[u16], replays: u16) -> Result<(), PositionAnimationError> {
         let animation = self
             .named
