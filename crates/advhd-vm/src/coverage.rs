@@ -18,6 +18,9 @@ pub enum RuntimeRequirement {
     LayerVectorHost,
     AnimationHost,
     BgmHost,
+    SoundHost,
+    NamedStringState,
+    UnsupportedSoundWait,
     UnsupportedAnimationParameters,
     UnsupportedLayerProperty(u16),
     UnsupportedLayerSelector,
@@ -53,6 +56,17 @@ impl NativeProgram<'_> {
                 0x05 => ReturnFrame,
                 0x16 => MessageWindowHost,
                 0x1e => BgmHost,
+                0x6e => NamedStringState,
+                0x28 => {
+                    let p =
+                        advhd_script::native_audio::SoundParameters::parse(instruction.operands)
+                            .unwrap();
+                    if p.boolean_byte == 0 {
+                        SoundHost
+                    } else {
+                        UnsupportedSoundWait
+                    }
+                }
                 0x11 => TimerStateHost,
                 0x12 => {
                     let p = advhd_script::native_timers::TimerWaitParameters::parse(

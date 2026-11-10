@@ -1,0 +1,6 @@
+@a|first|1|1
+@b|second|2|1
+@a|replace|2|1
+@|emptykey|3|1
+@b||3|1
+@long_name|@a|4|1

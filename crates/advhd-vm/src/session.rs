@@ -4,6 +4,7 @@ use crate::{NativeControlVm, NativeProgram, StepOutcome, VmError};
 
 /// Immutable-program call subset. The host owns name resolution and script versions.
 pub struct NativeScriptVm<'program, 'bytes> {
+    pub(crate) named_strings: crate::NamedStrings,
     pub(crate) animations: crate::animation_session::AnimationSession,
     pub(crate) timers: crate::timer_session::TimerSession,
     pub(crate) transition: crate::transition_session::TransitionSession,
@@ -19,6 +20,7 @@ pub struct NativeScriptVm<'program, 'bytes> {
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     pub fn new(control: NativeControlVm<'program, 'bytes>, max_depth: usize) -> Self {
         Self {
+            named_strings: Default::default(),
             animations: Default::default(),
             timers: Default::default(),
             transition: Default::default(),

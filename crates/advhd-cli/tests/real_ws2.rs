@@ -780,28 +780,39 @@ fn decode_real_opening_graphics_resource() {
 #[test]
 #[ignore = "requires explicit script, Lua-resolved graphics, and call archives; CPU-only graphics host"]
 fn execute_real_opening_standard_layer() {
-    opening_state_trace(false, false, false);
+    opening_state_trace(false, false, false, false);
 }
 
 #[test]
 #[ignore = "real scripts and pixels, explicit prepared-state host fixture; no renderer or native prefetch"]
 fn execute_real_opening_through_transition_and_timer() {
-    opening_state_trace(true, false, false);
+    opening_state_trace(true, false, false, false);
 }
 
 #[test]
 #[ignore = "requires Lua-resolved next graphics archive; prepared-state fixture without rendering"]
 fn execute_real_opening_next_layer() {
-    opening_state_trace(true, true, false);
+    opening_state_trace(true, true, false, false);
 }
 
 #[test]
 #[ignore = "requires original Bgm archive; PCM state fixture, no audio device"]
 fn execute_real_opening_first_bgm() {
-    opening_state_trace(true, true, true);
+    opening_state_trace(true, true, true, false);
 }
 
-fn opening_state_trace(include_transition: bool, include_next_layer: bool, include_bgm: bool) {
+#[test]
+#[ignore = "requires original Se archive; nonvoice no-duck context and PCM state fixture"]
+fn execute_real_opening_first_sound() {
+    opening_state_trace(true, true, true, true);
+}
+
+fn opening_state_trace(
+    include_transition: bool,
+    include_next_layer: bool,
+    include_bgm: bool,
+    include_sound: bool,
+) {
     use advhd_script::native_graphics::GraphicsLoadParameters;
     use advhd_vm::*;
     use std::rc::Rc;
@@ -1089,17 +1100,66 @@ fn opening_state_trace(include_transition: bool, include_next_layer: bool, inclu
         NativeControlVm::with_numbers(&program, vec![false; 2048], vec![0.0; 64], 0).unwrap(),
         8,
     );
-    let mut audio = include_bgm.then(|| OpeningBgmFixture {
+    let mut audio = include_bgm.then(|| OpeningAudioFixture {
         archive: PathBuf::from(
             env::var_os("ADVHD_BGM_ARCHIVE_PATH").expect("Lua-resolved Bgm archive"),
         ),
         voice: None,
+        se_archive: include_sound.then(|| {
+            PathBuf::from(env::var_os("ADVHD_SE_ARCHIVE_PATH").expect("Lua-resolved Se archive"))
+        }),
+        sounds: BTreeMap::new(),
+        voice_key: "char".encode_utf16().collect(),
+        other_voice_key: "bgv".encode_utf16().collect(),
+        bgm_cut: 100,
+        skip: false,
+        mute: false,
+        associated_scene_objects: 0,
+        stored_sound_associations: 0,
     });
     let mut executed = vec![];
     for _ in 0..100 {
         let location = vm.location();
-        if include_next_layer && location.pc == if include_bgm { 442 } else { 404 } {
+        if include_next_layer
+            && location.pc
+                == if include_sound {
+                    541
+                } else if include_bgm {
+                    442
+                } else {
+                    404
+                }
+        {
             break;
+        }
+        if include_sound && location.opcode == Some(0x6e) {
+            vm.step_named_string(
+                |bytes| {
+                    if !bytes.is_ascii() {
+                        return Err("fixture requires ASCII named strings");
+                    }
+                    Ok(bytes.iter().map(|&b| b as u16).collect())
+                },
+                StringLimits {
+                    max_expansions: 128,
+                    max_units: 32768,
+                },
+            )
+            .unwrap();
+            executed.push(0x6e);
+            continue;
+        }
+        if include_sound && location.opcode == Some(0x28) {
+            // This fixture currently creates only standard graphics; reject
+            // unexpected associations instead of claiming the actor scan works.
+            assert!(scene.layer_order().iter().all(|n| scene
+                .layer(n)
+                .unwrap()
+                .associated_name
+                .is_empty()));
+            vm.step_sound(audio.as_mut().unwrap()).unwrap();
+            executed.push(0x28);
+            continue;
         }
         if include_bgm && location.opcode == Some(0x1e) {
             vm.step_bgm(audio.as_mut().unwrap()).unwrap();
@@ -1266,7 +1326,11 @@ fn opening_state_trace(include_transition: bool, include_next_layer: bool, inclu
                 if include_transition && !include_next_layer && location.pc == 106 {
                     break;
                 }
-                assert!(location.pc == 3 || (include_next_layer && location.pc == 106));
+                assert!(
+                    location.pc == 3
+                        || (include_next_layer && location.pc == 106)
+                        || (include_sound && location.pc == 485)
+                );
                 host.injected_capture = true;
                 vm.scene_captured(request.id).unwrap(); // test-only injected completion
                 executed.push(0x64);
@@ -1302,11 +1366,41 @@ fn opening_state_trace(include_transition: bool, include_next_layer: bool, inclu
         assert!(!voice.finished());
         println!("OPENING_BGM resource=original decoded=true pcm_pull_frames=1024 device_output=false completion_injected=false");
     }
+    if include_sound {
+        expected.extend([0x28, 0x64, 0x37, 0x6e, 0x6e]);
+        let audio = audio.as_mut().unwrap();
+        assert_eq!(audio.sounds.len(), 1);
+        assert_eq!(
+            vm.named_strings()
+                .get(&"@ANIMATION_SETKEY".encode_utf16().collect::<Vec<_>>())
+                .unwrap(),
+            "st02".encode_utf16().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            vm.named_strings()
+                .get(&"@ANIMATION_KEY".encode_utf16().collect::<Vec<_>>())
+                .unwrap(),
+            "st02_ANIME".encode_utf16().collect::<Vec<_>>()
+        );
+        let sound = audio.sounds.values_mut().next().unwrap();
+        assert_eq!(sound.voice.clip().frames(), 10848);
+        assert_eq!(sound.voice.position_frames(), 0);
+        let mut output = vec![0; 10848 * 2 + 2];
+        assert_eq!(sound.voice.read_into(&mut output).unwrap(), 10848 * 2);
+        assert!(output.iter().any(|&v| v != 0));
+        assert!(sound.voice.finished());
+        assert!(sound.associated_name.is_empty());
+        assert_eq!((sound.associated_context, sound.associated_value), (0, 0.0));
+        assert!(!audio.voice.as_ref().unwrap().2.finished());
+        println!("OPENING_SOUND resource=original pcm_frames=10848 separate_bgm_retained=true offline_pull=true device_output=false completion_injected=false");
+    }
     assert_eq!(executed, expected);
     assert_eq!(
         vm.control().pc(),
         if include_next_layer {
-            if include_bgm {
+            if include_sound {
+                541
+            } else if include_bgm {
                 442
             } else {
                 404
@@ -1318,28 +1412,32 @@ fn opening_state_trace(include_transition: bool, include_next_layer: bool, inclu
         }
     );
     assert_eq!(vm.depth(), 0);
-    assert_eq!(scene.layer_order().len(), 1);
-    let layer = scene.layer(&scene.layer_order()[0]).unwrap();
-    if !include_next_layer {
-        assert_eq!(
-            (
-                layer.payload.payload.width(),
-                layer.payload.payload.height()
-            ),
-            (1280, 720)
-        );
-        assert_eq!(layer.payload.vectors[0], [0.0; 3]);
+    if include_sound {
+        assert!(scene.layer_order().is_empty());
     } else {
-        for (actual, expected) in layer.payload.vectors[0].iter().zip([-1080.0, -610.0, 0.0]) {
-            assert!((*actual - expected).abs() < 0.001);
+        assert_eq!(scene.layer_order().len(), 1);
+        let layer = scene.layer(&scene.layer_order()[0]).unwrap();
+        if !include_next_layer {
+            assert_eq!(
+                (
+                    layer.payload.payload.width(),
+                    layer.payload.payload.height()
+                ),
+                (1280, 720)
+            );
+            assert_eq!(layer.payload.vectors[0], [0.0; 3]);
+        } else {
+            for (actual, expected) in layer.payload.vectors[0].iter().zip([-1080.0, -610.0, 0.0]) {
+                assert!((*actual - expected).abs() < 0.001);
+            }
+            assert!(!layer
+                .payload
+                .animations
+                .contains(&"effect01".encode_utf16().collect::<Vec<_>>()));
+            assert_eq!(layer.payload.vectors[2], [0.85, 0.85, 0.0]);
+            assert!(vm.control().flags()[1500] && vm.control().flags()[1632]);
+            assert_eq!(&vm.control().numbers()[10..14], &[1.0; 4]);
         }
-        assert!(!layer
-            .payload
-            .animations
-            .contains(&"effect01".encode_utf16().collect::<Vec<_>>()));
-        assert_eq!(layer.payload.vectors[2], [0.85, 0.85, 0.0]);
-        assert!(vm.control().flags()[1500] && vm.control().flags()[1632]);
-        assert_eq!(&vm.control().numbers()[10..14], &[1.0; 4]);
     }
     println!("OPENING_STATE_TRACE from_pc=0 resumed_pc={} transition_fixture={} host_events=injected resource=original rendered=false native_prefetch=false text_wait_reached=false", vm.control().pc(), include_transition);
 }
@@ -1465,11 +1563,20 @@ fn streamed_resource_payload(path: &Path, name: &str) -> io::Result<Vec<u8>> {
 
 // Explicit unity-volume, full-clip state fixture. Routing comes from the
 // externally evaluated original Lua; this is not a production Lua adapter.
-struct OpeningBgmFixture {
+struct OpeningAudioFixture {
     archive: PathBuf,
     voice: Option<(Vec<u16>, Vec<u16>, advhd_audio::PcmVoice)>,
+    se_archive: Option<PathBuf>,
+    sounds: BTreeMap<Vec<u16>, FixtureSound>,
+    voice_key: Vec<u16>,
+    other_voice_key: Vec<u16>,
+    bgm_cut: i32,
+    skip: bool,
+    mute: bool,
+    associated_scene_objects: usize,
+    stored_sound_associations: usize,
 }
-impl advhd_vm::BgmHost for OpeningBgmFixture {
+impl advhd_vm::BgmHost for OpeningAudioFixture {
     type Error = String;
     fn decode_slot(&mut self, bytes: &[u8]) -> Result<Vec<u16>, String> {
         if !bytes.is_ascii() {
@@ -1493,11 +1600,13 @@ impl advhd_vm::BgmHost for OpeningBgmFixture {
             .is_some_and(|(s, r, _)| s == slot && r == resource))
     }
     fn resolve_archive(&mut self, slot: &[u16], _: &[u16]) -> Result<Vec<u16>, String> {
-        if String::from_utf16(slot).map_err(|e| e.to_string())? != "bgm01" {
-            return Err("fixture has no Lua route for this slot".into());
-        }
-        Ok(self
-            .archive
+        let slot = String::from_utf16(slot).map_err(|e| e.to_string())?;
+        let path = match slot.as_str() {
+            "bgm01" => &self.archive,
+            "se01" => self.se_archive.as_ref().ok_or("Se route not provided")?,
+            _ => return Err("fixture has no Lua route for this slot".into()),
+        };
+        Ok(path
             .file_name()
             .unwrap()
             .to_string_lossy()
@@ -1545,6 +1654,74 @@ impl advhd_vm::BgmHost for OpeningBgmFixture {
         let voice =
             advhd_audio::PcmVoice::new(clip, p.control_i16).map_err(|e| format!("{e:?}"))?;
         self.voice = Some((slot.to_vec(), resource.to_vec(), voice));
+        Ok(())
+    }
+}
+
+struct FixtureSound {
+    voice: advhd_audio::PcmVoice,
+    associated_name: Vec<u16>,
+    associated_context: i32,
+    associated_value: f32,
+}
+impl advhd_vm::SoundHost for OpeningAudioFixture {
+    fn prepare_unassociated_sound(&mut self, slot: &[u16], _: &[u16]) -> Result<(), String> {
+        let contains = |key: &[u16]| key.is_empty() || slot.windows(key.len()).any(|w| w == key);
+        if self.skip
+            || self.mute
+            || self.bgm_cut != 100
+            || self.associated_scene_objects != 0
+            || self.stored_sound_associations != 0
+            || contains(&self.voice_key)
+            || contains(&self.other_voice_key)
+        {
+            return Err("unsupported sound context".into());
+        }
+        Ok(())
+    }
+    fn start_unassociated_sound(
+        &mut self,
+        slot: &[u16],
+        archive: &[u16],
+        resource: &[u16],
+        p: advhd_vm::SoundStart,
+    ) -> Result<(), String> {
+        if p.configuration_volume != 100
+            || p.level != 10
+            || p.first_nonzero
+            || p.first_ticks != 0
+            || p.second_ticks != 0
+            || p.control_a != 0
+            || p.control_b != 0
+            || p.control_u8 != 1
+            || p.control_u32 != 0
+        {
+            return Err("unsupported sound device controls".into());
+        }
+        let path = self.se_archive.as_ref().ok_or("Se archive not supplied")?;
+        let expected: Vec<u16> = path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .encode_utf16()
+            .collect();
+        if archive != expected {
+            return Err("sound archive identity mismatch".into());
+        }
+        let name = String::from_utf16(resource).map_err(|e| e.to_string())?;
+        let bytes = streamed_resource_payload(path, &name).map_err(|e| e.to_string())?;
+        let clip = advhd_audio::PcmClip::decode_vorbis(&bytes, 44_100 * 60 * 10)
+            .map_err(|e| format!("{e:?}"))?;
+        let voice = advhd_audio::PcmVoice::new(clip, p.repeats).map_err(|e| format!("{e:?}"))?;
+        self.sounds.insert(
+            slot.to_vec(),
+            FixtureSound {
+                voice,
+                associated_name: vec![],
+                associated_context: 0,
+                associated_value: 0.0,
+            },
+        );
         Ok(())
     }
 }

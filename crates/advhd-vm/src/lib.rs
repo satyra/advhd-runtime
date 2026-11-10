@@ -6,6 +6,12 @@ mod animation_session;
 mod bgm_session;
 pub use animation_session::AnimationError;
 pub use bgm_session::{BgmError, BgmHost, BgmStart};
+mod sound_session;
+pub use sound_session::{SoundError, SoundHost, SoundStart};
+mod named_strings;
+pub use named_strings::{
+    NamedStringError, NamedStringStepError, NamedStrings, StringLimits, StringMode,
+};
 mod clear_layer;
 pub use animation_scalar::{AnimationCurve, OneShotAnimationScalar};
 mod graphics;
