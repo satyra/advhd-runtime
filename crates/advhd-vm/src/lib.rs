@@ -1,6 +1,9 @@
 //! Experimental native-profile control subset. Unsupported effects always stop.
 use advhd_script::{DecodeError, Decoder, Instruction, Profile};
 
+mod session;
+pub use session::{NativeScriptVm, ScriptStepOutcome, SessionError};
+
 #[derive(Debug)]
 pub struct NativeProgram<'a> {
     instructions: Vec<Instruction<'a>>,
@@ -39,6 +42,7 @@ impl<'a> NativeProgram<'a> {
 pub struct NativeControlVm<'program, 'bytes> {
     program: &'program NativeProgram<'bytes>,
     flags: Vec<bool>,
+    numbers: Vec<f32>,
     pc: usize,
 }
 
@@ -48,10 +52,21 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
         initial_flags: Vec<bool>,
         entry_pc: usize,
     ) -> Result<Self, VmError> {
+        Self::with_numbers(program, initial_flags, Vec::new(), entry_pc)
+    }
+
+    /// Numeric storage is supplied by the host; capacity/defaults are not inferred.
+    pub fn with_numbers(
+        program: &'program NativeProgram<'bytes>,
+        initial_flags: Vec<bool>,
+        initial_numbers: Vec<f32>,
+        entry_pc: usize,
+    ) -> Result<Self, VmError> {
         program.index(entry_pc)?;
         Ok(Self {
             program,
             flags: initial_flags,
+            numbers: initial_numbers,
             pc: entry_pc,
         })
     }
@@ -61,6 +76,9 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
     }
     pub fn flags(&self) -> &[bool] {
         &self.flags
+    }
+    pub fn numbers(&self) -> &[f32] {
+        &self.numbers
     }
 
     pub fn step(&mut self) -> Result<StepOutcome, VmError> {
@@ -72,31 +90,67 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
         let args = instruction.operands;
         let mut next = instruction.next_pc;
         let mut write = None;
+        let mut numeric_write = None;
         match instruction.opcode {
             0x02 | 0x06 => next = u32::from_le_bytes(args[..4].try_into().unwrap()) as usize,
             0x0B => {
                 let index = self.flag_index(args)?;
                 write = Some((index, args[2] != 0));
             }
+            0x09 => {
+                let config = args[0];
+                if config > 4 {
+                    return Err(VmError::UnsupportedArithmetic {
+                        pc: self.pc,
+                        config,
+                    });
+                }
+                let index = self.number_index(&args[1..])?;
+                let left = self.numbers[index];
+                let right = f32::from_le_bytes(args[3..7].try_into().unwrap());
+                let value = match config {
+                    0 => right,
+                    1 => right + left,
+                    2 => left - right,
+                    3 => right * left,
+                    4 if right == 0.0 => return Err(VmError::DivisionByZero { pc: self.pc }),
+                    4 => left / right,
+                    _ => unreachable!(),
+                };
+                numeric_write = Some((index, value));
+            }
             0x01 => {
                 let config = args[0];
-                if config > 5 {
+                if config > 5 && !(0x80..=0x85).contains(&config) {
                     return Err(VmError::UnsupportedCondition {
                         pc: self.pc,
                         config,
                     });
                 }
-                let index = self.flag_index(&args[1..])?;
-                let left = self.flags[index];
-                let right = f32::from_le_bytes(args[3..7].try_into().unwrap()) != 0.0;
-                let condition = match config {
-                    0 => left >= right,
-                    1 => left <= right,
-                    2 => left == right,
-                    3 => left != right,
-                    4 => left & !right,
-                    5 => !left & right,
-                    _ => unreachable!(),
+                let right = f32::from_le_bytes(args[3..7].try_into().unwrap());
+                let condition = if config & 0x80 != 0 {
+                    let left = self.numbers[self.number_index(&args[1..])?];
+                    match config & 0x3f {
+                        0 => left >= right,
+                        1 => left <= right,
+                        2 => left == right,
+                        3 => left != right,
+                        4 => left > right,
+                        5 => left < right,
+                        _ => unreachable!(),
+                    }
+                } else {
+                    let left = self.flags[self.flag_index(&args[1..])?];
+                    let right = right != 0.0;
+                    match config {
+                        0 => left >= right,
+                        1 => left <= right,
+                        2 => left == right,
+                        3 => left != right,
+                        4 => left & !right,
+                        5 => !left & right,
+                        _ => unreachable!(),
+                    }
                 };
                 if !condition {
                     let primary = u32::from_le_bytes(args[7..11].try_into().unwrap());
@@ -115,6 +169,9 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
         if let Some((index, value)) = write {
             self.flags[index] = value;
         }
+        if let Some((index, value)) = numeric_write {
+            self.numbers[index] = value;
+        }
         let from = self.pc;
         self.pc = next;
         Ok(StepOutcome::Advanced {
@@ -122,6 +179,18 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
             to: next,
             opcode: instruction.opcode,
         })
+    }
+
+    fn number_index(&self, bytes: &[u8]) -> Result<usize, VmError> {
+        let index = i16::from_le_bytes(bytes[..2].try_into().unwrap());
+        if index < 0 || index as usize >= self.numbers.len() {
+            return Err(VmError::NumberIndexOutOfBounds {
+                pc: self.pc,
+                index,
+                count: self.numbers.len(),
+            });
+        }
+        Ok(index as usize)
     }
 
     fn flag_index(&self, bytes: &[u8]) -> Result<usize, VmError> {
@@ -150,6 +219,9 @@ pub enum VmError {
     InvalidPc { pc: usize },
     UnsupportedOpcode { pc: usize, opcode: u8 },
     UnsupportedCondition { pc: usize, config: u8 },
+    UnsupportedArithmetic { pc: usize, config: u8 },
+    DivisionByZero { pc: usize },
+    NumberIndexOutOfBounds { pc: usize, index: i16, count: usize },
     FlagIndexOutOfBounds { pc: usize, index: i16, count: usize },
 }
 
@@ -172,6 +244,14 @@ impl std::fmt::Display for VmError {
             Self::FlagIndexOutOfBounds { pc, index, count } => write!(
                 f,
                 "VM at 0x{pc:X}: flag index {index} outside count {count}"
+            ),
+            Self::UnsupportedArithmetic { pc, config } => {
+                write!(f, "VM at 0x{pc:X}: unsupported arithmetic 0x{config:02X}")
+            }
+            Self::DivisionByZero { pc } => write!(f, "VM at 0x{pc:X}: division by zero"),
+            Self::NumberIndexOutOfBounds { pc, index, count } => write!(
+                f,
+                "VM at 0x{pc:X}: number index {index} outside count {count}"
             ),
         }
     }

@@ -32,7 +32,7 @@ cargo run -p advhd-cli -- inspect-ws2-19910-flow-raw path/to/raw.ws2
 - `advhd-image` 提供 `Pna::parse`。记录借用完整的 40 字节元数据和原始 payload。容器还保留未知头部字节和最后一条 payload 之后的尾随字节。
 - `advhd-image::decode_png_rgba8` 提供带预算的静态 PNG 原始 RGBA8 解码；不做颜色管理或 PNA alpha 语义转换。16 位 PNG/APNG 显式拒绝。规格见 [PNG 解码](docs/PNG_DECODE_SPEC.md)。
 - `decode_embedded_png_rgba8` 同时返回 IEND 后的原始尾随切片，供存在尾随数据的 ARC 图像条目使用；严格单图入口仍拒绝尾随。尾随字节语义未知，不自动丢弃。
-- `advhd-vm` 提供实验性的 `NativeProgram` / `NativeControlVm`：仅支持 `02/06` 直接跳转、`0B` 标志写入和 `01` 配置 0..5 的标志对常量比较。初始标志状态由调用方提供，其余指令明确停止；不是游戏播放器，见[控制 VM 规格](docs/WS2_CONTROL_VM.md)。
+- `advhd-vm` 提供实验性的 `NativeProgram` / `NativeControlVm`：支持 `02/06` 直接跳转、`0B` 标志写入、`01` 标志/数值对立即常量比较和 `09` 立即数赋值及四则运算。`NativeScriptVm` 提供宿主显式解析目标的 `04/05` 调用/返回。初始变量由宿主提供，间接寻址、未知效果仍停止；不是游戏播放器，见[控制 VM 规格](docs/WS2_CONTROL_VM.md)和[数值与调用规格](docs/WS2_FLOAT_CALL_SPEC.md)。
 - `advhd-core` 只提供平台无关的资源扩展名分类；本机目录扫描已移至 CLI 的 `host` 模块。
 - `advhd-resource` 提供资源源、随机读取及有界整文件读取接口。CLI 通过本机文件适配调用，核心接口不使用路径或 Android URI。ARC/PNA 的字节切片解析 API 保持不变。
 - `advhd-script` 提供候选 profile 下的 WS2 字节结构解码，返回借用的原始操作数与 PC，保留未知字段，不执行变量/控制流。支持范围见 [WS2 解码规格](docs/WS2_DECODE_SPEC.md)与[当前样本布局全集](docs/WS2_NATIVE_LAYOUTS.md)。

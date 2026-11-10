@@ -11,6 +11,86 @@ use advhd_archive::{PayloadTransform, WillV2Archive};
 use advhd_script::{DecodeErrorKind, Decoder, Footer8Envelope, Profile};
 
 #[test]
+#[ignore = "requires game archives; isolated calls with explicit sample name mapping, not gameplay"]
+fn step_real_ws2_calls() {
+    use advhd_vm::{
+        NativeControlVm, NativeProgram, NativeScriptVm, ScriptStepOutcome, SessionError,
+    };
+    let directory = PathBuf::from(env::var_os("ADVHD_SAMPLE_DIR").expect("set ADVHD_SAMPLE_DIR"));
+    let mut bodies = Vec::new();
+    for path in archive_paths(&directory).unwrap() {
+        let bytes = read_archive(&path).unwrap();
+        let archive = WillV2Archive::parse(&bytes).unwrap();
+        for entry in archive.entries().iter().filter(|e| is_ws2(e.name())) {
+            let envelope = Footer8Envelope::split_raw(entry.raw_payload()).unwrap();
+            let body: Vec<u8> = envelope
+                .encoded_body
+                .iter()
+                .map(|b| b.rotate_right(2))
+                .collect();
+            bodies.push((
+                entry.name()[..entry.name().len() - 4].to_ascii_uppercase(),
+                body,
+            ));
+        }
+    }
+    let programs: Vec<_> = bodies
+        .iter()
+        .map(|(_, body)| NativeProgram::decode(body, 1_000_000).unwrap())
+        .collect();
+    // Explicit test-fixture policy only. This does not specify native resource precedence.
+    let mut names: BTreeMap<&[u8], usize> = BTreeMap::new();
+    for (index, (name, body)) in bodies.iter().enumerate() {
+        if let Some(&old) = names.get(name.as_bytes()) {
+            assert_eq!(body, &bodies[old].1, "ambiguous sample basename");
+        } else {
+            names.insert(name.as_bytes(), index);
+        }
+    }
+    let (mut calls, mut unresolved, mut empty_returns) = (0, 0, 0);
+    for (index, (_, body)) in bodies.iter().enumerate() {
+        let mut decoder = Decoder::new(body, Profile::AdvHd19910Candidate);
+        while let Some(i) = decoder.next_instruction().unwrap() {
+            if !matches!(i.opcode, 4 | 5) {
+                continue;
+            }
+            let mut vm = NativeScriptVm::new(
+                NativeControlVm::new(&programs[index], vec![], i.pc).unwrap(),
+                1,
+            );
+            let result = vm.step(|name| {
+                names
+                    .get(name.to_ascii_uppercase().as_slice())
+                    .map(|&n| &programs[n])
+            });
+            if i.opcode == 5 {
+                assert_eq!(result, Err(SessionError::EmptyStack { pc: i.pc }));
+                empty_returns += 1;
+            } else if result == Err(SessionError::MissingTarget { pc: i.pc }) {
+                assert_eq!(vm.control().pc(), i.pc);
+                assert_eq!(vm.depth(), 0);
+                unresolved += 1;
+            } else {
+                assert_eq!(
+                    result,
+                    Ok(ScriptStepOutcome::Called {
+                        from: i.pc,
+                        return_pc: i.next_pc
+                    })
+                );
+                assert_eq!(vm.control().pc(), 0);
+                assert_eq!(vm.depth(), 1);
+                calls += 1;
+            }
+        }
+    }
+    assert!(calls > 0 && empty_returns > 0);
+    println!(
+        "CALLS resolved={calls} unresolved={unresolved} isolated_empty_returns={empty_returns}"
+    );
+}
+
+#[test]
 #[ignore = "requires game archives in ADVHD_SAMPLE_DIR"]
 fn inspect_real_ws2_raw_footer_boundaries() {
     let directory = PathBuf::from(env::var_os("ADVHD_SAMPLE_DIR").expect("set ADVHD_SAMPLE_DIR"));
@@ -278,6 +358,12 @@ fn audit_real_ws2_direct_transfers() {
 fn step_real_ws2_control_subset() {
     use advhd_vm::{NativeControlVm, NativeProgram, VmError};
     let directory = PathBuf::from(env::var_os("ADVHD_SAMPLE_DIR").expect("set ADVHD_SAMPLE_DIR"));
+    let (
+        mut numeric_conditions,
+        mut numeric_writes,
+        mut unsupported_arithmetic,
+        mut zero_divisions,
+    ) = (0, 0, 0, 0);
     let (mut scripts, mut writes, mut jumps, mut conditions, mut unsupported_conditions) =
         (0, 0, 0, 0, 0);
     for path in archive_paths(&directory).unwrap() {
@@ -307,6 +393,49 @@ fn step_real_ws2_control_subset() {
                         );
                         jumps += 1;
                     }
+                    0x09 => {
+                        let config = i.operands[0];
+                        let index = i16::from_le_bytes(i.operands[1..3].try_into().unwrap());
+                        if config > 4 {
+                            let mut vm = NativeControlVm::new(&program, vec![], i.pc).unwrap();
+                            assert_eq!(
+                                vm.step(),
+                                Err(VmError::UnsupportedArithmetic { pc: i.pc, config })
+                            );
+                            unsupported_arithmetic += 1;
+                            continue;
+                        }
+                        assert!(index >= 0);
+                        let rhs = f32::from_le_bytes(i.operands[3..7].try_into().unwrap());
+                        let mut vm = NativeControlVm::with_numbers(
+                            &program,
+                            vec![],
+                            vec![2.0; index as usize + 2],
+                            i.pc,
+                        )
+                        .unwrap();
+                        if config == 4 && rhs == 0.0 {
+                            assert_eq!(vm.step(), Err(VmError::DivisionByZero { pc: i.pc }));
+                            assert_eq!(vm.pc(), i.pc);
+                            assert_eq!(vm.numbers()[index as usize], 2.0);
+                            zero_divisions += 1;
+                        } else {
+                            let expected = match config {
+                                0 => rhs,
+                                1 => rhs + 2.0,
+                                2 => 2.0 - rhs,
+                                3 => rhs * 2.0,
+                                4 => 2.0 / rhs,
+                                _ => unreachable!(),
+                            };
+                            vm.step().unwrap();
+                            let got = vm.numbers()[index as usize];
+                            assert!(got == expected || got.is_nan() && expected.is_nan());
+                            assert_eq!(vm.pc(), i.next_pc);
+                            numeric_writes += 1;
+                        }
+                        assert_eq!(vm.numbers()[index as usize + 1], 2.0);
+                    }
                     0x0B => {
                         let index = i16::from_le_bytes(i.operands[..2].try_into().unwrap());
                         assert!(index >= 0);
@@ -321,7 +450,7 @@ fn step_real_ws2_control_subset() {
                     }
                     0x01 => {
                         let config = i.operands[0];
-                        if config > 5 {
+                        if config > 5 && !(0x80..=0x85).contains(&config) {
                             let mut vm = NativeControlVm::new(&program, vec![], i.pc).unwrap();
                             assert_eq!(
                                 vm.step().unwrap_err(),
@@ -333,6 +462,41 @@ fn step_real_ws2_control_subset() {
                         }
                         let index = i16::from_le_bytes(i.operands[1..3].try_into().unwrap());
                         assert!(index >= 0);
+                        if config & 0x80 != 0 {
+                            let rhs = f32::from_le_bytes(i.operands[3..7].try_into().unwrap());
+                            let primary = u32::from_le_bytes(i.operands[7..11].try_into().unwrap());
+                            let fallback =
+                                u32::from_le_bytes(i.operands[11..15].try_into().unwrap());
+                            for left in [-1.0, 0.0, 1.0, f32::NAN] {
+                                let expected = match config & 0x3f {
+                                    0 => left >= rhs,
+                                    1 => left <= rhs,
+                                    2 => left == rhs,
+                                    3 => left != rhs,
+                                    4 => left > rhs,
+                                    5 => left < rhs,
+                                    _ => unreachable!(),
+                                };
+                                let mut vm = NativeControlVm::with_numbers(
+                                    &program,
+                                    vec![],
+                                    vec![left; index as usize + 1],
+                                    i.pc,
+                                )
+                                .unwrap();
+                                vm.step().unwrap();
+                                assert_eq!(
+                                    vm.pc(),
+                                    if expected {
+                                        i.next_pc
+                                    } else {
+                                        (if primary != 0 { primary } else { fallback }) as usize
+                                    }
+                                );
+                                numeric_conditions += 1;
+                            }
+                            continue;
+                        }
                         let rhs = f32::from_le_bytes(i.operands[3..7].try_into().unwrap()) != 0.0;
                         let primary = u32::from_le_bytes(i.operands[7..11].try_into().unwrap());
                         let fallback = u32::from_le_bytes(i.operands[11..15].try_into().unwrap());
@@ -370,5 +534,6 @@ fn step_real_ws2_control_subset() {
         }
     }
     assert!(scripts > 0 && writes > 0 && jumps > 0 && conditions > 0);
+    println!("NUMERIC condition_steps={numeric_conditions} writes={numeric_writes} unsupported_arithmetic={unsupported_arithmetic} zero_divisions={zero_divisions}");
     println!("CONTROL scripts={scripts} flag_writes={writes} direct_jumps={jumps} flag_condition_steps={conditions} unsupported_condition_records={unsupported_conditions}");
 }
