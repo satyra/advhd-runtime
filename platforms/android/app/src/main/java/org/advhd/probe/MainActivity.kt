@@ -47,7 +47,7 @@ class MainActivity : Activity() {
                             subtitle.text = fields[4]
                             waitId = if (fields[3].toBooleanStrict()) fields[1].toLong() else null
                             status.text = "真实脚本 · PC ${fields[2]} · " +
-                                if (waitId != null) "点击字幕继续" else "第三句已显示"
+                                if (waitId != null) "点击字幕继续" else "第九句已显示"
                             subtitle.isClickable = waitId != null
                         }
                         "D", "E" -> {

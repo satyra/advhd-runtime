@@ -56,6 +56,12 @@ pub struct ProbeScope {
     pub extended_stop: usize,
 }
 impl ProbeScope {
+    pub fn first_nine_pages() -> Self {
+        Self {
+            extended_stop: 5169,
+            ..Self::first_three_pages()
+        }
+    }
     pub fn first_three_pages() -> Self {
         Self {
             extended_stop: 3301,
@@ -241,8 +247,12 @@ pub fn run_opening_scene_probe(
             resource: &[u16],
         ) -> Result<GraphicIdentity, String> {
             // Route from the original getGraphicsArcFileName configuration;
-            // this fixture is restricted to the observed opening resource.
-            if resource != "ANA039A.PNA".encode_utf16().collect::<Vec<_>>() {
+            // This fixture implements the observed `an` prefix route only.
+            if !String::from_utf16(resource)
+                .map_err(|e| e.to_string())?
+                .to_ascii_lowercase()
+                .starts_with("an")
+            {
                 return Err("unverified PNA archive route".into());
             }
             Ok(GraphicIdentity {
@@ -353,11 +363,12 @@ pub fn run_opening_scene_probe(
         }
         fn effect_available(&self, index: u16) -> bool {
             // Live scene table and constructor (EDI = scene + 0x24) agree:
-            // 0 -> 5160C0, 22 -> 5196F0, 38 -> 51CDB0. Controller state only, no pixels.
-            matches!(index, 0 | 22 | 38 | 100)
+            // 0 -> 5160C0, 22 -> 5196F0, 38 -> 51CDB0; live table also has
+            // 37 -> 51CC20 and 39 -> 51CF40. Controller state only, no pixels.
+            matches!(index, 0 | 22 | 37 | 38 | 39 | 100)
         }
         fn select_transition(&mut self, index: u16, style: u8) -> Result<(), String> {
-            if !matches!((index, style), (0 | 22 | 38 | 100, 0)) {
+            if !matches!((index, style), (0 | 22 | 37 | 38 | 39 | 100, 0)) {
                 return Err("unverified fixture effect/style".into());
             }
             if index == 100 && self.mask.is_none() {
@@ -488,22 +499,46 @@ pub fn run_opening_scene_probe(
         .map(|b| b.rotate_right(2))
         .collect();
     let called = NativeProgram::decode(&called_body, 1_000_000).unwrap();
-    let pna_call_body = if include_pna {
-        let entry = calls
-            .entries()
-            .iter()
-            .find(|e| e.name().eq_ignore_ascii_case("ANA039A.ws2"))
-            .unwrap();
-        Footer8Envelope::split_raw(entry.raw_payload())
-            .unwrap()
-            .encoded_body
-            .iter()
-            .map(|b| b.rotate_right(2))
-            .collect::<Vec<_>>()
-    } else {
-        vec![]
-    };
-    let pna_call = NativeProgram::decode(&pna_call_body, 1_000_000).unwrap();
+    // Load original scripts referenced by the bounded opening, not a fixed
+    // animation name. Bodies outlive the borrowed NativePrograms below.
+    let mut call_bodies = BTreeMap::new();
+    if include_pna {
+        let mut references = Decoder::new(&body, Profile::AdvHd19910Candidate);
+        while let Some(i) = references.next_instruction().unwrap() {
+            if i.pc >= extended_stop.max(668) {
+                break;
+            }
+            if i.opcode != 0x04 {
+                continue;
+            }
+            let name = &i.operands[..i.operands.len() - 1];
+            if name == call_name || call_bodies.contains_key(name) {
+                continue;
+            }
+            let filename = format!("{}.ws2", std::str::from_utf8(name).unwrap());
+            let entry = calls
+                .entries()
+                .iter()
+                .find(|e| e.name().eq_ignore_ascii_case(&filename))
+                .expect("referenced script missing");
+            let bytes: Vec<_> = Footer8Envelope::split_raw(entry.raw_payload())
+                .unwrap()
+                .encoded_body
+                .iter()
+                .map(|b| b.rotate_right(2))
+                .collect();
+            call_bodies.insert(name.to_vec(), bytes);
+        }
+    }
+    let extra_calls: BTreeMap<_, _> = call_bodies
+        .iter()
+        .map(|(name, bytes)| {
+            (
+                name.clone(),
+                NativeProgram::decode(bytes, 1_000_000).unwrap(),
+            )
+        })
+        .collect();
 
     let graphics_bytes = read_archive(&graphics_path).unwrap();
     let mut host = Host {
@@ -719,9 +754,13 @@ pub fn run_opening_scene_probe(
         type Error = &'static str;
         fn finish_unvoiced_page(&mut self) -> Result<(), Self::Error> {
             // Original Lua initializes getClickVoice=true, getVoiceAllKey="char".
-            // The bounded prefix has no active voice/SE slots; verify this before
-            // taking its no-match stop path. Detached SE fades and BGM survive.
-            if !self.audio.sounds.is_empty() || self.audio.stored_sound_associations != 0 {
+            // getVoiceAllKey is a literal regex search, not all sound slots.
+            // Unrelated SE must survive a click. Voice matches remain unsupported.
+            if self.audio.sounds.keys().any(|name| {
+                name.windows(self.audio.voice_key.len())
+                    .any(|s| s == self.audio.voice_key)
+            }) || self.audio.stored_sound_associations != 0
+            {
                 return Err("voice-stop branch requires additional evidence");
             }
             self.message.text.clear();
@@ -875,6 +914,30 @@ pub fn run_opening_scene_probe(
             continue;
         }
         if include_pna_play && location.opcode == Some(0x52) {
+            let p = advhd_script::native_pna::PnaPlayParameters::parse(
+                opening_instructions[&location.pc].operands,
+            )
+            .unwrap();
+            let limits = StringLimits {
+                max_expansions: 128,
+                max_units: 32768,
+            };
+            let layer = vm
+                .named_strings()
+                .resolve(
+                    &host.decode_layer_name(p.layer).unwrap(),
+                    StringMode::Expanded,
+                    limits,
+                )
+                .unwrap();
+            let animation = vm
+                .named_strings()
+                .resolve(
+                    &host.decode_layer_name(p.animation).unwrap(),
+                    StringMode::Expanded,
+                    limits,
+                )
+                .unwrap();
             vm.step_pna_playback(
                 &mut scene,
                 &mut host,
@@ -895,16 +958,8 @@ pub fn run_opening_scene_probe(
             let mut completed = false;
             for _ in 0..1000 {
                 let count = vm.advance_pna_animations(&mut scene, 16);
-                let graphic = &scene
-                    .layer(&"st02".encode_utf16().collect::<Vec<_>>())
-                    .unwrap()
-                    .payload;
-                let track = graphic
-                    .pna
-                    .as_ref()
-                    .unwrap()
-                    .track(&"st02_ANIME".encode_utf16().collect::<Vec<_>>())
-                    .unwrap();
+                let graphic = &scene.layer(&layer).unwrap().payload;
+                let track = graphic.pna.as_ref().unwrap().track(&animation).unwrap();
                 let frame = track.current_frame().unwrap();
                 if selected.last() != Some(&frame) {
                     selected.push(frame);
@@ -922,7 +977,13 @@ pub fn run_opening_scene_probe(
                 assert_eq!(vm.consume_pna_events(), 0);
             }
             assert!(completed, "PNA clock exceeded frame budget");
-            assert_eq!(selected, [0, 1, 2, 3]);
+            if location.pc < 3301 {
+                assert_eq!(selected, [0, 1, 2, 3]);
+            }
+            if location.pc == 3497 {
+                assert_eq!(selected, [0, 1, 2]);
+            }
+            assert!(!selected.is_empty());
             assert_eq!(vm.consume_pna_events(), 0);
             println!("OPENING_PNA_PLAY selected_frames={selected:?} normal_clock=true event_type=10 completion_injected=false renderer=false");
             continue;
@@ -1211,10 +1272,8 @@ pub fn run_opening_scene_probe(
             |name| {
                 if name == call_name {
                     Some(&called)
-                } else if include_pna && name == b"ANA039A" {
-                    Some(&pna_call)
                 } else {
-                    None
+                    extra_calls.get(name)
                 }
             },
         );
@@ -1240,7 +1299,22 @@ pub fn run_opening_scene_probe(
                         || (extended_stop > 1207
                             && matches!(
                                 location.pc,
-                                1207 | 1548 | 1650 | 1821 | 1919 | 2329 | 2421 | 3004
+                                1207 | 1548
+                                    | 1650
+                                    | 1821
+                                    | 1919
+                                    | 2329
+                                    | 2421
+                                    | 3004
+                                    | 3350
+                                    | 3530
+                                    | 3651
+                                    | 4000
+                                    | 4092
+                                    | 4234
+                                    | 4650
+                                    | 4926
+                                    | 5001
                             ))
                 );
                 host.injected_capture = true;
@@ -1256,6 +1330,19 @@ pub fn run_opening_scene_probe(
             ))) => break,
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
+    }
+    if extended_stop == 5169 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert_eq!(text_state.current.as_ref().unwrap().line_id, 8);
+        assert_eq!(text_state.history.records().len(), 9);
+        assert_eq!(
+            message_calls.iter().filter(|&&c| c == "clear_page").count(),
+            8
+        );
+        assert!(vm.pending_text().is_some());
+        assert_eq!(vm.depth(), 0);
+        println!("OPENING_NINE_PAGES pc=5169 history=9 actual_script=true");
+        return true;
     }
     if extended_stop == 3301 {
         assert_eq!(vm.location().pc, 3301);
@@ -1997,12 +2084,14 @@ impl advhd_vm::AudioStopHost for OpeningAudioFixture {
     }
 }
 
-// This sample includes both standalone PNGs and PNG + exactly four zero bytes.
+// Chip7 sample audit: 256 standalone PNGs and 98 PNGs zero-padded to 8 bytes.
 // Keep the general PNG decoder strict; do not discard arbitrary trailing data.
 fn decode_sample_png(bytes: &[u8]) -> Result<advhd_image::DecodedImage, String> {
     let (image, tail) = advhd_image::decode_embedded_png_rgba8(bytes, Default::default())
         .map_err(|e| e.to_string())?;
-    if !tail.is_empty() && tail != [0, 0, 0, 0] {
+    if !tail.is_empty()
+        && (tail.len() > 7 || tail.iter().any(|&b| b != 0) || !bytes.len().is_multiple_of(8))
+    {
         return Err(format!(
             "unverified sample PNG trailer: {} bytes",
             tail.len()
@@ -2027,8 +2116,11 @@ mod sample_image_tests {
             [0x12, 0x34, 0x56, 255]
         );
         let mut padded = png.clone();
-        padded.extend([0; 4]);
+        padded.resize(png.len().next_multiple_of(8), 0);
         assert!(decode_sample_png(&padded).is_ok());
+        let mut oversized = padded.clone();
+        oversized.extend([0; 8]);
+        assert!(decode_sample_png(&oversized).is_err());
         padded.push(0);
         assert!(decode_sample_png(&padded).is_err());
         padded.pop();

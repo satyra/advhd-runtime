@@ -24,10 +24,9 @@ impl NativeScriptVm<'_, '_> {
         &self.speaker_name
     }
 
-    /// Verified empty-name, untranslated branch with an immediately following
-    /// 14 or 16. Native 455EC0 lookahead returns false in these cases (16 exits
-    /// at 456012 without inspecting text). More general
-    /// lookahead (including another 15 before 14) remains unsupported.
+    /// Empty-name untranslated branch with native 455EC0 linear lookahead.
+    /// A future nonempty speaker at text, or an unterminated scan, is unsupported.
+    /// Scanning never runs effects, follows calls, or advances the live PC.
     pub fn step_speaker<H: SpeakerHost>(
         &mut self,
         host: &mut H,
@@ -53,17 +52,34 @@ impl NativeScriptVm<'_, '_> {
             .map_err(|e| SpeakerError::Session(SessionError::Control(e)))?;
         let i = self.control.program.instructions[index];
         let p = SpeakerParameters::parse(i.operands).expect("validated 15 layout");
-        if !p.name.is_empty()
-            || host.translation_enabled()
-            || !matches!(
-                self.control
-                    .program
-                    .instructions
-                    .get(index + 1)
-                    .map(|i| i.opcode),
-                Some(0x14 | 0x16)
-            )
-        {
+        if !p.name.is_empty() || host.translation_enabled() {
+            return Err(SpeakerError::Unsupported { pc });
+        }
+        // Native 455EC0 scans parameters, without executing intervening
+        // instructions. Branch/return/window opcodes end the scan with false.
+        let mut name_is_empty = true;
+        let mut result = None;
+        for next in &self.control.program.instructions[index + 1..] {
+            match next.opcode {
+                0xff | 0xf8 | 0x1a | 0x1b | 0x1c | 0x16 | 0x17 | 0x08 | 0x07 | 0x06 | 0x05
+                | 0x02 | 0x01 => {
+                    result = Some(false);
+                    break;
+                }
+                0x14 => {
+                    result = Some(!name_is_empty);
+                    break;
+                }
+                0x15 => {
+                    name_is_empty = SpeakerParameters::parse(next.operands)
+                        .expect("validated 15 layout")
+                        .name
+                        .is_empty();
+                }
+                _ => {}
+            }
+        }
+        if result != Some(false) {
             return Err(SpeakerError::Unsupported { pc });
         }
         host.clear_name_component_and_hide()
@@ -160,6 +176,49 @@ mod tests {
         assert_eq!(vm.location().opcode, Some(0x16));
         assert!(vm.speaker_name().is_empty());
         assert_eq!(h.calls, 1);
+    }
+    #[test]
+    fn lookahead_does_not_execute_flags_or_follow_calls() {
+        let bytes = b"\x15\0\0\x0b\0\0\x01\x04not_loaded\0\x16\0\0";
+        let p = NativeProgram::decode(bytes, 20).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![false], 0).unwrap(), 8);
+        let mut host = Host {
+            fail: false,
+            translated: false,
+            calls: 0,
+        };
+        vm.step_speaker(&mut host).unwrap();
+        assert_eq!(vm.control().pc(), 3);
+        assert_eq!(vm.control().flags(), [false]);
+        assert_eq!(vm.depth(), 0);
+        assert_eq!(host.calls, 1);
+        vm.step(|_| None).unwrap();
+        assert_eq!(vm.control().flags(), [true]);
+    }
+    #[test]
+    fn lookahead_tracks_future_names_and_stops_at_window_or_return() {
+        for (tail, supported) in [
+            (b"\x15Alice\0\0\x14\0\0\0\0\0\0\0".as_slice(), false),
+            (b"\x15Alice\0\0\x15\0\0\x14\0\0\0\0\0\0\0".as_slice(), true),
+            (b"\x15Alice\0\0\x16\0\0\x14\0\0\0\0\0\0\0".as_slice(), true),
+            (b"\x05".as_slice(), true),
+            (b"\x0b\0\0\x01".as_slice(), false),
+        ] {
+            let mut bytes = b"\x15\0\0".to_vec();
+            bytes.extend(tail);
+            let p = NativeProgram::decode(&bytes, 20).unwrap();
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![false], 0).unwrap(), 8);
+            let mut host = Host {
+                fail: false,
+                translated: false,
+                calls: 0,
+            };
+            let result = vm.step_speaker(&mut host);
+            assert_eq!(result.is_ok(), supported);
+            assert_eq!(host.calls, usize::from(supported));
+            assert_eq!(vm.control().pc(), if supported { 3 } else { 0 });
+            assert_eq!(vm.control().flags(), [false]);
+        }
     }
     #[test]
     fn pending_window_prevents_speaker_side_effects() {
