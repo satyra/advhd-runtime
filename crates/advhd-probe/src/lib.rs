@@ -56,6 +56,12 @@ pub struct ProbeScope {
     pub extended_stop: usize,
 }
 impl ProbeScope {
+    pub fn first_fifteen_pages() -> Self {
+        Self {
+            extended_stop: 7931,
+            ..Self::first_thirteen_pages()
+        }
+    }
     pub fn first_thirteen_pages() -> Self {
         Self {
             extended_stop: 7478,
@@ -1051,6 +1057,9 @@ pub fn run_opening_scene_probe(
             if location.pc == 5771 {
                 assert_eq!(selected, [0, 1, 2]);
             }
+            if location.pc == 7678 {
+                assert_eq!(selected, [0, 1, 2, 3, 4]);
+            }
             assert!(!selected.is_empty());
             assert_eq!(vm.consume_pna_events(), 0);
             println!("OPENING_PNA_PLAY selected_frames={selected:?} normal_clock=true event_type=10 completion_injected=false renderer=false");
@@ -1389,17 +1398,18 @@ pub fn run_opening_scene_probe(
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
     }
-    if extended_stop == 7478 {
+    if matches!(extended_stop, 7478 | 7931) {
+        let pages = if extended_stop == 7478 { 13 } else { 15 };
         assert_eq!(vm.location().pc, extended_stop);
-        assert_eq!(text_state.current.as_ref().unwrap().line_id, 12);
-        assert_eq!(text_state.history.records().len(), 13);
+        assert_eq!(text_state.current.as_ref().unwrap().line_id, pages - 1);
+        assert_eq!(text_state.history.records().len(), pages as usize);
         assert_eq!(
             message_calls.iter().filter(|&&c| c == "clear_page").count(),
-            12
+            pages as usize - 1
         );
         assert!(vm.pending_text().is_some());
         assert_eq!(vm.depth(), 0);
-        println!("OPENING_THIRTEEN_PAGES pc=7478 history=13 actual_script=true");
+        println!("OPENING_EXTENDED_PAGES pc={extended_stop} history={pages} actual_script=true");
         return true;
     }
     if extended_stop == 5169 {

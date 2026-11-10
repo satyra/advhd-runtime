@@ -53,7 +53,7 @@ fn start(root: String) -> Result<(), String> {
         let result = std::panic::catch_unwind(|| {
             advhd_probe::run_opening_scene_probe(
                 &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
-                advhd_probe::ProbeScope::first_thirteen_pages(),
+                advhd_probe::ProbeScope::first_fifteen_pages(),
                 |text, wait, can_continue, frame| {
                     let body = String::from_utf16(&text.markup.text).expect("validated text");
                     if events
@@ -79,7 +79,7 @@ fn start(root: String) -> Result<(), String> {
             )
         });
         let outcome = match result {
-            Ok(true) => "D\t十三页真实脚本与背景验证完成；后续剧情尚未接入此调试入口".into(),
+            Ok(true) => "D\t十五页真实脚本与背景验证完成；后续剧情尚未接入此调试入口".into(),
             Ok(false) => "D\t已停止".into(),
             Err(error) => format!(
                 "E\tProbe failed: {}",
