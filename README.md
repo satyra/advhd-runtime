@@ -66,3 +66,5 @@ cargo test --workspace
 跨平台迁移的基线、验证结果和限制见 [迁移记录](docs/MIGRATION_EXECUTION.md)，接口与版本边界见 [Runtime 约定](docs/RUNTIME_CONTRACTS.md)。Android 仍为第一交付目标；本轮未创建桌面游戏宿主。
 
 最新调查：`AdvHD.cmv` 中的补丁脚本与原游戏运行时正文一致，已通过现有 ARC 解析器及显式外部样本测试验证。不能只按 `.arc` 扩展名确定有效资源来源，详见[第十四轮报告](docs/compatibility/otohime-ws2-round14.md)。
+
+连续执行诊断：`trace-archive-script <archive> <entry-index> <flag-count> <number-count> <steps>` 使用显式零初始化研究状态，记录来源、PC 与阻塞原因；不是自动启动器。`NativeScriptVm::run` 支持预算切片和调用栈跟踪，真实开场目前停在消息窗口相关的 `0x16`，见[第十五轮报告](docs/compatibility/otohime-ws2-round15.md)。

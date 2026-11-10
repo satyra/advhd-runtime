@@ -3,11 +3,14 @@ use advhd_script::{DecodeError, Decoder, Instruction, Profile};
 
 mod session;
 pub use session::{NativeScriptVm, ScriptStepOutcome, SessionError};
+mod runner;
+pub use runner::{ExecutionLocation, ReturnFrame, RunOutcome, RunStop, StepTrace};
 
 #[derive(Debug)]
 pub struct NativeProgram<'a> {
     instructions: Vec<Instruction<'a>>,
     body_len: usize,
+    origin: Option<String>,
 }
 
 impl<'a> NativeProgram<'a> {
@@ -26,7 +29,14 @@ impl<'a> NativeProgram<'a> {
         Ok(Self {
             instructions,
             body_len: body.len(),
+            origin: None,
         })
+    }
+
+    /// Diagnostic provenance supplied by the host, not a resource lookup policy.
+    pub fn with_origin(mut self, origin: String) -> Self {
+        self.origin = Some(origin);
+        self
     }
 
     fn index(&self, pc: usize) -> Result<usize, VmError> {

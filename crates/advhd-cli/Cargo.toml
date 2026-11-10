@@ -10,5 +10,4 @@ advhd-image = { path = "../advhd-image" }
 advhd-resource = { path = "../advhd-resource" }
 advhd-script = { path = "../advhd-script" }
 
-[dev-dependencies]
 advhd-vm = { path = "../advhd-vm" }

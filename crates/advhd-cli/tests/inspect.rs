@@ -36,6 +36,71 @@ fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_advhd-cli"))
 }
 
+fn trace_archive(scratch: &Scratch) -> PathBuf {
+    let body = [0x0bu8, 0, 0, 1, 2, 9, 0, 0, 0, 255];
+    let mut payload: Vec<_> = body.iter().map(|b| b.rotate_left(2)).collect();
+    payload.extend([0; 8]);
+    let name: Vec<_> = "entry.ws2\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut bytes = 1u32.to_le_bytes().to_vec();
+    bytes.extend((8 + name.len() as u32).to_le_bytes());
+    bytes.extend((payload.len() as u32).to_le_bytes());
+    bytes.extend(0u32.to_le_bytes());
+    bytes.extend(name);
+    bytes.extend(payload);
+    scratch.file("explicit.cmv", &bytes)
+}
+
+#[test]
+fn trace_command_runs_selected_entry_and_stops_without_skipping_unknown() {
+    let scratch = Scratch::new();
+    let path = trace_archive(&scratch);
+    let result = cli()
+        .arg("trace-archive-script")
+        .arg(&path)
+        .args(["0", "1", "0", "100"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(text.contains("steps: 2"));
+    assert!(text.contains("pc: 9, opcode: 255"));
+    assert!(text.contains("explicit.cmv#0:entry.ws2"));
+    assert!(text.contains("automatic_resource_routing=false"));
+    let text = stdout(
+        cli()
+            .arg("trace-archive-script")
+            .arg(&path)
+            .args(["0", "1", "0", "1"])
+            .output()
+            .unwrap(),
+    );
+    assert!(text.contains("steps: 1, stop: BudgetExhausted"));
+}
+
+#[test]
+fn trace_command_rejects_bad_counts_and_entry_selection() {
+    let scratch = Scratch::new();
+    let path = trace_archive(&scratch);
+    for args in [
+        ["1", "1", "0", "1"],
+        ["0", "1000001", "0", "1"],
+        ["0", "1", "0", "10001"],
+        ["0", "-1", "0", "1"],
+    ] {
+        let result = cli()
+            .arg("trace-archive-script")
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+    }
+}
+
 fn inspect(command: &str, path: &Path) -> Output {
     cli().arg(command).arg(path).output().unwrap()
 }

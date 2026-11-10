@@ -2,8 +2,8 @@ use crate::{NativeControlVm, NativeProgram, StepOutcome, VmError};
 
 /// Immutable-program call subset. The host owns name resolution and script versions.
 pub struct NativeScriptVm<'program, 'bytes> {
-    control: NativeControlVm<'program, 'bytes>,
-    frames: Vec<(&'program NativeProgram<'bytes>, usize)>,
+    pub(crate) control: NativeControlVm<'program, 'bytes>,
+    pub(crate) frames: Vec<(&'program NativeProgram<'bytes>, usize)>,
     max_depth: usize,
 }
 

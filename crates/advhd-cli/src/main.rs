@@ -1,4 +1,5 @@
 mod host;
+mod trace;
 
 use std::{
     env,
@@ -20,6 +21,15 @@ fn main() -> ExitCode {
     let mut arguments = env::args_os().skip(1);
     let command = arguments.next();
     let mut output = BufWriter::new(io::stdout().lock());
+    if command.as_deref().and_then(OsStr::to_str) == Some("trace-archive-script") {
+        return report(
+            trace::command(arguments.collect(), &mut output).and_then(|()| {
+                output.flush()?;
+                Ok(())
+            }),
+            None,
+        );
+    }
     let (inspect, path): (Inspector, _) = match (
         command.as_deref().and_then(OsStr::to_str),
         arguments.next(),
@@ -71,6 +81,7 @@ fn usage(output: &mut dyn Write) -> io::Result<()> {
     writeln!(
         output,
         "Usage: advhd-cli <inspect-arc|inspect-pna|inspect-game|inspect-ws2-19-decoded|inspect-ws2-19910-raw|inspect-ws2-19910-flow-raw> <path>\n\
+         trace-archive-script <archive> <entry-index> <flag-count> <number-count> <steps>  Explicit single-script diagnostic trace; zero-initialized variables\n\
          inspect-arc   WillV2 ARC index and raw payload ranges\n\
          inspect-pna   PNAP records and raw payload ranges\n\
          inspect-game  Resource extension candidates in the immediate directory\n\
