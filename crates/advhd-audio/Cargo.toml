@@ -1,0 +1,8 @@
+[package]
+name = "advhd-audio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lewton = { version = "0.10.2", default-features = false, features = ["ogg"] }
+ogg = "0.8.0"

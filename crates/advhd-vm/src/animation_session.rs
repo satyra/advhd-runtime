@@ -59,7 +59,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         }
         let from = self.control.pc;
         let opcode = self.location().opcode;
-        if !matches!(opcode, Some(0x47 | 0x48)) {
+        if !matches!(opcode, Some(0x47 | 0x48 | 0x57)) {
             return Err(AnimationError::NotAnimation { pc: from });
         }
         let instruction = self.control.program.instructions[self
@@ -67,7 +67,18 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             .program
             .index(from)
             .map_err(|e| AnimationError::Session(SessionError::Control(e)))?];
-        if opcode == Some(0x47) {
+        if opcode == Some(0x57) {
+            let end = instruction.operands.iter().position(|&b| b == 0).unwrap();
+            let name = resolve_name(&instruction.operands[..end]).map_err(AnimationError::Host)?;
+            let limit = i16::from_le_bytes(instruction.operands[end + 1..].try_into().unwrap());
+            if let Some(layer) = scene.layers.get_mut(&name) {
+                layer
+                    .payload
+                    .animations
+                    .set_history_limit(limit)
+                    .map_err(|error| AnimationError::Bank { pc: from, error })?;
+            }
+        } else if opcode == Some(0x47) {
             let p = AnimationParameters::parse(instruction.operands).expect("validated 47 layout");
             let curve = AnimationCurve::try_from(p.curve)
                 .map_err(|_| AnimationError::UnsupportedParameters { pc: from })?;

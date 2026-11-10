@@ -17,6 +17,7 @@ pub enum RuntimeRequirement {
     SingleLayerOrderScene,
     LayerVectorHost,
     AnimationHost,
+    BgmHost,
     UnsupportedAnimationParameters,
     UnsupportedLayerProperty(u16),
     UnsupportedLayerSelector,
@@ -51,6 +52,7 @@ impl NativeProgram<'_> {
                 0x04 => ScriptResolver,
                 0x05 => ReturnFrame,
                 0x16 => MessageWindowHost,
+                0x1e => BgmHost,
                 0x11 => TimerStateHost,
                 0x12 => {
                     let p = advhd_script::native_timers::TimerWaitParameters::parse(
@@ -61,6 +63,14 @@ impl NativeProgram<'_> {
                         TimerStateHost
                     } else {
                         UnsupportedTimerCallback
+                    }
+                }
+                0x57 => {
+                    let end = instruction.operands.iter().position(|&b| b == 0).unwrap();
+                    if instruction.operands[end + 1..] == [0, 0] {
+                        AnimationHost
+                    } else {
+                        UnsupportedAnimationParameters
                     }
                 }
                 0x47 => {

@@ -5,6 +5,7 @@ use std::{error::Error, fmt};
 mod envelope;
 mod flow;
 pub mod native_animation;
+pub mod native_audio;
 pub mod native_effects;
 pub mod native_graphics;
 pub mod native_timers;

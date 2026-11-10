@@ -185,3 +185,27 @@ fn unsupported_wait_mode_and_group_stop_before_start_or_registration() {
     ));
     assert_eq!(vm.control().pc(), 0);
 }
+
+#[test]
+fn zero_history_limit_preserves_disabled_history_nonzero_stops() {
+    for limit in [0i16, 1, -1] {
+        let mut bytes = b"\x57a\0".to_vec();
+        bytes.extend(limit.to_le_bytes());
+        let program = NativeProgram::decode(&bytes, 2).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let mut scene = scene();
+        let result = vm.step_animation(&mut scene, wide, || {
+            panic!("history setter must not prepare")
+        });
+        if limit == 0 {
+            assert!(result.is_ok());
+            assert_eq!(vm.control().pc(), bytes.len());
+        } else {
+            assert!(
+                matches!(result, Err(AnimationError::Bank { error: PositionAnimationError::UnsupportedHistoryLimit(value), .. }) if value == limit)
+            );
+            assert_eq!(vm.control().pc(), 0);
+        }
+        assert_eq!(scene.layer(&[97]).unwrap().payload.vectors[0], [0.0; 3]);
+    }
+}

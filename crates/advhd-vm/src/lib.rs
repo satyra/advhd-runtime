@@ -3,7 +3,9 @@ use advhd_script::{DecodeError, Decoder, Instruction, Profile};
 
 mod animation_scalar;
 mod animation_session;
+mod bgm_session;
 pub use animation_session::AnimationError;
+pub use bgm_session::{BgmError, BgmHost, BgmStart};
 mod clear_layer;
 pub use animation_scalar::{AnimationCurve, OneShotAnimationScalar};
 mod graphics;

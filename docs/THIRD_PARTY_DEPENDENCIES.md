@@ -27,3 +27,19 @@
 Windows GNU 与 Android ARM64 解析到相同的正常和构建依赖图。`flate2` 启用默认的 `rust_backend` 与 `runtime_detection`，压缩后端为 `miniz_oxide`。`crc32fast` 的 Rust 构建脚本查询编译器版本并配置 CPU 指令路径。该依赖图没有 C zlib 链接、Android 专属 crate 或额外系统库。[crc32fast 构建脚本](https://docs.rs/crate/crc32fast/1.5.4/source/build.rs)
 
 可以用 `cargo metadata --locked --format-version 1` 核对发布包 manifest 与许可证，用 `cargo tree --locked -p advhd-image --target aarch64-linux-android -e normal,build,features` 核对 Android 实际启用的依赖。发布二进制前，根据实际分发依赖整理对应许可证文本与版权声明。变更依赖版本或 features 时复核本登记。
+
+
+## Vorbis 解码依赖（2026-11-10）
+
+`advhd-audio` 只引入标准编码解码库，不引入其他 AdvHD 运行时。音频状态和 WS2 调度由本项目实现。
+实际锁定发布包 manifest 已核查：
+
+- lewton 0.10.2，MIT OR Apache-2.0，禁用默认特性、显式启用 ogg。
+- ogg 0.8.0，BSD-3-Clause，直接用于校验完整单逻辑流和 EOS。
+- byteorder 1.5.0，Unlicense OR MIT。
+- tinyvec 1.13.3，Zlib OR Apache-2.0 OR MIT。
+
+来源：[lewton](https://github.com/RustAudio/lewton)、[ogg](https://github.com/RustAudio/ogg)。
+均为纯 Rust，无 Android/Windows 设备 API。以 Cargo.lock 和发布包许可证为准；
+分发二进制仍须携带对应版权/许可证。Python soundfile/libsndfile 只用于外部独立对照和自有夹具生成，
+不是 Runtime 依赖。自有合成 OGG/PCM 的来源见 tests/fixtures/audio/README.md。

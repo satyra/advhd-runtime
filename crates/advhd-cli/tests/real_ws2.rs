@@ -780,22 +780,28 @@ fn decode_real_opening_graphics_resource() {
 #[test]
 #[ignore = "requires explicit script, Lua-resolved graphics, and call archives; CPU-only graphics host"]
 fn execute_real_opening_standard_layer() {
-    opening_state_trace(false, false);
+    opening_state_trace(false, false, false);
 }
 
 #[test]
 #[ignore = "real scripts and pixels, explicit prepared-state host fixture; no renderer or native prefetch"]
 fn execute_real_opening_through_transition_and_timer() {
-    opening_state_trace(true, false);
+    opening_state_trace(true, false, false);
 }
 
 #[test]
 #[ignore = "requires Lua-resolved next graphics archive; prepared-state fixture without rendering"]
 fn execute_real_opening_next_layer() {
-    opening_state_trace(true, true);
+    opening_state_trace(true, true, false);
 }
 
-fn opening_state_trace(include_transition: bool, include_next_layer: bool) {
+#[test]
+#[ignore = "requires original Bgm archive; PCM state fixture, no audio device"]
+fn execute_real_opening_first_bgm() {
+    opening_state_trace(true, true, true);
+}
+
+fn opening_state_trace(include_transition: bool, include_next_layer: bool, include_bgm: bool) {
     use advhd_script::native_graphics::GraphicsLoadParameters;
     use advhd_vm::*;
     use std::rc::Rc;
@@ -853,7 +859,7 @@ fn opening_state_trace(include_transition: bool, include_next_layer: bool) {
                     .next_archive
                     .as_ref()
                     .ok_or("next archive is not configured")?;
-                let data = streamed_graphic_payload(path, &name).map_err(|e| e.to_string())?;
+                let data = streamed_resource_payload(path, &name).map_err(|e| e.to_string())?;
                 let image = Rc::new(
                     advhd_image::decode_png_rgba8(&data, Default::default())
                         .map_err(|e| e.to_string())?,
@@ -1083,13 +1089,24 @@ fn opening_state_trace(include_transition: bool, include_next_layer: bool) {
         NativeControlVm::with_numbers(&program, vec![false; 2048], vec![0.0; 64], 0).unwrap(),
         8,
     );
+    let mut audio = include_bgm.then(|| OpeningBgmFixture {
+        archive: PathBuf::from(
+            env::var_os("ADVHD_BGM_ARCHIVE_PATH").expect("Lua-resolved Bgm archive"),
+        ),
+        voice: None,
+    });
     let mut executed = vec![];
     for _ in 0..100 {
         let location = vm.location();
-        if include_next_layer && location.pc == 396 {
+        if include_next_layer && location.pc == if include_bgm { 442 } else { 404 } {
             break;
         }
-        if include_next_layer && matches!(location.opcode, Some(0x47 | 0x48)) {
+        if include_bgm && location.opcode == Some(0x1e) {
+            vm.step_bgm(audio.as_mut().unwrap()).unwrap();
+            executed.push(0x1e);
+            continue;
+        }
+        if include_next_layer && matches!(location.opcode, Some(0x47 | 0x48 | 0x57)) {
             vm.step_animation(
                 &mut scene,
                 |name| {
@@ -1271,14 +1288,29 @@ fn opening_state_trace(include_transition: bool, include_next_layer: bool) {
     if include_next_layer {
         expected.extend([
             0x64, 0x37, 0x33, 0x0b, 0x0b, 0x04, 0x3f, 0x05, 0x09, 0x09, 0x09, 0x09, 0x46, 0x46,
-            0x65, 0x45, 0x09, 0x09, 0x45, 0x09, 0x09, 0x47, 0x48,
+            0x65, 0x45, 0x09, 0x09, 0x45, 0x09, 0x09, 0x47, 0x48, 0x57,
         ]);
+    }
+    if include_bgm {
+        expected.extend([0x1e, 0x0b]);
+        let (_, _, voice) = audio.as_mut().unwrap().voice.as_mut().unwrap();
+        assert_eq!(voice.clip().frames(), 4_874_210);
+        assert_eq!(voice.position_frames(), 0);
+        assert_eq!(voice.read_into(&mut [0; 2048]).unwrap(), 2048);
+        assert_eq!(voice.position_frames(), 1024);
+        assert_eq!(voice.remaining_replays(), -1);
+        assert!(!voice.finished());
+        println!("OPENING_BGM resource=original decoded=true pcm_pull_frames=1024 device_output=false completion_injected=false");
     }
     assert_eq!(executed, expected);
     assert_eq!(
         vm.control().pc(),
         if include_next_layer {
-            396
+            if include_bgm {
+                442
+            } else {
+                404
+            }
         } else if include_transition {
             106
         } else {
@@ -1396,7 +1428,7 @@ fn read_index_prefix(file: &mut File) -> io::Result<(Vec<u8>, u64)> {
     Ok((prefix, length))
 }
 
-fn streamed_graphic_payload(path: &Path, name: &str) -> io::Result<Vec<u8>> {
+fn streamed_resource_payload(path: &Path, name: &str) -> io::Result<Vec<u8>> {
     use std::io::{Seek, SeekFrom};
     let mut file = File::open(path)?;
     let (prefix, length) = read_index_prefix(&mut file)?;
@@ -1410,23 +1442,109 @@ fn streamed_graphic_payload(path: &Path, name: &str) -> io::Result<Vec<u8>> {
     if entries.len() != 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "expected one graphics entry",
+            "expected one resource entry",
         ));
     }
     let entry = entries[0];
     if entry.payload_size() > 64 * 1024 * 1024 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "test image payload limit exceeded",
+            "test resource payload limit exceeded",
         ));
     }
     file.seek(SeekFrom::Start(entry.payload_offset() as u64))?;
     let mut payload = vec![0; entry.payload_size()];
     file.read_exact(&mut payload)?;
     println!(
-        "STREAMED_GRAPHIC archive_bytes={length} index_bytes={} payload_bytes={}",
+        "STREAMED_RESOURCE archive_bytes={length} index_bytes={} payload_bytes={}",
         prefix.len(),
         payload.len()
     );
     Ok(payload)
+}
+
+// Explicit unity-volume, full-clip state fixture. Routing comes from the
+// externally evaluated original Lua; this is not a production Lua adapter.
+struct OpeningBgmFixture {
+    archive: PathBuf,
+    voice: Option<(Vec<u16>, Vec<u16>, advhd_audio::PcmVoice)>,
+}
+impl advhd_vm::BgmHost for OpeningBgmFixture {
+    type Error = String;
+    fn decode_slot(&mut self, bytes: &[u8]) -> Result<Vec<u16>, String> {
+        if !bytes.is_ascii() {
+            return Err("fixture requires ASCII name".into());
+        }
+        Ok(bytes.iter().map(|&b| b as u16).collect())
+    }
+    fn resolve_resource_name(&mut self, bytes: &[u8]) -> Result<Vec<u16>, String> {
+        if bytes.contains(&b'/') || bytes.contains(&b'\\') || !bytes.contains(&b'.') {
+            return Err("fixture only verifies an already normalized filename".into());
+        }
+        self.decode_slot(bytes)
+    }
+    fn configuration_volume(&mut self, _: &[u16]) -> Result<i32, String> {
+        Ok(100)
+    }
+    fn same_resource(&mut self, slot: &[u16], resource: &[u16]) -> Result<bool, String> {
+        Ok(self
+            .voice
+            .as_ref()
+            .is_some_and(|(s, r, _)| s == slot && r == resource))
+    }
+    fn resolve_archive(&mut self, slot: &[u16], _: &[u16]) -> Result<Vec<u16>, String> {
+        if String::from_utf16(slot).map_err(|e| e.to_string())? != "bgm01" {
+            return Err("fixture has no Lua route for this slot".into());
+        }
+        Ok(self
+            .archive
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .encode_utf16()
+            .collect())
+    }
+    fn update_volume(&mut self, _: &[u16], volume: i32, level: i16) -> Result<(), String> {
+        if volume != 100 || level != 10 {
+            return Err("fixture only supports unchanged unity volume".into());
+        }
+        Ok(())
+    }
+    fn start(
+        &mut self,
+        slot: &[u16],
+        archive: &[u16],
+        resource: &[u16],
+        p: advhd_vm::BgmStart,
+    ) -> Result<(), String> {
+        if p.configuration_volume != 100
+            || p.level != 10
+            || p.first_positive
+            || p.first_ticks != 0
+            || p.second_ticks != 0
+            || p.control_u8 != 1
+            || p.control_u32 != 0
+        {
+            return Err("fixture does not implement fade, delay, gain or seek controls".into());
+        }
+        let expected: Vec<u16> = self
+            .archive
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .encode_utf16()
+            .collect();
+        if archive != expected {
+            return Err("archive identity mismatch".into());
+        }
+        let resource_name = String::from_utf16(resource).map_err(|e| e.to_string())?;
+        let bytes =
+            streamed_resource_payload(&self.archive, &resource_name).map_err(|e| e.to_string())?;
+        let clip = advhd_audio::PcmClip::decode_vorbis(&bytes, 44_100 * 60 * 10)
+            .map_err(|e| format!("{e:?}"))?;
+        let voice =
+            advhd_audio::PcmVoice::new(clip, p.control_i16).map_err(|e| format!("{e:?}"))?;
+        self.voice = Some((slot.to_vec(), resource.to_vec(), voice));
+        Ok(())
+    }
 }

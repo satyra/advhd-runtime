@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/advhd-archive",
+    "crates/advhd-audio",
     "crates/advhd-cli",
     "crates/advhd-core",
     "crates/advhd-image",

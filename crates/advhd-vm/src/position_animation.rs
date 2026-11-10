@@ -13,6 +13,7 @@ pub struct PositionAnimationSegment {
 pub enum PositionAnimationError {
     AlreadyRunning,
     MissingName,
+    UnsupportedHistoryLimit(i16),
 }
 
 #[derive(Default)]
@@ -32,6 +33,16 @@ pub struct PositionAnimationBank {
 }
 
 impl PositionAnimationBank {
+    /// This bank never enables or captures native 0x68-byte history snapshots.
+    /// The verified zero setter preserves that invariant. Nonzero/negative
+    /// limits require the full snapshot producer and are explicitly unsupported.
+    pub fn set_history_limit(&mut self, limit: i16) -> Result<(), PositionAnimationError> {
+        if limit != 0 {
+            return Err(PositionAnimationError::UnsupportedHistoryLimit(limit));
+        }
+        Ok(())
+    }
+
     pub fn register(
         &mut self,
         name: Vec<u16>,
