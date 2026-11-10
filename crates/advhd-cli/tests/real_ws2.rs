@@ -849,6 +849,12 @@ fn real_opening_through_scene_shake() {
     opening_state_trace(true, true, true, true, true, true, 2217);
 }
 
+#[test]
+#[ignore = "requires original archives; explicit CPU name-component and callback fixture"]
+fn real_opening_clears_speaker_before_first_text() {
+    opening_state_trace(true, true, true, true, true, true, 2220);
+}
+
 fn opening_state_trace(
     include_transition: bool,
     include_next_layer: bool,
@@ -1279,6 +1285,30 @@ fn opening_state_trace(
     while let Some(i) = opening_decoder.next_instruction().unwrap() {
         opening_instructions.insert(i.pc, i);
     }
+    struct NameFixture {
+        text: Vec<u16>,
+        visible: bool,
+        calls: Vec<&'static str>,
+    }
+    impl advhd_vm::SpeakerHost for NameFixture {
+        type Error = ();
+        fn translation_enabled(&self) -> bool {
+            false
+        }
+        fn clear_name_component_and_hide(&mut self) -> Result<(), ()> {
+            self.text.clear();
+            self.calls.push("clear_name_component");
+            self.visible = false;
+            self.calls.push("nameWindowVisible(false)");
+            Ok(())
+        }
+    }
+    // Explicit CPU fixture, not a loaded UI component or an executed Lua callback.
+    let mut name_host = NameFixture {
+        text: vec![65],
+        visible: true,
+        calls: vec![],
+    };
     let mut executed = vec![];
     let mut shake_draws = Vec::new();
     let mut shake_completions = 0;
@@ -1301,6 +1331,11 @@ fn opening_state_trace(
                 }
         {
             break;
+        }
+        if location.opcode == Some(0x15) {
+            vm.step_speaker(&mut name_host).unwrap();
+            executed.push(0x15);
+            continue;
         }
         if location.opcode == Some(0x67) {
             vm.step_scene_shake(TransitionSettings {
@@ -1820,6 +1855,16 @@ fn opening_state_trace(
             0x33, 0xb, 0xb, 0x4, 0x3f, 0x5, 0x9, 0x9, 0x9, 0x9, 0x46, 0x46, 0x65, 0x45, 0x9, 0x9,
             0x45, 0x9, 0x9, 0x47, 0x48, 0x57,
         ]);
+    }
+    if extended_stop > 2217 {
+        expected.push(0x15);
+        assert!(name_host.text.is_empty());
+        assert!(!name_host.visible);
+        assert_eq!(
+            name_host.calls,
+            ["clear_name_component", "nameWindowVisible(false)"]
+        );
+        assert!(vm.speaker_name().is_empty());
     }
     assert_eq!(executed, expected);
     assert_eq!(

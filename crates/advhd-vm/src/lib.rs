@@ -53,6 +53,10 @@ pub use coverage::{InstructionRequirement, RuntimeRequirement};
 pub use scene_capture::{SceneCaptureProgress, SceneCaptureRequest};
 pub use session::{NativeScriptVm, ScriptStepOutcome, SessionError};
 mod message_window;
+mod text_markup;
+pub use text_markup::{TextMarkup, UnsupportedTextMarkup};
+mod speaker;
+pub use speaker::{SpeakerError, SpeakerHost};
 mod runner;
 pub use message_window::{
     MessageWindowOperation, MessageWindowPhase, MessageWindowProgress, MessageWindowRequest,
