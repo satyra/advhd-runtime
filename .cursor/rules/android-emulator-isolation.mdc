@@ -1,0 +1,10 @@
+---
+description: AdvHD Android 测试必须与 NekoPack 等项目隔离
+alwaysApply: true
+---
+
+- 用户要求不同项目使用不同模拟器。AdvHD 不得操作 NekoPack 正在使用的实例。
+- 本项目专用实例为 `advhd-subtitle-qa-20261110`；首次创建时 LDPlayer 索引为 9。索引、窗口句柄和 ADB 序列号必须每次重新核对，不能永久假定不变。
+- 安装、资源复制、日志和测试必须明确指定实例名称或已核对的 `adb -s <serial>`，禁止使用未指定目标的 ADB 写操作、`quitall`、`kill-server` 或全局模拟器设置。
+- UI 操作只绑定该实例返回的唯一窗口；发现其他项目界面或用户输入时停止操作并重新选择目标，不在共享实例中争抢焦点。
+- 若专用实例不可用，创建新的 AdvHD 专用实例，不借用其他项目的运行实例。

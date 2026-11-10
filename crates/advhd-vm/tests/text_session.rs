@@ -13,6 +13,17 @@ struct Host {
     reject_prepare: bool,
     reject_capture: bool,
     colors: Vec<bool>,
+    finishes: usize,
+}
+impl TextAdvanceHost for Host {
+    type Error = &'static str;
+    fn finish_unvoiced_page(&mut self) -> Result<(), Self::Error> {
+        if self.reject_capture {
+            return Err("finish page");
+        }
+        self.finishes += 1;
+        Ok(())
+    }
 }
 impl<'p, 'b: 'p> TextHost<'p, 'b> for Host {
     type Error = &'static str;
@@ -172,4 +183,42 @@ fn previously_read_text_uses_old_color_and_preserves_bit() {
     vm.step_text(&mut text, &mut host, &[83]).unwrap();
     assert_eq!(host.colors, [true]);
     assert_eq!(text.read_lines[&vec![83]].bits(), &[1]);
+}
+
+#[test]
+fn advance_is_atomic_and_duplicate_input_cannot_consume_next_wait() {
+    let mut bytes = body(b"First%K%P", 0);
+    bytes.truncate(bytes.len() - 4);
+    bytes.extend(body(b"Second%K%P", 0));
+    let program = NativeProgram::decode(&bytes, 8).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![false], 0).unwrap(), 4);
+    let mut text = TextState::default();
+    text.read_lines.insert(vec![83], ReadLines::new(1));
+    let mut host = Host::default();
+    vm.step_text(&mut text, &mut host, &[83]).unwrap();
+    let first = vm.pending_text().unwrap();
+    host.reject_capture = true;
+    assert!(vm.advance_text(first, &mut host).is_err());
+    assert_eq!(vm.pending_text(), Some(first));
+    assert_eq!(host.finishes, 0);
+    host.reject_capture = false;
+    assert_eq!(
+        vm.advance_text(first, &mut host).unwrap(),
+        TextAdvance::Resumed { pc: first.next_pc }
+    );
+    assert_eq!(
+        vm.advance_text(first, &mut host).unwrap(),
+        TextAdvance::Ignored
+    );
+    vm.step_text(&mut text, &mut host, &[83]).unwrap();
+    let second = vm.pending_text().unwrap();
+    assert_ne!(second.id, first.id);
+    assert_eq!(
+        vm.advance_text(first, &mut host).unwrap(),
+        TextAdvance::Ignored
+    );
+    assert_eq!(host.finishes, 1);
+    assert_eq!(vm.pending_text(), Some(second));
+    assert_eq!(text.history.records().len(), 2);
+    assert!(text.current.as_ref().unwrap().had_history);
 }

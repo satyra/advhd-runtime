@@ -10,6 +10,7 @@ use crate::{NativeControlVm, NativeProgram, StepOutcome, VmError};
 #[derive(Clone)]
 pub struct NativeScriptVm<'program, 'bytes> {
     pub(crate) pending_text: Option<crate::TextWait>,
+    pub(crate) next_text_id: u64,
     pub(crate) speaker_name: Vec<u16>,
     pub(crate) scene_shake: Option<crate::SceneShake>,
     pub(crate) pna_session: crate::pna_session::PnaSession,
@@ -30,6 +31,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     pub fn new(control: NativeControlVm<'program, 'bytes>, max_depth: usize) -> Self {
         Self {
             pending_text: None,
+            next_text_id: 0,
             speaker_name: Vec::new(),
             scene_shake: None,
             pna_session: Default::default(),

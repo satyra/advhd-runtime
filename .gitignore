@@ -1,1 +1,8 @@
 /target/
+
+/platforms/android/.gradle/
+/platforms/android/build/
+/platforms/android/app/build/
+/platforms/android/local.properties
+/platforms/android/app/src/main/jniLibs/
+/platforms/android/app/src/main/assets/THIRD_PARTY_NOTICES.txt

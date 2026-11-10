@@ -53,3 +53,19 @@ Windows GNU 与 Android ARM64 解析到相同的正常和构建依赖图。`flat
 Cargo.lock 记录版本和校验值。该依赖是纯 Rust，目前只参与测试，
 未放入 VM 或 Android 宿主；其他游戏编码必须由宿主显式选择，不能默认全部 GBK。
 分发包含该依赖的产物时仍须携带发布包要求的版权与许可证文本。
+
+
+## Android 字幕探针依赖（2026-11-10）
+
+jni 0.21.1（MIT/Apache-2.0）仅用于Android适配层；jni-sys 0.3.1/0.4.1、jni-sys-macros
+0.4.1为MIT OR Apache-2.0。cesu8 1.1.0为Apache-2.0/MIT，combine 4.6.9和bytes 1.12.1为MIT，
+memchr 2.8.3为Unlicense OR MIT，log 0.4.35、thiserror 1.0.69为MIT OR Apache-2.0。
+过程宏工具链proc-macro2/quote/syn为MIT OR Apache-2.0，unicode-ident还要求Unicode-3.0。
+以上表达式核对自锁定manifest；完整版本/依赖关系以Cargo.lock为准。
+Android适配层不将JNI依赖传回VM。advhd-probe开发宿主复用原有编码/资源/音频库。
+
+Kotlin标准库1.9.24使用Apache-2.0，许可全文来自固定版本
+[上游LICENSE](https://github.com/JetBrains/kotlin/blob/v1.9.24/license/LICENSE.txt)，
+存于platforms/android/licenses。构建脚本从锁定Android依赖图收集各包发布时提供的
+LICENSE/COPYING/COPYRIGHT/NOTICE文件，连同Kotlin许可写入APK资产THIRD_PARTY_NOTICES.txt。
+只用于构建的JDK/NDK/Gradle不打包进APK。Android系统字体不作为文件分发。

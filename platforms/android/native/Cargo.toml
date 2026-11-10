@@ -1,0 +1,11 @@
+[package]
+name = "advhd-android-probe"
+version.workspace = true
+edition.workspace = true
+publish = false
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+advhd-probe = { path = "../../../crates/advhd-probe" }
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "=0.21.1"

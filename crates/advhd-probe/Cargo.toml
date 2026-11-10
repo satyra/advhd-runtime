@@ -1,0 +1,13 @@
+[package]
+name = "advhd-probe"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+advhd-archive = { path = "../advhd-archive" }
+advhd-script = { path = "../advhd-script" }
+advhd-vm = { path = "../advhd-vm" }
+advhd-image = { path = "../advhd-image" }
+advhd-audio = { path = "../advhd-audio" }
+encoding_rs = "0.8.35"

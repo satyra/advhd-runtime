@@ -63,7 +63,8 @@ mod text_history;
 pub use text_history::{HistoryFinalize, TextHistoryEntry, TextHistoryRecord, UnvoicedTextHistory};
 mod text_session;
 pub use text_session::{
-    TextError, TextHistoryContext, TextHost, TextState, TextSubmission, TextWait,
+    TextAdvance, TextAdvanceHost, TextError, TextHistoryContext, TextHost, TextState,
+    TextSubmission, TextWait,
 };
 mod runner;
 pub use message_window::{

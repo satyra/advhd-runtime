@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 /// Verified native event: kind 0, context 0, name %Message%, empty auxiliaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextWait {
+    /// Host input must target the displayed request, not a later page.
+    pub id: u64,
     pub from: usize,
     pub next_pc: usize,
 }
@@ -75,6 +77,26 @@ pub trait TextHost<'program, 'bytes> {
     ) -> Result<Self::Checkpoint, Self::Error>;
 }
 
+/// Normal, already fully displayed unvoiced K/P page only. Typing/reveal input
+/// and skip/auto are separate, currently unsupported paths.
+pub trait TextAdvanceHost {
+    type Error;
+    /// Honor getClickVoice (stop matching voice slots when enabled), and clear
+    /// any associated voices. Clear the message
+    /// page (native 4B1760/4E7C80), clear click-wait state and invoke
+    /// stopClickWaitAnimation. Failure must leave host state unchanged.
+    fn finish_unvoiced_page(&mut self) -> Result<(), Self::Error>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAdvance {
+    /// No matching displayed request: duplicate or stale input does nothing.
+    Ignored,
+    Resumed {
+        pc: usize,
+    },
+}
+
 #[derive(Debug)]
 pub enum TextError<E> {
     Session(SessionError),
@@ -88,6 +110,24 @@ pub enum TextError<E> {
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     pub fn pending_text(&self) -> Option<TextWait> {
         self.pending_text
+    }
+
+    /// Deliver an actual user's Advance gesture after full text presentation.
+    /// Text-reveal completion (native event 9) must not call this method.
+    /// Restored timelines must retire old UI/input events, as for other waits.
+    pub fn advance_text<H: TextAdvanceHost>(
+        &mut self,
+        displayed: TextWait,
+        host: &mut H,
+    ) -> Result<TextAdvance, H::Error> {
+        if self.pending_text != Some(displayed) {
+            return Ok(TextAdvance::Ignored);
+        }
+        host.finish_unvoiced_page()?;
+        self.pending_text = None;
+        Ok(TextAdvance::Resumed {
+            pc: self.control.pc,
+        })
     }
 
     /// Untranslated/unvoiced plain text with K and P. Other text modes remain
@@ -163,10 +203,12 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         next_text.current = Some(submission);
         next.control.pc = i.next_pc;
         let wait = TextWait {
+            id: self.next_text_id,
             from: pc,
             next_pc: i.next_pc,
         };
         next.pending_text = Some(wait);
+        next.next_text_id += 1;
         let checkpoint = host
             .submit_and_capture(&next, &next_text)
             .map_err(TextError::Host)?;

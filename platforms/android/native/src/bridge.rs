@@ -1,0 +1,176 @@
+use jni::{
+    objects::{JObject, JString},
+    sys::{jlong, jstring},
+    JNIEnv,
+};
+use std::{
+    path::Path,
+    sync::{
+        mpsc::{self, Receiver, Sender, TryRecvError},
+        Mutex, OnceLock,
+    },
+};
+
+enum Input {
+    Advance(u64),
+    Cancel,
+}
+struct Session {
+    input: Sender<Input>,
+    events: Receiver<String>,
+}
+static SESSION: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
+fn session() -> &'static Mutex<Option<Session>> {
+    SESSION.get_or_init(|| Mutex::new(None))
+}
+
+fn start(root: String) -> Result<(), String> {
+    let mut current = session().lock().map_err(|e| e.to_string())?;
+    if current.is_some() {
+        return Err("Session already running; close this activity before restarting".into());
+    }
+    for name in [
+        "AdvHD.cmv",
+        "Chip2.arc",
+        "Chip7.arc",
+        "Rio.arc",
+        "Bgm.arc",
+        "Se.arc",
+    ] {
+        if !Path::new(&root).join(name).is_file() {
+            return Err(format!("Missing {name} in {root}"));
+        }
+    }
+    let (tx, input) = mpsc::channel();
+    let (events, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        // Assertions belong to the shared regression probe. Catch only at this
+        // development worker boundary, and expose failures to the UI explicitly.
+        let result = std::panic::catch_unwind(|| {
+            advhd_probe::run_opening_probe(
+                &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
+                advhd_probe::ProbeScope::first_two_pages(),
+                |text, wait, can_continue| {
+                    let body = String::from_utf16(&text.markup.text).expect("validated text");
+                    if events
+                        .send(format!(
+                            "T\t{}\t{}\t{}\t{body}",
+                            wait.id, wait.next_pc, can_continue
+                        ))
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    if !can_continue {
+                        return false;
+                    }
+                    loop {
+                        match input.recv() {
+                            Ok(Input::Advance(id)) if id == wait.id => return true,
+                            Ok(Input::Advance(_)) => continue,
+                            Ok(Input::Cancel) | Err(_) => return false,
+                        }
+                    }
+                },
+            )
+        });
+        let outcome = match result {
+            Ok(true) => "D\t两页真实脚本验证完成；后续剧情尚未接入此调试入口".into(),
+            Ok(false) => "D\t已停止".into(),
+            Err(error) => format!(
+                "E\tProbe failed: {}",
+                error
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| error.downcast_ref::<&str>().copied())
+                    .unwrap_or("non-string panic")
+            ),
+        };
+        // Activity closure intentionally drops the receiver.
+        let _ = events.send(outcome);
+    });
+    *current = Some(Session {
+        input: tx,
+        events: rx,
+    });
+    Ok(())
+}
+
+fn throw(env: &mut JNIEnv<'_>, message: String) {
+    // If allocating the Java exception fails, JNI already leaves an exception
+    // pending. Never unwind through the JNI ABI.
+    let _ = env.throw_new("java/lang/IllegalStateException", message);
+}
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+) {
+    let result = env
+        .get_string(&root)
+        .map(String::from)
+        .map_err(|e| e.to_string())
+        .and_then(start);
+    if let Err(e) = result {
+        throw(&mut env, e);
+    }
+}
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativePoll(
+    mut env: JNIEnv,
+    _: JObject,
+) -> jstring {
+    let result = (|| -> Result<String, String> {
+        let current = session().lock().map_err(|e| e.to_string())?;
+        let Some(s) = current.as_ref() else {
+            return Ok(String::new());
+        };
+        match s.events.try_recv() {
+            Ok(event) => Ok(event),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => Ok(String::new()),
+        }
+    })();
+    match result.and_then(|s| {
+        env.new_string(s)
+            .map(|s| s.into_raw())
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(s) => s,
+        Err(e) => {
+            throw(&mut env, e);
+            std::ptr::null_mut()
+        }
+    }
+}
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeAdvance(
+    mut env: JNIEnv,
+    _: JObject,
+    id: jlong,
+) {
+    let result = (|| -> Result<(), String> {
+        let id = u64::try_from(id).map_err(|e| e.to_string())?;
+        let current = session().lock().map_err(|e| e.to_string())?;
+        current
+            .as_ref()
+            .ok_or("No session")?
+            .input
+            .send(Input::Advance(id))
+            .map_err(|e| e.to_string())
+    })();
+    if let Err(e) = result {
+        throw(&mut env, e);
+    }
+}
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStop(mut env: JNIEnv, _: JObject) {
+    match session().lock() {
+        Ok(mut current) => {
+            if let Some(s) = current.take() {
+                let _ = s.input.send(Input::Cancel);
+            }
+        }
+        Err(e) => throw(&mut env, e.to_string()),
+    }
+}

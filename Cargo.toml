@@ -8,6 +8,8 @@ members = [
     "crates/advhd-resource",
     "crates/advhd-script",
     "crates/advhd-vm",
+    "crates/advhd-probe",
+    "platforms/android/native",
 ]
 resolver = "2"
 

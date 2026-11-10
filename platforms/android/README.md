@@ -1,0 +1,69 @@
+# Android 字幕调试入口
+
+这是开发验证 APK，限定当前研究样本的开场至第二句；不是游戏管理器或通用播放器。
+Android/Kotlin 只负责文字布局与触摸，Rust 工作线程运行同一 advhd-vm。
+`advhd-probe` 从现有 real_ws2 回归中机械抽取，保留真实资源解析、实际调用脚本和断言；
+CPU 场景/音频及注入的窗口/捕获事件仍是明确的测试夹具。
+不在 Kotlin、JNI 或界面资源中写入游戏对白，不从 PC2220 直接启动，更不把脚本转换成其他引擎。
+
+## 已验证路径
+
+原始 CO_01 PC0 → 14@2220 → 首句PC2278。Rust发送解码后的Unicode文字和等待ID；
+TextView完成整页显示；用户点击字幕区后，JNI仅传递该ID，Rust完成页清理及等待解除，
+执行15@2278、14@2281 → 第二句PC2323。第二句为本调试范围终点，不再自动继续。
+宿主还检查 getClickVoice=true 的无匹配语音路径，不清除BGM或已分离的SE淡出声部。
+
+当前无打字机效果、原版字体/字距还原、背景/立绘绘制、设备音频、SAF游戏目录选择或完整Lua UI。
+普通TextView是字幕链路验证适配器，避免在输入语义尚未确认时同时引入GPU与字体图集；
+生产Renderer仍需按统一接口评估wgpu，不将Android TextView成为VM依赖。
+Android系统布局处理Unicode和换行，显示尺寸跟随容器；VM不使用屏幕像素或Android API。
+
+## 构建
+
+已验证：Rust GNU 1.99.1、aarch64-linux-android标准库、JDK17、NDK r27d、
+Gradle8.7、AGP8.5.2、Kotlin1.9.24、Android SDK35。此调试构建显式压制AGP对compileSdk35
+的版本提示；targetSdk34，minSdk26，APK仅含arm64-v8a。正式发布前应升级为受支持工具组合。
+需要Python3收集锁定依赖的许可证文本。依赖不包含第三方AdvHD运行时。
+
+在已可运行cargo的PowerShell中执行，参数为本机实际工具路径：
+
+```powershell
+./platforms/android/Build-Probe.ps1 `
+  -JdkHome 'D:/codex/tools/android/jdk-17.0.20.1+1' `
+  -AndroidSdk 'D:/codex/tools/android/sdk' `
+  -NdkHome 'D:/codex/tools/android/android-ndk-r27d' `
+  -GradleBin 'D:/codex/tools/android/gradle-8.7/bin/gradle.bat'
+```
+
+产物：`app/build/outputs/apk/debug/app-debug.apk`。APK和SO不提交Git。
+构建脚本使用Cargo.lock，复制ARM64库，并将第三方许可写入APK的THIRD_PARTY_NOTICES资源。
+
+## 本地资源与运行
+
+应用包名 `org.advhd.probe`。将合法取得的当前样本原始六个包复制到应用外部私有目录
+`/sdcard/Android/data/org.advhd.probe/files/game/`：AdvHD.cmv、Chip2.arc、Chip7.arc、Rio.arc、Bgm.arc、Se.arc。
+调试阶段可以通过adb install和adb push部署；应用不请求外部存储全盘权限。
+APK不包含任何原版游戏资源，仓库也不保存这些资源。
+
+启动后点“运行开场验证”，等首句出现后点击字幕区。JNI输入消息带等待ID；重复/过期输入
+不解除新等待。关闭Activity发送Cancel，旧会话的接收通道被丢弃；再次启动重新从入口运行。
+不宣称当前具有后台存档恢复、进程重建恢复或正式Surface生命周期处理。
+
+2026-11-10在LDPlayer 9的Android环境中实际显示首句并点击到第二句。
+该模拟器报告x86_64和ARM64兼容ABI；执行的是APK中的ARM64库，通过其ARM翻译支持运行。
+这不是物理ARM64设备验证，不据此宣称真机性能或整部游戏兼容。
+
+参考：[Android JNI说明](https://developer.android.com/training/articles/perf-jni)、
+[Android TextView](https://developer.android.com/reference/android/widget/TextView)、
+[jni 0.21.1 API](https://docs.rs/jni/0.21.1/jni/struct.JNIEnv.html)。
+
+
+## 模拟器隔离（用户要求）
+
+AdvHD专用实例：`advhd-subtitle-qa-20261110`。本次建立于LDPlayer索引9，
+ADB设备为`emulator-5572`，其ro.serialno与按实例名查询结果一致。
+序列号/索引可能变化，后续每次操作前重新核对，所有ADB写操作显式使用`-s`。
+Neko使用的实例不可复用，不执行quitall、kill-server或其他影响全部实例的操作。
+项目持久规则位于`.cursor/rules/android-emulator-isolation.mdc`。
+
+最终APK已在上述AdvHD独立实例重新验证首句显示和一次点击到第二句。
