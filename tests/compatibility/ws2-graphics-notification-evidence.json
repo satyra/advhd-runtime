@@ -1,0 +1,79 @@
+{
+  "method": "original 45BC0E..45BC4C in Unicorn; query result stubbed; callback arguments observed",
+  "cases": [
+    {
+      "capture": 0,
+      "mos": 0,
+      "enabled": 0,
+      "queries": 1,
+      "notifications": []
+    },
+    {
+      "capture": 0,
+      "mos": 0,
+      "enabled": 1,
+      "queries": 1,
+      "notifications": [
+        {
+          "message": 7,
+          "value": 0,
+          "size": 4
+        }
+      ]
+    },
+    {
+      "capture": 0,
+      "mos": 1,
+      "enabled": 0,
+      "queries": 1,
+      "notifications": []
+    },
+    {
+      "capture": 0,
+      "mos": 1,
+      "enabled": 1,
+      "queries": 1,
+      "notifications": [
+        {
+          "message": 7,
+          "value": 1,
+          "size": 4
+        }
+      ]
+    },
+    {
+      "capture": 1,
+      "mos": 0,
+      "enabled": 0,
+      "queries": 1,
+      "notifications": []
+    },
+    {
+      "capture": 1,
+      "mos": 0,
+      "enabled": 1,
+      "queries": 1,
+      "notifications": []
+    },
+    {
+      "capture": 1,
+      "mos": 1,
+      "enabled": 0,
+      "queries": 2,
+      "notifications": []
+    },
+    {
+      "capture": 1,
+      "mos": 1,
+      "enabled": 1,
+      "queries": 2,
+      "notifications": [
+        {
+          "message": 7,
+          "value": 1,
+          "size": 4
+        }
+      ]
+    }
+  ]
+}

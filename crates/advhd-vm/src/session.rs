@@ -116,6 +116,8 @@ pub enum ScriptStepOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionError {
+    UnsupportedLayerProperty { pc: usize, property: u16 },
+    UnsupportedLayerOrder { pc: usize, layers: usize },
     UnsupportedLayerSelector { pc: usize },
     NoSceneCaptureRequest,
     SceneCaptureTokenMismatch { expected: u64, received: u64 },
@@ -134,6 +136,13 @@ pub enum SessionError {
 impl std::fmt::Display for SessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::UnsupportedLayerProperty { pc, property } => {
+                write!(f, "VM at 0x{pc:X}: unsupported layer property {property}")
+            }
+            Self::UnsupportedLayerOrder { pc, layers } => write!(
+                f,
+                "VM at 0x{pc:X}: unverified layer ordering for {layers} layers"
+            ),
             Self::UnsupportedLayerSelector { pc } => write!(
                 f,
                 "VM at 0x{pc:X}: unverified layer selector; only * is supported"

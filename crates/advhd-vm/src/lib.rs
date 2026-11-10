@@ -2,12 +2,19 @@
 use advhd_script::{DecodeError, Decoder, Instruction, Profile};
 
 mod clear_layer;
+mod graphics;
 mod scene;
+pub use graphics::{
+    GraphicIdentity, GraphicsHost, GraphicsHostState, GraphicsStepError, ResolvedGraphic,
+    StandardGraphic,
+};
 pub use scene::{NamedSceneEvent, SceneLayer, SceneState};
 mod coverage;
 pub use clear_layer::clear_layer_cancels_event;
 mod transition_clock;
+mod transition_driver;
 pub use transition_clock::{TransitionClock, TransitionClockPhase};
+pub use transition_driver::{OneShotTransitionDriver, TransitionTick};
 mod scene_capture;
 mod session;
 pub use coverage::{InstructionRequirement, RuntimeRequirement};

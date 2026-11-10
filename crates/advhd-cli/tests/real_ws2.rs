@@ -776,3 +776,171 @@ fn decode_real_opening_graphics_resource() {
     assert_eq!((image.width(), image.height()), (1280, 720));
     println!("OPENING_GRAPHIC pc={} entry={} flags=({}, {}) width={} height={} rgba_bytes={} lua_mapping=external source=original rendered=false opcode_executed=false",instruction.pc,index,parameters.option_flag,parameters.option_value,image.width(),image.height(),image.rgba().len());
 }
+
+#[test]
+#[ignore = "requires explicit script, Lua-resolved graphics, and call archives; CPU-only graphics host"]
+fn execute_real_opening_standard_layer() {
+    use advhd_script::native_graphics::GraphicsLoadParameters;
+    use advhd_vm::*;
+    struct Host<'a> {
+        archive: WillV2Archive<'a>,
+        archive_name: Vec<u16>,
+        notices: Vec<bool>,
+    }
+    impl GraphicsHost for Host<'_> {
+        type Payload = advhd_image::DecodedImage;
+        type Error = String;
+        fn decode_layer_name(&mut self, name: &[u8]) -> Result<Vec<u16>, String> {
+            if !name.is_ascii() {
+                return Err("sample host only verifies ASCII names".into());
+            }
+            Ok(name.iter().map(|&b| u16::from(b)).collect())
+        }
+        fn resolve(&mut self, p: GraphicsLoadParameters<'_>) -> Result<ResolvedGraphic, String> {
+            Ok(ResolvedGraphic {
+                layer_name: self.decode_layer_name(p.layer_name)?,
+                identity: GraphicIdentity {
+                    archive: self.archive_name.clone(),
+                    resource: self.decode_layer_name(p.resource_name)?,
+                },
+            })
+        }
+        fn create_standard(
+            &mut self,
+            id: &GraphicIdentity,
+            _: bool,
+            _: u8,
+        ) -> Result<Self::Payload, String> {
+            let name = String::from_utf16(&id.resource).map_err(|e| e.to_string())?;
+            let matches: Vec<_> = self
+                .archive
+                .entries()
+                .iter()
+                .filter(|e| e.name().eq_ignore_ascii_case(&name))
+                .collect();
+            if matches.len() != 1 {
+                return Err(format!(
+                    "expected unique graphics entry, got {}",
+                    matches.len()
+                ));
+            }
+            advhd_image::decode_png_rgba8(matches[0].raw_payload(), Default::default())
+                .map_err(|e| e.to_string())
+        }
+        fn has_mos(&mut self, id: &GraphicIdentity) -> Result<bool, String> {
+            let name = String::from_utf16(&id.resource).map_err(|e| e.to_string())?;
+            let file = name.rsplit(['\\', '/']).next().unwrap();
+            let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+            let companion = format!("{stem}.mos");
+            Ok(self
+                .archive
+                .entries()
+                .iter()
+                .any(|e| e.name().eq_ignore_ascii_case(&companion)))
+        }
+        fn notify_mos(&mut self, present: bool) {
+            self.notices.push(present);
+        }
+    }
+    let opening_path = PathBuf::from(env::var_os("ADVHD_ARCHIVE_PATH").unwrap());
+    let graphics_path = PathBuf::from(env::var_os("ADVHD_GRAPHICS_ARCHIVE_PATH").unwrap());
+    let calls_path = PathBuf::from(env::var_os("ADVHD_CALL_ARCHIVE_PATH").unwrap());
+    let reference = env::var("ADVHD_REFERENCE_ENTRY").unwrap();
+    let opening_bytes = read_archive(&opening_path).unwrap();
+    let opening = WillV2Archive::parse(&opening_bytes).unwrap();
+    let entries: Vec<_> = opening
+        .entries()
+        .iter()
+        .filter(|e| e.name().eq_ignore_ascii_case(&reference))
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let body: Vec<_> = Footer8Envelope::split_raw(entries[0].raw_payload())
+        .unwrap()
+        .encoded_body
+        .iter()
+        .map(|b| b.rotate_right(2))
+        .collect();
+    let program = NativeProgram::decode(&body, 1_000_000).unwrap();
+    let mut decoder = Decoder::new(&body, Profile::AdvHd19910Candidate);
+    let call_name = loop {
+        let i = decoder.next_instruction().unwrap().unwrap();
+        if i.opcode == 4 {
+            break i.operands[..i.operands.len() - 1].to_vec();
+        }
+    };
+    assert!(call_name.is_ascii());
+    let call_file = format!("{}.ws2", std::str::from_utf8(&call_name).unwrap());
+    let calls_bytes = read_archive(&calls_path).unwrap();
+    let calls = WillV2Archive::parse(&calls_bytes).unwrap();
+    let entries: Vec<_> = calls
+        .entries()
+        .iter()
+        .filter(|e| e.name().eq_ignore_ascii_case(&call_file))
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let called_body: Vec<_> = Footer8Envelope::split_raw(entries[0].raw_payload())
+        .unwrap()
+        .encoded_body
+        .iter()
+        .map(|b| b.rotate_right(2))
+        .collect();
+    let called = NativeProgram::decode(&called_body, 1_000_000).unwrap();
+    let graphics_bytes = read_archive(&graphics_path).unwrap();
+    let mut host = Host {
+        archive: WillV2Archive::parse(&graphics_bytes).unwrap(),
+        archive_name: graphics_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .encode_utf16()
+            .collect(),
+        notices: vec![],
+    };
+    let mut scene: SceneState<StandardGraphic<advhd_image::DecodedImage>, ()> = Default::default();
+    // The prior window/capture/clear prefix is covered by the other opening
+    // regression. This begins at the first 33 with an explicit empty CPU scene.
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 8).unwrap(), 8);
+    let mut executed = vec![];
+    for _ in 0..100 {
+        let location = vm.location();
+        let outcome = vm.step_with_graphics(
+            &mut scene,
+            &mut host,
+            GraphicsHostState {
+                capture_object_present: true,
+                notification_enabled: true,
+            },
+            |name| {
+                if name == call_name {
+                    Some(&called)
+                } else {
+                    None
+                }
+            },
+        );
+        match outcome {
+            Ok(_) => executed.push(location.opcode.unwrap()),
+            Err(GraphicsStepError::Session(SessionError::Control(
+                VmError::UnsupportedOpcode {
+                    pc: 67,
+                    opcode: 0x65,
+                },
+            ))) => break,
+            other => panic!("unexpected opening result at {location:?}: {other:?}"),
+        }
+    }
+    assert_eq!(executed, [0x33, 0x04, 0x3f, 0x05, 0x46]);
+    assert_eq!(vm.control().pc(), 67);
+    assert_eq!(vm.depth(), 0);
+    assert_eq!(scene.layer_order().len(), 1);
+    let layer = scene.layer(&scene.layer_order()[0]).unwrap();
+    assert_eq!(
+        (
+            layer.payload.payload.width(),
+            layer.payload.payload.height()
+        ),
+        (1280, 720)
+    );
+    assert_eq!(layer.payload.vectors[0], [0.0; 3]);
+    println!("OPENING_STANDARD_GRAPHIC from_pc=8 resumed_pc=67 executed=33,04,3f,05,46 resource=original next_blocker=65 rendered=false text_wait_reached=false");
+}

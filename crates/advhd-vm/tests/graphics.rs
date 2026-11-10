@@ -1,0 +1,312 @@
+use advhd_script::native_graphics::GraphicsLoadParameters;
+use advhd_vm::*;
+use std::{cell::RefCell, rc::Rc};
+struct Resource(usize, Rc<RefCell<Vec<usize>>>);
+impl Drop for Resource {
+    fn drop(&mut self) {
+        self.1.borrow_mut().push(self.0);
+    }
+}
+#[derive(Default)]
+struct Host {
+    loads: usize,
+    dropped: Rc<RefCell<Vec<usize>>>,
+    load_error: bool,
+    query_error: bool,
+    mos: bool,
+    notices: Vec<bool>,
+}
+fn wide(b: &[u8]) -> Vec<u16> {
+    b.iter().map(|&x| u16::from(x)).collect()
+}
+fn identity(b: &[u8]) -> GraphicIdentity {
+    GraphicIdentity {
+        archive: wide(b"a.arc"),
+        resource: wide(b),
+    }
+}
+impl GraphicsHost for Host {
+    type Payload = Resource;
+    type Error = &'static str;
+    fn decode_layer_name(&mut self, name: &[u8]) -> Result<Vec<u16>, Self::Error> {
+        Ok(wide(name))
+    }
+    fn resolve(&mut self, p: GraphicsLoadParameters<'_>) -> Result<ResolvedGraphic, Self::Error> {
+        Ok(ResolvedGraphic {
+            layer_name: wide(p.layer_name),
+            identity: identity(p.resource_name),
+        })
+    }
+    fn create_standard(
+        &mut self,
+        _: &GraphicIdentity,
+        _: bool,
+        _: u8,
+    ) -> Result<Resource, Self::Error> {
+        if self.load_error {
+            return Err("load");
+        };
+        self.loads += 1;
+        Ok(Resource(self.loads, self.dropped.clone()))
+    }
+    fn has_mos(&mut self, _: &GraphicIdentity) -> Result<bool, Self::Error> {
+        if self.query_error {
+            Err("query")
+        } else {
+            Ok(self.mos)
+        }
+    }
+    fn notify_mos(&mut self, present: bool) {
+        self.notices.push(present);
+    }
+}
+const STATE: GraphicsHostState = GraphicsHostState {
+    capture_object_present: false,
+    notification_enabled: true,
+};
+#[test]
+fn reuse_preserves_payload_enabled_association_and_events_replacement_keeps_slot() {
+    let p = NativeProgram::decode(
+        b"\x33a\0one.png\0\x01\x02\x33a\0one.png\0\x00\x09\x33a\0two.png\0\x00\x03",
+        10,
+    )
+    .unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+    let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+    let mut host = Host::default();
+    assert!(scene
+        .insert_layer(
+            wide(b"before"),
+            SceneLayer {
+                associated_name: vec![],
+                payload: StandardGraphic {
+                    identity: identity(b"b.png"),
+                    enabled: true,
+                    option: 0,
+                    association_mode: 0,
+                    vectors: [[0.0; 3], [0.0; 3], [1.0; 3]],
+                    payload: Resource(98, host.dropped.clone())
+                }
+            }
+        )
+        .is_ok());
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    scene.push_event(NamedSceneEvent {
+        kind: 5,
+        name: wide(b"a"),
+        payload: (),
+    });
+    scene.take_dirty();
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    assert_eq!(host.loads, 1);
+    assert!(host.dropped.borrow().is_empty());
+    assert_eq!(scene.events().len(), 1);
+    assert!(!scene.take_dirty());
+    let a = &scene.layer(&wide(b"a")).unwrap().payload;
+    assert!(a.enabled);
+    assert_eq!(a.option, 9);
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    assert_eq!(scene.layer_order(), [wide(b"before"), wide(b"a")]);
+    assert_eq!(*host.dropped.borrow(), [1]);
+    assert!(scene.events().is_empty());
+    assert!(scene.take_dirty());
+    assert!(!scene.layer(&wide(b"a")).unwrap().payload.enabled);
+    assert_eq!(host.notices, [false, false, false]);
+}
+#[test]
+fn replacement_preserves_association_and_failed_prepare_keeps_old_state() {
+    let p = NativeProgram::decode(b"\x33a\0new.png\0\x01\x01", 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+    let mut host = Host::default();
+    let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+    assert!(scene
+        .insert_layer(
+            wide(b"a"),
+            SceneLayer {
+                associated_name: wide(b"parent"),
+                payload: StandardGraphic {
+                    identity: identity(b"old.png"),
+                    enabled: false,
+                    option: 7,
+                    association_mode: 19,
+                    vectors: [[0.0; 3], [0.0; 3], [1.0; 3]],
+                    payload: Resource(99, host.dropped.clone())
+                }
+            }
+        )
+        .is_ok());
+    scene.take_dirty();
+    host.load_error = true;
+    assert!(matches!(
+        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None),
+        Err(GraphicsStepError::Host("load"))
+    ));
+    host.load_error = false;
+    host.query_error = true;
+    assert!(matches!(
+        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None),
+        Err(GraphicsStepError::Host("query"))
+    ));
+    assert_eq!(vm.control().pc(), 0);
+    assert!(!scene.take_dirty());
+    assert_eq!(*host.dropped.borrow(), [1]);
+    assert!(host.notices.is_empty());
+    host.query_error = false;
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    let a = scene.layer(&wide(b"a")).unwrap();
+    assert_eq!(a.associated_name, wide(b"parent"));
+    assert_eq!(a.payload.association_mode, 19);
+    assert_eq!(*host.dropped.borrow(), [1, 99]);
+}
+#[test]
+fn notification_matches_all_native_capture_mos_enabled_branches() {
+    // Observed callback payloads, in the same order as the original-x86
+    // cases in ws2-graphics-notification-evidence.json.
+    let expected: &[&[bool]] = &[&[], &[false], &[], &[true], &[], &[], &[], &[true]];
+    let mut case = 0;
+    for capture in [false, true] {
+        for mos in [false, true] {
+            for enabled in [false, true] {
+                let p = NativeProgram::decode(b"\x33a\0b\0\x01\x01", 10).unwrap();
+                let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+                let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+                let mut host = Host {
+                    mos,
+                    ..Default::default()
+                };
+                vm.step_with_graphics(
+                    &mut scene,
+                    &mut host,
+                    GraphicsHostState {
+                        capture_object_present: capture,
+                        notification_enabled: enabled,
+                    },
+                    |_| None,
+                )
+                .unwrap();
+                assert_eq!(host.notices, expected[case]);
+                case += 1;
+            }
+        }
+    }
+}
+
+#[test]
+fn vector_updates_validate_all_indirect_inputs_before_writing() {
+    let mut bytes = b"\x33a\0one.png\0\x01\x01\x46a\0".to_vec();
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.push(0x90);
+    for value in [0.9f32, 2.0, 3.0, 99.0] {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let p = NativeProgram::decode(&bytes, 10).unwrap();
+    let mut vm = NativeScriptVm::new(
+        NativeControlVm::with_numbers(&p, vec![], vec![7.0], 0).unwrap(),
+        2,
+    );
+    let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+    let mut host = Host::default();
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    let pc = vm.control().pc();
+    assert!(matches!(
+        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None),
+        Err(GraphicsStepError::Session(SessionError::Control(
+            VmError::IndirectNumberIndexOutOfBounds { .. }
+        )))
+    ));
+    assert_eq!(vm.control().pc(), pc);
+    assert_eq!(
+        scene.layer(&wide(b"a")).unwrap().payload.vectors[2],
+        [1.0; 3]
+    );
+    // The unused fourth value still undergoes native indirect resolution.
+    bytes.truncate(bytes.len() - 4);
+    bytes.extend_from_slice(&0.0f32.to_le_bytes());
+    let p = NativeProgram::decode(&bytes, 10).unwrap();
+    let mut vm = NativeScriptVm::new(
+        NativeControlVm::with_numbers(&p, vec![], vec![7.0], pc).unwrap(),
+        2,
+    );
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    assert_eq!(
+        scene.layer(&wide(b"a")).unwrap().payload.vectors[2],
+        [7.0, 2.0, 3.0]
+    );
+}
+
+#[test]
+fn native_single_layer_order_early_return_does_not_enable_general_ordering() {
+    let p = NativeProgram::decode(b"\x3f\x01anything\0", 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+    let mut scene: SceneState<(), ()> = Default::default();
+    assert!(scene
+        .insert_layer(
+            wide(b"a"),
+            SceneLayer {
+                associated_name: vec![],
+                payload: ()
+            }
+        )
+        .is_ok());
+    scene.take_dirty();
+    vm.step_with_scene(&mut scene, |_| None).unwrap();
+    assert!(!scene.take_dirty());
+    assert!(scene
+        .insert_layer(
+            wide(b"b"),
+            SceneLayer {
+                associated_name: vec![],
+                payload: ()
+            }
+        )
+        .is_ok());
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+    assert_eq!(
+        vm.step_with_scene(&mut scene, |_| None),
+        Err(SessionError::UnsupportedLayerOrder { pc: 0, layers: 2 })
+    );
+    assert_eq!(vm.control().pc(), 0);
+    assert_eq!(scene.layer_order(), [wide(b"a"), wide(b"b")]);
+}
+
+#[test]
+fn direct_vectors_match_original_native_memory_bits() {
+    for line in
+        include_str!("../../../tests/compatibility/ws2-graphics-vector-evidence.txt").lines()
+    {
+        let values: Vec<u32> = line
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let mut body = b"\x33a\0image\0\x01\x01\x46a\0".to_vec();
+        body.extend_from_slice(&(values[0] as u16).to_le_bytes());
+        body.push(0);
+        for v in &values[1..5] {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        let p = NativeProgram::decode(&body, 10).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+        let mut host = Host::default();
+        let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+            .unwrap();
+        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+            .unwrap();
+        let bits: Vec<_> = scene
+            .layer(&wide(b"a"))
+            .unwrap()
+            .payload
+            .vectors
+            .iter()
+            .flatten()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(bits, &values[5..]);
+    }
+}

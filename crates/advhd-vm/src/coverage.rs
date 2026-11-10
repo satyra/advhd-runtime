@@ -9,6 +9,10 @@ pub enum RuntimeRequirement {
     MessageWindowHost,
     SceneCaptureHost,
     SceneStateHost,
+    StandardGraphicsHost,
+    SingleLayerOrderScene,
+    LayerVectorHost,
+    UnsupportedLayerProperty(u16),
     UnsupportedLayerSelector,
     UnsupportedSceneCaptureMode(u8),
     UnsupportedCondition(u8),
@@ -41,6 +45,19 @@ impl NativeProgram<'_> {
                 0x04 => ScriptResolver,
                 0x05 => ReturnFrame,
                 0x16 => MessageWindowHost,
+                0x33 => StandardGraphicsHost,
+                0x3f => SingleLayerOrderScene,
+                0x46 => {
+                    let start = instruction.operands.iter().position(|&b| b == 0).unwrap() + 1;
+                    let property = u16::from_le_bytes(
+                        instruction.operands[start..start + 2].try_into().unwrap(),
+                    );
+                    if property <= 2 {
+                        LayerVectorHost
+                    } else {
+                        UnsupportedLayerProperty(property)
+                    }
+                }
                 0x37 if instruction.operands == b"*\0" => SceneStateHost,
                 0x37 => UnsupportedLayerSelector,
                 0x64 if instruction.operands[0] == 0 => SceneCaptureHost,

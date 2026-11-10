@@ -21,10 +21,10 @@ pub struct NamedSceneEvent<T> {
 /// The host supplies the actual scene; the VM never invents an empty one.
 /// Names are decoded UTF-16 without a terminating NUL.
 pub struct SceneState<L, E> {
-    layers: BTreeMap<Vec<u16>, SceneLayer<L>>,
-    order: Vec<Vec<u16>>,
+    pub(crate) layers: BTreeMap<Vec<u16>, SceneLayer<L>>,
+    pub(crate) order: Vec<Vec<u16>>,
     events: Vec<NamedSceneEvent<E>>,
-    dirty: bool,
+    pub(crate) dirty: bool,
 }
 
 impl<L, E> Default for SceneState<L, E> {
@@ -135,6 +135,20 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         let Some(instruction) = self.control.program.instructions.get(index) else {
             return self.step(resolve);
         };
+        if instruction.opcode == 0x3f {
+            if scene.layers.len() >= 2 {
+                return Err(SessionError::UnsupportedLayerOrder {
+                    pc,
+                    layers: scene.layers.len(),
+                });
+            }
+            self.control.pc = instruction.next_pc;
+            return Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+                from: pc,
+                to: instruction.next_pc,
+                opcode: 0x3f,
+            }));
+        }
         if instruction.opcode != 0x37 {
             return self.step(resolve);
         }
