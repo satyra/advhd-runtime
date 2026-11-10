@@ -1,0 +1,49 @@
+use crate::NativeProgram;
+
+/// Static requirements, never a claim that a record is reachable or will succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RuntimeRequirement {
+    ControlState,
+    ScriptResolver,
+    ReturnFrame,
+    MessageWindowHost,
+    UnsupportedCondition(u8),
+    UnsupportedArithmetic(u8),
+    Unimplemented,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstructionRequirement {
+    pub pc: usize,
+    pub opcode: u8,
+    pub requirement: RuntimeRequirement,
+}
+
+impl NativeProgram<'_> {
+    /// All top-level records, including records beyond the first execution blocker.
+    /// Selection bodies remain covered by their unimplemented 0x0F parent; no
+    /// claim is made about the execution or support of their embedded handlers.
+    pub fn runtime_requirements(&self) -> impl Iterator<Item = InstructionRequirement> + '_ {
+        self.instructions.iter().map(|instruction| {
+            use RuntimeRequirement::*;
+            let requirement = match instruction.opcode {
+                0x01 if instruction.operands[0] & 0x3f > 5 => {
+                    UnsupportedCondition(instruction.operands[0])
+                }
+                0x09 if instruction.operands[0] & 0x7f > 4 => {
+                    UnsupportedArithmetic(instruction.operands[0])
+                }
+                0x01 | 0x02 | 0x06 | 0x09 | 0x0b => ControlState,
+                0x04 => ScriptResolver,
+                0x05 => ReturnFrame,
+                0x16 => MessageWindowHost,
+                _ => Unimplemented,
+            };
+            InstructionRequirement {
+                pc: instruction.pc,
+                opcode: instruction.opcode,
+                requirement,
+            }
+        })
+    }
+}

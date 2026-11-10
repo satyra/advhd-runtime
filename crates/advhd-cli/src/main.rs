@@ -1,3 +1,4 @@
+mod coverage;
 mod host;
 mod trace;
 
@@ -39,6 +40,7 @@ fn main() -> ExitCode {
             return report(usage(&mut output).and_then(|()| output.flush()), None);
         }
         (Some("inspect-arc"), Some(path), None) => (inspect_arc, path),
+        (Some("audit-archive-runtime"), Some(path), None) => (coverage::inspect, path),
         (Some("inspect-pna"), Some(path), None) => (inspect_pna, path),
         (Some("inspect-game"), Some(path), None) => (inspect_game, path),
         (Some("inspect-ws2-19-decoded"), Some(path), None) => (inspect_ws2_19_decoded, path),
@@ -83,6 +85,7 @@ fn usage(output: &mut dyn Write) -> io::Result<()> {
         "Usage: advhd-cli <inspect-arc|inspect-pna|inspect-game|inspect-ws2-19-decoded|inspect-ws2-19910-raw|inspect-ws2-19910-flow-raw> <path>\n\
          trace-archive-script <archive> <entry-index> <flag-count> <number-count> <steps>  Explicit single-script diagnostic trace; zero-initialized variables\n\
          inspect-arc   WillV2 ARC index and raw payload ranges\n\
+         audit-archive-runtime  Static runtime requirements for every WS2 record in one explicit archive; does not execute\n\
          inspect-pna   PNAP records and raw payload ranges\n\
          inspect-game  Resource extension candidates in the immediate directory\n\
          inspect-ws2-19-decoded  Structural scan of already restored WS2 bytes (DarthFly 1.9 candidate)\n\

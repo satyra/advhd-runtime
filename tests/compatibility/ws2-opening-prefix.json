@@ -1,0 +1,713 @@
+{
+  "scope": "linear prefix only; calls not expanded; not execution",
+  "body_sha256": "aa06297ae3b49b316f3b18012abcc0b5f4f8789ae4137cdb61f072549896ad79",
+  "first_14_pc": 2220,
+  "records": [
+    {
+      "pc": 0,
+      "opcode": "16",
+      "next_pc": 3
+    },
+    {
+      "pc": 3,
+      "opcode": "64",
+      "next_pc": 5
+    },
+    {
+      "pc": 5,
+      "opcode": "37",
+      "next_pc": 8
+    },
+    {
+      "pc": 8,
+      "opcode": "33",
+      "next_pc": 29
+    },
+    {
+      "pc": 29,
+      "opcode": "04",
+      "next_pc": 42
+    },
+    {
+      "pc": 42,
+      "opcode": "46",
+      "next_pc": 67
+    },
+    {
+      "pc": 67,
+      "opcode": "65",
+      "next_pc": 81
+    },
+    {
+      "pc": 81,
+      "opcode": "11",
+      "next_pc": 95
+    },
+    {
+      "pc": 95,
+      "opcode": "12",
+      "next_pc": 106
+    },
+    {
+      "pc": 106,
+      "opcode": "64",
+      "next_pc": 108
+    },
+    {
+      "pc": 108,
+      "opcode": "37",
+      "next_pc": 111
+    },
+    {
+      "pc": 111,
+      "opcode": "33",
+      "next_pc": 134
+    },
+    {
+      "pc": 134,
+      "opcode": "0B",
+      "next_pc": 138
+    },
+    {
+      "pc": 138,
+      "opcode": "0B",
+      "next_pc": 142
+    },
+    {
+      "pc": 142,
+      "opcode": "04",
+      "next_pc": 155
+    },
+    {
+      "pc": 155,
+      "opcode": "09",
+      "next_pc": 163
+    },
+    {
+      "pc": 163,
+      "opcode": "09",
+      "next_pc": 171
+    },
+    {
+      "pc": 171,
+      "opcode": "09",
+      "next_pc": 179
+    },
+    {
+      "pc": 179,
+      "opcode": "09",
+      "next_pc": 187
+    },
+    {
+      "pc": 187,
+      "opcode": "46",
+      "next_pc": 212
+    },
+    {
+      "pc": 212,
+      "opcode": "46",
+      "next_pc": 237
+    },
+    {
+      "pc": 237,
+      "opcode": "65",
+      "next_pc": 251
+    },
+    {
+      "pc": 251,
+      "opcode": "45",
+      "next_pc": 275
+    },
+    {
+      "pc": 275,
+      "opcode": "09",
+      "next_pc": 283
+    },
+    {
+      "pc": 283,
+      "opcode": "09",
+      "next_pc": 291
+    },
+    {
+      "pc": 291,
+      "opcode": "45",
+      "next_pc": 315
+    },
+    {
+      "pc": 315,
+      "opcode": "09",
+      "next_pc": 323
+    },
+    {
+      "pc": 323,
+      "opcode": "09",
+      "next_pc": 331
+    },
+    {
+      "pc": 331,
+      "opcode": "47",
+      "next_pc": 376
+    },
+    {
+      "pc": 376,
+      "opcode": "48",
+      "next_pc": 396
+    },
+    {
+      "pc": 396,
+      "opcode": "57",
+      "next_pc": 404
+    },
+    {
+      "pc": 404,
+      "opcode": "1E",
+      "next_pc": 438
+    },
+    {
+      "pc": 438,
+      "opcode": "0B",
+      "next_pc": 442
+    },
+    {
+      "pc": 442,
+      "opcode": "28",
+      "next_pc": 485
+    },
+    {
+      "pc": 485,
+      "opcode": "64",
+      "next_pc": 487
+    },
+    {
+      "pc": 487,
+      "opcode": "37",
+      "next_pc": 490
+    },
+    {
+      "pc": 490,
+      "opcode": "6E",
+      "next_pc": 514
+    },
+    {
+      "pc": 514,
+      "opcode": "6E",
+      "next_pc": 541
+    },
+    {
+      "pc": 541,
+      "opcode": "34",
+      "next_pc": 574
+    },
+    {
+      "pc": 574,
+      "opcode": "04",
+      "next_pc": 583
+    },
+    {
+      "pc": 583,
+      "opcode": "46",
+      "next_pc": 608
+    },
+    {
+      "pc": 608,
+      "opcode": "6E",
+      "next_pc": 635
+    },
+    {
+      "pc": 635,
+      "opcode": "52",
+      "next_pc": 668
+    },
+    {
+      "pc": 668,
+      "opcode": "64",
+      "next_pc": 670
+    },
+    {
+      "pc": 670,
+      "opcode": "37",
+      "next_pc": 673
+    },
+    {
+      "pc": 673,
+      "opcode": "33",
+      "next_pc": 694
+    },
+    {
+      "pc": 694,
+      "opcode": "04",
+      "next_pc": 707
+    },
+    {
+      "pc": 707,
+      "opcode": "46",
+      "next_pc": 732
+    },
+    {
+      "pc": 732,
+      "opcode": "33",
+      "next_pc": 753
+    },
+    {
+      "pc": 753,
+      "opcode": "04",
+      "next_pc": 766
+    },
+    {
+      "pc": 766,
+      "opcode": "46",
+      "next_pc": 791
+    },
+    {
+      "pc": 791,
+      "opcode": "65",
+      "next_pc": 805
+    },
+    {
+      "pc": 805,
+      "opcode": "28",
+      "next_pc": 848
+    },
+    {
+      "pc": 848,
+      "opcode": "45",
+      "next_pc": 872
+    },
+    {
+      "pc": 872,
+      "opcode": "47",
+      "next_pc": 917
+    },
+    {
+      "pc": 917,
+      "opcode": "47",
+      "next_pc": 962
+    },
+    {
+      "pc": 962,
+      "opcode": "47",
+      "next_pc": 1007
+    },
+    {
+      "pc": 1007,
+      "opcode": "47",
+      "next_pc": 1052
+    },
+    {
+      "pc": 1052,
+      "opcode": "47",
+      "next_pc": 1097
+    },
+    {
+      "pc": 1097,
+      "opcode": "47",
+      "next_pc": 1142
+    },
+    {
+      "pc": 1142,
+      "opcode": "48",
+      "next_pc": 1162
+    },
+    {
+      "pc": 1162,
+      "opcode": "11",
+      "next_pc": 1176
+    },
+    {
+      "pc": 1176,
+      "opcode": "12",
+      "next_pc": 1187
+    },
+    {
+      "pc": 1187,
+      "opcode": "29",
+      "next_pc": 1197
+    },
+    {
+      "pc": 1197,
+      "opcode": "29",
+      "next_pc": 1207
+    },
+    {
+      "pc": 1207,
+      "opcode": "64",
+      "next_pc": 1209
+    },
+    {
+      "pc": 1209,
+      "opcode": "37",
+      "next_pc": 1212
+    },
+    {
+      "pc": 1212,
+      "opcode": "33",
+      "next_pc": 1235
+    },
+    {
+      "pc": 1235,
+      "opcode": "0B",
+      "next_pc": 1239
+    },
+    {
+      "pc": 1239,
+      "opcode": "0B",
+      "next_pc": 1243
+    },
+    {
+      "pc": 1243,
+      "opcode": "04",
+      "next_pc": 1256
+    },
+    {
+      "pc": 1256,
+      "opcode": "09",
+      "next_pc": 1264
+    },
+    {
+      "pc": 1264,
+      "opcode": "09",
+      "next_pc": 1272
+    },
+    {
+      "pc": 1272,
+      "opcode": "09",
+      "next_pc": 1280
+    },
+    {
+      "pc": 1280,
+      "opcode": "09",
+      "next_pc": 1288
+    },
+    {
+      "pc": 1288,
+      "opcode": "46",
+      "next_pc": 1313
+    },
+    {
+      "pc": 1313,
+      "opcode": "46",
+      "next_pc": 1338
+    },
+    {
+      "pc": 1338,
+      "opcode": "65",
+      "next_pc": 1352
+    },
+    {
+      "pc": 1352,
+      "opcode": "45",
+      "next_pc": 1376
+    },
+    {
+      "pc": 1376,
+      "opcode": "09",
+      "next_pc": 1384
+    },
+    {
+      "pc": 1384,
+      "opcode": "09",
+      "next_pc": 1392
+    },
+    {
+      "pc": 1392,
+      "opcode": "45",
+      "next_pc": 1416
+    },
+    {
+      "pc": 1416,
+      "opcode": "09",
+      "next_pc": 1424
+    },
+    {
+      "pc": 1424,
+      "opcode": "09",
+      "next_pc": 1432
+    },
+    {
+      "pc": 1432,
+      "opcode": "47",
+      "next_pc": 1477
+    },
+    {
+      "pc": 1477,
+      "opcode": "48",
+      "next_pc": 1497
+    },
+    {
+      "pc": 1497,
+      "opcode": "57",
+      "next_pc": 1505
+    },
+    {
+      "pc": 1505,
+      "opcode": "28",
+      "next_pc": 1548
+    },
+    {
+      "pc": 1548,
+      "opcode": "64",
+      "next_pc": 1550
+    },
+    {
+      "pc": 1550,
+      "opcode": "33",
+      "next_pc": 1573
+    },
+    {
+      "pc": 1573,
+      "opcode": "04",
+      "next_pc": 1586
+    },
+    {
+      "pc": 1586,
+      "opcode": "46",
+      "next_pc": 1611
+    },
+    {
+      "pc": 1611,
+      "opcode": "65",
+      "next_pc": 1625
+    },
+    {
+      "pc": 1625,
+      "opcode": "11",
+      "next_pc": 1639
+    },
+    {
+      "pc": 1639,
+      "opcode": "12",
+      "next_pc": 1650
+    },
+    {
+      "pc": 1650,
+      "opcode": "64",
+      "next_pc": 1652
+    },
+    {
+      "pc": 1652,
+      "opcode": "33",
+      "next_pc": 1675
+    },
+    {
+      "pc": 1675,
+      "opcode": "04",
+      "next_pc": 1688
+    },
+    {
+      "pc": 1688,
+      "opcode": "46",
+      "next_pc": 1713
+    },
+    {
+      "pc": 1713,
+      "opcode": "65",
+      "next_pc": 1727
+    },
+    {
+      "pc": 1727,
+      "opcode": "28",
+      "next_pc": 1770
+    },
+    {
+      "pc": 1770,
+      "opcode": "67",
+      "next_pc": 1796
+    },
+    {
+      "pc": 1796,
+      "opcode": "11",
+      "next_pc": 1810
+    },
+    {
+      "pc": 1810,
+      "opcode": "12",
+      "next_pc": 1821
+    },
+    {
+      "pc": 1821,
+      "opcode": "64",
+      "next_pc": 1823
+    },
+    {
+      "pc": 1823,
+      "opcode": "37",
+      "next_pc": 1826
+    },
+    {
+      "pc": 1826,
+      "opcode": "33",
+      "next_pc": 1847
+    },
+    {
+      "pc": 1847,
+      "opcode": "04",
+      "next_pc": 1860
+    },
+    {
+      "pc": 1860,
+      "opcode": "46",
+      "next_pc": 1885
+    },
+    {
+      "pc": 1885,
+      "opcode": "65",
+      "next_pc": 1899
+    },
+    {
+      "pc": 1899,
+      "opcode": "29",
+      "next_pc": 1909
+    },
+    {
+      "pc": 1909,
+      "opcode": "29",
+      "next_pc": 1919
+    },
+    {
+      "pc": 1919,
+      "opcode": "64",
+      "next_pc": 1921
+    },
+    {
+      "pc": 1921,
+      "opcode": "37",
+      "next_pc": 1924
+    },
+    {
+      "pc": 1924,
+      "opcode": "33",
+      "next_pc": 1947
+    },
+    {
+      "pc": 1947,
+      "opcode": "0B",
+      "next_pc": 1951
+    },
+    {
+      "pc": 1951,
+      "opcode": "0B",
+      "next_pc": 1955
+    },
+    {
+      "pc": 1955,
+      "opcode": "04",
+      "next_pc": 1968
+    },
+    {
+      "pc": 1968,
+      "opcode": "09",
+      "next_pc": 1976
+    },
+    {
+      "pc": 1976,
+      "opcode": "09",
+      "next_pc": 1984
+    },
+    {
+      "pc": 1984,
+      "opcode": "09",
+      "next_pc": 1992
+    },
+    {
+      "pc": 1992,
+      "opcode": "09",
+      "next_pc": 2000
+    },
+    {
+      "pc": 2000,
+      "opcode": "46",
+      "next_pc": 2025
+    },
+    {
+      "pc": 2025,
+      "opcode": "46",
+      "next_pc": 2050
+    },
+    {
+      "pc": 2050,
+      "opcode": "65",
+      "next_pc": 2064
+    },
+    {
+      "pc": 2064,
+      "opcode": "45",
+      "next_pc": 2088
+    },
+    {
+      "pc": 2088,
+      "opcode": "09",
+      "next_pc": 2096
+    },
+    {
+      "pc": 2096,
+      "opcode": "09",
+      "next_pc": 2104
+    },
+    {
+      "pc": 2104,
+      "opcode": "45",
+      "next_pc": 2128
+    },
+    {
+      "pc": 2128,
+      "opcode": "09",
+      "next_pc": 2136
+    },
+    {
+      "pc": 2136,
+      "opcode": "09",
+      "next_pc": 2144
+    },
+    {
+      "pc": 2144,
+      "opcode": "47",
+      "next_pc": 2189
+    },
+    {
+      "pc": 2189,
+      "opcode": "48",
+      "next_pc": 2209
+    },
+    {
+      "pc": 2209,
+      "opcode": "57",
+      "next_pc": 2217
+    },
+    {
+      "pc": 2217,
+      "opcode": "15",
+      "next_pc": 2220
+    },
+    {
+      "pc": 2220,
+      "opcode": "14",
+      "next_pc": 2278
+    }
+  ],
+  "opcodes": [
+    "04",
+    "09",
+    "0B",
+    "11",
+    "12",
+    "14",
+    "15",
+    "16",
+    "1E",
+    "28",
+    "29",
+    "33",
+    "34",
+    "37",
+    "45",
+    "46",
+    "47",
+    "48",
+    "52",
+    "57",
+    "64",
+    "65",
+    "67",
+    "6E"
+  ]
+}

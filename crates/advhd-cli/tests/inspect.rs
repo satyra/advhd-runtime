@@ -54,6 +54,24 @@ fn trace_archive(scratch: &Scratch) -> PathBuf {
 }
 
 #[test]
+fn runtime_audit_reports_all_records_without_execution_or_script_names() {
+    let scratch = Scratch::new();
+    let path = trace_archive(&scratch);
+    let result = cli()
+        .arg("audit-archive-runtime")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(text.contains("execution_verified=false"));
+    assert!(text.contains("SUMMARY scripts=1 instructions=3"));
+    assert!(text.contains("TOTAL opcode=0xFF requirement=Unimplemented count=1"));
+    assert!(text.contains("TOTAL opcode=0x0B requirement=ControlState count=1"));
+    assert!(!text.contains("entry.ws2"));
+}
+
+#[test]
 fn trace_command_runs_selected_entry_and_stops_without_skipping_unknown() {
     let scratch = Scratch::new();
     let path = trace_archive(&scratch);

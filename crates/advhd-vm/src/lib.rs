@@ -1,7 +1,11 @@
 //! Experimental native-profile control subset. Unsupported effects always stop.
 use advhd_script::{DecodeError, Decoder, Instruction, Profile};
 
+mod coverage;
+mod transition_clock;
+pub use transition_clock::{TransitionClock, TransitionClockPhase};
 mod session;
+pub use coverage::{InstructionRequirement, RuntimeRequirement};
 pub use session::{NativeScriptVm, ScriptStepOutcome, SessionError};
 mod message_window;
 mod runner;

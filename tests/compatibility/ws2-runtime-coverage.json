@@ -1,0 +1,671 @@
+{
+  "scope": "Rio.arc and Rio1.arc, known base WS2 archives; static top-level records, not reachability",
+  "scripts": 203,
+  "instructions": 348526,
+  "opcode_count": 74,
+  "requirements": [
+    {
+      "opcode": "00",
+      "requirement": "Unimplemented",
+      "count": 1
+    },
+    {
+      "opcode": "01",
+      "requirement": "ControlState",
+      "count": 2139
+    },
+    {
+      "opcode": "02",
+      "requirement": "ControlState",
+      "count": 686
+    },
+    {
+      "opcode": "04",
+      "requirement": "ScriptResolver",
+      "count": 19477
+    },
+    {
+      "opcode": "05",
+      "requirement": "ReturnFrame",
+      "count": 78
+    },
+    {
+      "opcode": "06",
+      "requirement": "ControlState",
+      "count": 649
+    },
+    {
+      "opcode": "07",
+      "requirement": "Unimplemented",
+      "count": 141
+    },
+    {
+      "opcode": "08",
+      "requirement": "Unimplemented",
+      "count": 1
+    },
+    {
+      "opcode": "09",
+      "requirement": "ControlState",
+      "count": 42509
+    },
+    {
+      "opcode": "0B",
+      "requirement": "ControlState",
+      "count": 5636
+    },
+    {
+      "opcode": "0D",
+      "requirement": "Unimplemented",
+      "count": 14
+    },
+    {
+      "opcode": "0E",
+      "requirement": "Unimplemented",
+      "count": 15
+    },
+    {
+      "opcode": "0F",
+      "requirement": "Unimplemented",
+      "count": 1
+    },
+    {
+      "opcode": "11",
+      "requirement": "Unimplemented",
+      "count": 3280
+    },
+    {
+      "opcode": "12",
+      "requirement": "Unimplemented",
+      "count": 3280
+    },
+    {
+      "opcode": "13",
+      "requirement": "Unimplemented",
+      "count": 38
+    },
+    {
+      "opcode": "14",
+      "requirement": "Unimplemented",
+      "count": 27641
+    },
+    {
+      "opcode": "15",
+      "requirement": "Unimplemented",
+      "count": 48478
+    },
+    {
+      "opcode": "16",
+      "requirement": "MessageWindowHost",
+      "count": 6153
+    },
+    {
+      "opcode": "17",
+      "requirement": "Unimplemented",
+      "count": 2
+    },
+    {
+      "opcode": "1A",
+      "requirement": "Unimplemented",
+      "count": 1
+    },
+    {
+      "opcode": "1B",
+      "requirement": "Unimplemented",
+      "count": 2
+    },
+    {
+      "opcode": "1C",
+      "requirement": "Unimplemented",
+      "count": 1305
+    },
+    {
+      "opcode": "1D",
+      "requirement": "Unimplemented",
+      "count": 1
+    },
+    {
+      "opcode": "1E",
+      "requirement": "Unimplemented",
+      "count": 654
+    },
+    {
+      "opcode": "1F",
+      "requirement": "Unimplemented",
+      "count": 1366
+    },
+    {
+      "opcode": "20",
+      "requirement": "Unimplemented",
+      "count": 5
+    },
+    {
+      "opcode": "28",
+      "requirement": "Unimplemented",
+      "count": 20189
+    },
+    {
+      "opcode": "29",
+      "requirement": "Unimplemented",
+      "count": 680
+    },
+    {
+      "opcode": "2A",
+      "requirement": "Unimplemented",
+      "count": 3
+    },
+    {
+      "opcode": "2E",
+      "requirement": "Unimplemented",
+      "count": 17256
+    },
+    {
+      "opcode": "32",
+      "requirement": "Unimplemented",
+      "count": 9110
+    },
+    {
+      "opcode": "33",
+      "requirement": "Unimplemented",
+      "count": 11097
+    },
+    {
+      "opcode": "34",
+      "requirement": "Unimplemented",
+      "count": 8312
+    },
+    {
+      "opcode": "35",
+      "requirement": "Unimplemented",
+      "count": 6
+    },
+    {
+      "opcode": "37",
+      "requirement": "Unimplemented",
+      "count": 8687
+    },
+    {
+      "opcode": "38",
+      "requirement": "Unimplemented",
+      "count": 37
+    },
+    {
+      "opcode": "39",
+      "requirement": "Unimplemented",
+      "count": 8204
+    },
+    {
+      "opcode": "3A",
+      "requirement": "Unimplemented",
+      "count": 7
+    },
+    {
+      "opcode": "3D",
+      "requirement": "Unimplemented",
+      "count": 97
+    },
+    {
+      "opcode": "3E",
+      "requirement": "Unimplemented",
+      "count": 44
+    },
+    {
+      "opcode": "3F",
+      "requirement": "Unimplemented",
+      "count": 1
+    },
+    {
+      "opcode": "40",
+      "requirement": "Unimplemented",
+      "count": 556
+    },
+    {
+      "opcode": "42",
+      "requirement": "Unimplemented",
+      "count": 804
+    },
+    {
+      "opcode": "43",
+      "requirement": "Unimplemented",
+      "count": 2
+    },
+    {
+      "opcode": "45",
+      "requirement": "Unimplemented",
+      "count": 8033
+    },
+    {
+      "opcode": "46",
+      "requirement": "Unimplemented",
+      "count": 31950
+    },
+    {
+      "opcode": "47",
+      "requirement": "Unimplemented",
+      "count": 9915
+    },
+    {
+      "opcode": "48",
+      "requirement": "Unimplemented",
+      "count": 6558
+    },
+    {
+      "opcode": "51",
+      "requirement": "Unimplemented",
+      "count": 525
+    },
+    {
+      "opcode": "52",
+      "requirement": "Unimplemented",
+      "count": 112
+    },
+    {
+      "opcode": "53",
+      "requirement": "Unimplemented",
+      "count": 37
+    },
+    {
+      "opcode": "56",
+      "requirement": "Unimplemented",
+      "count": 3
+    },
+    {
+      "opcode": "57",
+      "requirement": "Unimplemented",
+      "count": 6096
+    },
+    {
+      "opcode": "58",
+      "requirement": "Unimplemented",
+      "count": 1
+    },
+    {
+      "opcode": "5C",
+      "requirement": "Unimplemented",
+      "count": 3
+    },
+    {
+      "opcode": "64",
+      "requirement": "Unimplemented",
+      "count": 16494
+    },
+    {
+      "opcode": "65",
+      "requirement": "Unimplemented",
+      "count": 16394
+    },
+    {
+      "opcode": "66",
+      "requirement": "Unimplemented",
+      "count": 2087
+    },
+    {
+      "opcode": "67",
+      "requirement": "Unimplemented",
+      "count": 952
+    },
+    {
+      "opcode": "68",
+      "requirement": "Unimplemented",
+      "count": 7
+    },
+    {
+      "opcode": "6B",
+      "requirement": "Unimplemented",
+      "count": 3
+    },
+    {
+      "opcode": "6E",
+      "requirement": "Unimplemented",
+      "count": 336
+    },
+    {
+      "opcode": "6F",
+      "requirement": "Unimplemented",
+      "count": 76
+    },
+    {
+      "opcode": "71",
+      "requirement": "Unimplemented",
+      "count": 2
+    },
+    {
+      "opcode": "97",
+      "requirement": "Unimplemented",
+      "count": 11
+    },
+    {
+      "opcode": "98",
+      "requirement": "Unimplemented",
+      "count": 4
+    },
+    {
+      "opcode": "99",
+      "requirement": "Unimplemented",
+      "count": 4
+    },
+    {
+      "opcode": "9F",
+      "requirement": "Unimplemented",
+      "count": 2
+    },
+    {
+      "opcode": "E6",
+      "requirement": "Unimplemented",
+      "count": 63
+    },
+    {
+      "opcode": "FB",
+      "requirement": "Unimplemented",
+      "count": 2
+    },
+    {
+      "opcode": "FC",
+      "requirement": "Unimplemented",
+      "count": 1
+    },
+    {
+      "opcode": "FD",
+      "requirement": "Unimplemented",
+      "count": 7
+    },
+    {
+      "opcode": "FF",
+      "requirement": "Unimplemented",
+      "count": 203
+    }
+  ],
+  "basis_commit": "ef29079",
+  "date": "2026-11-10",
+  "patch": {
+    "scripts": 83,
+    "instructions": 344725,
+    "requirements": [
+      {
+        "opcode": "01",
+        "requirement": "ControlState",
+        "count": 754
+      },
+      {
+        "opcode": "02",
+        "requirement": "ControlState",
+        "count": 678
+      },
+      {
+        "opcode": "04",
+        "requirement": "ScriptResolver",
+        "count": 19404
+      },
+      {
+        "opcode": "06",
+        "requirement": "ControlState",
+        "count": 18
+      },
+      {
+        "opcode": "07",
+        "requirement": "Unimplemented",
+        "count": 104
+      },
+      {
+        "opcode": "09",
+        "requirement": "ControlState",
+        "count": 42499
+      },
+      {
+        "opcode": "0B",
+        "requirement": "ControlState",
+        "count": 5624
+      },
+      {
+        "opcode": "0E",
+        "requirement": "Unimplemented",
+        "count": 1
+      },
+      {
+        "opcode": "0F",
+        "requirement": "Unimplemented",
+        "count": 1
+      },
+      {
+        "opcode": "11",
+        "requirement": "Unimplemented",
+        "count": 3278
+      },
+      {
+        "opcode": "12",
+        "requirement": "Unimplemented",
+        "count": 3278
+      },
+      {
+        "opcode": "14",
+        "requirement": "Unimplemented",
+        "count": 27644
+      },
+      {
+        "opcode": "15",
+        "requirement": "Unimplemented",
+        "count": 48481
+      },
+      {
+        "opcode": "16",
+        "requirement": "MessageWindowHost",
+        "count": 6152
+      },
+      {
+        "opcode": "1C",
+        "requirement": "Unimplemented",
+        "count": 689
+      },
+      {
+        "opcode": "1E",
+        "requirement": "Unimplemented",
+        "count": 654
+      },
+      {
+        "opcode": "1F",
+        "requirement": "Unimplemented",
+        "count": 1358
+      },
+      {
+        "opcode": "20",
+        "requirement": "Unimplemented",
+        "count": 5
+      },
+      {
+        "opcode": "28",
+        "requirement": "Unimplemented",
+        "count": 20189
+      },
+      {
+        "opcode": "29",
+        "requirement": "Unimplemented",
+        "count": 677
+      },
+      {
+        "opcode": "2A",
+        "requirement": "Unimplemented",
+        "count": 3
+      },
+      {
+        "opcode": "2E",
+        "requirement": "Unimplemented",
+        "count": 17256
+      },
+      {
+        "opcode": "32",
+        "requirement": "Unimplemented",
+        "count": 9108
+      },
+      {
+        "opcode": "33",
+        "requirement": "Unimplemented",
+        "count": 11086
+      },
+      {
+        "opcode": "34",
+        "requirement": "Unimplemented",
+        "count": 8312
+      },
+      {
+        "opcode": "35",
+        "requirement": "Unimplemented",
+        "count": 6
+      },
+      {
+        "opcode": "37",
+        "requirement": "Unimplemented",
+        "count": 8678
+      },
+      {
+        "opcode": "39",
+        "requirement": "Unimplemented",
+        "count": 8204
+      },
+      {
+        "opcode": "3A",
+        "requirement": "Unimplemented",
+        "count": 7
+      },
+      {
+        "opcode": "3D",
+        "requirement": "Unimplemented",
+        "count": 97
+      },
+      {
+        "opcode": "3E",
+        "requirement": "Unimplemented",
+        "count": 44
+      },
+      {
+        "opcode": "40",
+        "requirement": "Unimplemented",
+        "count": 556
+      },
+      {
+        "opcode": "42",
+        "requirement": "Unimplemented",
+        "count": 804
+      },
+      {
+        "opcode": "43",
+        "requirement": "Unimplemented",
+        "count": 2
+      },
+      {
+        "opcode": "45",
+        "requirement": "Unimplemented",
+        "count": 8031
+      },
+      {
+        "opcode": "46",
+        "requirement": "Unimplemented",
+        "count": 31950
+      },
+      {
+        "opcode": "47",
+        "requirement": "Unimplemented",
+        "count": 9906
+      },
+      {
+        "opcode": "48",
+        "requirement": "Unimplemented",
+        "count": 6549
+      },
+      {
+        "opcode": "52",
+        "requirement": "Unimplemented",
+        "count": 112
+      },
+      {
+        "opcode": "56",
+        "requirement": "Unimplemented",
+        "count": 3
+      },
+      {
+        "opcode": "57",
+        "requirement": "Unimplemented",
+        "count": 6095
+      },
+      {
+        "opcode": "58",
+        "requirement": "Unimplemented",
+        "count": 1
+      },
+      {
+        "opcode": "5C",
+        "requirement": "Unimplemented",
+        "count": 3
+      },
+      {
+        "opcode": "64",
+        "requirement": "Unimplemented",
+        "count": 16491
+      },
+      {
+        "opcode": "65",
+        "requirement": "Unimplemented",
+        "count": 16384
+      },
+      {
+        "opcode": "66",
+        "requirement": "Unimplemented",
+        "count": 2087
+      },
+      {
+        "opcode": "67",
+        "requirement": "Unimplemented",
+        "count": 952
+      },
+      {
+        "opcode": "68",
+        "requirement": "Unimplemented",
+        "count": 5
+      },
+      {
+        "opcode": "6B",
+        "requirement": "Unimplemented",
+        "count": 3
+      },
+      {
+        "opcode": "6E",
+        "requirement": "Unimplemented",
+        "count": 335
+      },
+      {
+        "opcode": "97",
+        "requirement": "Unimplemented",
+        "count": 11
+      },
+      {
+        "opcode": "98",
+        "requirement": "Unimplemented",
+        "count": 4
+      },
+      {
+        "opcode": "99",
+        "requirement": "Unimplemented",
+        "count": 4
+      },
+      {
+        "opcode": "9F",
+        "requirement": "Unimplemented",
+        "count": 2
+      },
+      {
+        "opcode": "E6",
+        "requirement": "Unimplemented",
+        "count": 63
+      },
+      {
+        "opcode": "FF",
+        "requirement": "Unimplemented",
+        "count": 83
+      }
+    ]
+  },
+  "archive_sha256": {
+    "Rio.arc": "c088a13645bf51ea5253e3df1a0ca7d9b80e810b2799dae914d8d50e8a157d8a",
+    "Rio1.arc": "4ea5a0fe2b130f20b791ba15c9d170c5fb0311da3c52b74a34d673e6edbbc9c8",
+    "AdvHD.cmv": "2b5af2d05d96b3414f91e7494fb42d69eb78ba3bf23a766e018fd0f0fe61f49f"
+  }
+}
