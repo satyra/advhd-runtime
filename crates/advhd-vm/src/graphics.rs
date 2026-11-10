@@ -1,5 +1,5 @@
-//! Standard-layer (native type 4) creation subset. Other native layer types and
-//! the native external attachment manager are not modeled by this scene type.
+//! Native type 4 standard and type 2 PNA layer creation.
+//! The external attachment manager is not modeled by this scene type.
 use crate::{
     NativeProgram, NativeScriptVm, SceneLayer, SceneState, ScriptStepOutcome, SessionError,
     StepOutcome,
@@ -17,7 +17,17 @@ pub struct ResolvedGraphic {
     pub identity: GraphicIdentity,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphicKind {
+    Standard,
+    Pna,
+}
+
+/// Common layer state; payload owns the kind-specific image resources.
 pub struct StandardGraphic<P> {
+    pub kind: GraphicKind,
+    /// Present exactly for kind Pna; retained on reuse, reset on replacement.
+    pub pna: Option<crate::PnaAnimationBank>,
     pub identity: GraphicIdentity,
     /// Native +4; controls the draw-enabled branch.
     pub enabled: bool,
@@ -54,6 +64,30 @@ pub trait GraphicsHost {
     fn notify_mos(&mut self, present: bool);
 }
 
+/// Type-2 resource initialization, separate from the type-4 PNG loader.
+pub trait PnaGraphicsHost: GraphicsHost {
+    fn resolve_pna(
+        &mut self,
+        layer_name: &[u16],
+        resource: &[u16],
+    ) -> Result<GraphicIdentity, Self::Error>;
+    fn create_pna(
+        &mut self,
+        identity: &GraphicIdentity,
+        enabled: bool,
+        option: u8,
+    ) -> Result<Self::Payload, Self::Error>;
+}
+
+struct GraphicRequest {
+    resolved: ResolvedGraphic,
+    kind: GraphicKind,
+    enabled: bool,
+    option: u8,
+    next_pc: usize,
+    opcode: u8,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct GraphicsHostState {
     /// Native scene +20, not whether a capture request is currently pending.
@@ -66,6 +100,7 @@ pub struct GraphicsHostState {
 pub enum GraphicsStepError<E> {
     Session(SessionError),
     Host(E),
+    Name(crate::NamedStringError),
 }
 
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
@@ -107,22 +142,108 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         let parameters = GraphicsLoadParameters::parse(instruction.operands)
             .expect("profile decoder validated opcode 33 operands");
         let resolved = host.resolve(parameters).map_err(GraphicsStepError::Host)?;
-        let reuse = scene
-            .layers
-            .get(&resolved.layer_name)
-            .is_some_and(|old| old.payload.identity == resolved.identity);
-        // Build before touching the old object. A failed resource load leaves
-        // scene state, events, PC, and the existing resource owners intact.
+        self.apply_graphic(
+            scene,
+            host,
+            state,
+            GraphicRequest {
+                resolved,
+                kind: GraphicKind::Standard,
+                enabled: parameters.option_flag,
+                option: parameters.option_value,
+                next_pc: instruction.next_pc,
+                opcode: 0x33,
+            },
+            H::create_standard,
+        )
+    }
+
+    pub fn step_pna_graphics<H: PnaGraphicsHost, E>(
+        &mut self,
+        scene: &mut SceneState<StandardGraphic<H::Payload>, E>,
+        host: &mut H,
+        state: GraphicsHostState,
+        limits: crate::StringLimits,
+    ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
+        if self.pending_window.is_some()
+            || self.pending_capture.is_some()
+            || self.transition.waiting
+            || self.timers.waiting.is_some()
+            || self.animations.waiting.is_some()
+            || self.location().opcode != Some(0x34)
+        {
+            return self.step_with_graphics(scene, host, state, |_| None);
+        }
+        let index = self
+            .control
+            .program
+            .index(self.control.pc)
+            .map_err(|e| GraphicsStepError::Session(SessionError::Control(e)))?;
+        let instruction = self.control.program.instructions[index];
+        let p = GraphicsLoadParameters::parse(instruction.operands)
+            .expect("profile decoder validated opcode 34 operands");
+        let layer = host
+            .decode_layer_name(p.layer_name)
+            .map_err(GraphicsStepError::Host)?;
+        let resource = host
+            .decode_layer_name(p.resource_name)
+            .map_err(GraphicsStepError::Host)?;
+        let layer_name = self
+            .named_strings
+            .resolve(&layer, crate::StringMode::Expanded, limits)
+            .map_err(GraphicsStepError::Name)?;
+        let resource = self
+            .named_strings
+            .resolve(&resource, crate::StringMode::Resource, limits)
+            .map_err(GraphicsStepError::Name)?;
+        let identity = host
+            .resolve_pna(&layer_name, &resource)
+            .map_err(GraphicsStepError::Host)?;
+        self.apply_graphic(
+            scene,
+            host,
+            state,
+            GraphicRequest {
+                resolved: ResolvedGraphic {
+                    layer_name,
+                    identity,
+                },
+                kind: GraphicKind::Pna,
+                enabled: p.option_flag,
+                option: p.option_value,
+                next_pc: instruction.next_pc,
+                opcode: 0x34,
+            },
+            H::create_pna,
+        )
+    }
+
+    fn apply_graphic<H: GraphicsHost, E>(
+        &mut self,
+        scene: &mut SceneState<StandardGraphic<H::Payload>, E>,
+        host: &mut H,
+        state: GraphicsHostState,
+        request: GraphicRequest,
+        create: impl FnOnce(&mut H, &GraphicIdentity, bool, u8) -> Result<H::Payload, H::Error>,
+    ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
+        let GraphicRequest {
+            resolved,
+            kind,
+            enabled,
+            option,
+            next_pc,
+            opcode,
+        } = request;
+        let from = self.control.pc;
+        let reuse = scene.layers.get(&resolved.layer_name).is_some_and(|old| {
+            old.payload.kind == kind && old.payload.identity == resolved.identity
+        });
         let replacement = if reuse {
             None
         } else {
             Some(
-                host.create_standard(
-                    &resolved.identity,
-                    parameters.option_flag,
-                    parameters.option_value,
-                )
-                .map_err(GraphicsStepError::Host)?,
+                create(host, &resolved.identity, enabled, option)
+                    .map_err(GraphicsStepError::Host)?,
             )
         };
         // Query the proposed scene before committing: read failures cannot leave
@@ -148,14 +269,19 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             let (associated_name, association_mode) = scene
                 .layers
                 .get(&resolved.layer_name)
+                .filter(|old| {
+                    kind == GraphicKind::Standard && old.payload.kind == GraphicKind::Standard
+                })
                 .map(|old| (old.associated_name.clone(), old.payload.association_mode))
                 .unwrap_or_default();
             let layer = SceneLayer {
                 associated_name,
                 payload: StandardGraphic {
+                    kind,
+                    pna: (kind == GraphicKind::Pna).then(crate::PnaAnimationBank::default),
                     identity: resolved.identity,
-                    enabled: parameters.option_flag,
-                    option: parameters.option_value,
+                    enabled,
+                    option,
                     association_mode,
                     vectors: [[0.0; 3], [0.0; 3], [1.0; 3]],
                     animations: Default::default(),
@@ -175,16 +301,16 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 .get_mut(&resolved.layer_name)
                 .unwrap()
                 .payload
-                .option = parameters.option_value;
+                .option = option;
         }
         if state.notification_enabled && (!state.capture_object_present || has_mos) {
             host.notify_mos(has_mos);
         }
-        self.control.pc = instruction.next_pc;
+        self.control.pc = next_pc;
         Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
             from,
-            to: instruction.next_pc,
-            opcode: 0x33,
+            to: next_pc,
+            opcode,
         }))
     }
 

@@ -131,6 +131,15 @@ mod tests {
     }
 
     #[test]
+    fn canvas_dimensions_follow_native_header_offsets() {
+        let mut bytes = fixture();
+        put_u32(&mut bytes, 4, 188);
+        put_u32(&mut bytes, 8, 1280);
+        put_u32(&mut bytes, 12, 720);
+        assert_eq!(parse(&bytes).unwrap().canvas_size(), (1280, 720));
+    }
+
+    #[test]
     fn parses_records_preserving_order_unknown_fields_and_trailing_bytes() {
         let bytes = fixture();
         let pna = parse(&bytes).unwrap();

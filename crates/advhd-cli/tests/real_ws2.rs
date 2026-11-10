@@ -780,31 +780,37 @@ fn decode_real_opening_graphics_resource() {
 #[test]
 #[ignore = "requires explicit script, Lua-resolved graphics, and call archives; CPU-only graphics host"]
 fn execute_real_opening_standard_layer() {
-    opening_state_trace(false, false, false, false);
+    opening_state_trace(false, false, false, false, false);
 }
 
 #[test]
 #[ignore = "real scripts and pixels, explicit prepared-state host fixture; no renderer or native prefetch"]
 fn execute_real_opening_through_transition_and_timer() {
-    opening_state_trace(true, false, false, false);
+    opening_state_trace(true, false, false, false, false);
 }
 
 #[test]
 #[ignore = "requires Lua-resolved next graphics archive; prepared-state fixture without rendering"]
 fn execute_real_opening_next_layer() {
-    opening_state_trace(true, true, false, false);
+    opening_state_trace(true, true, false, false, false);
 }
 
 #[test]
 #[ignore = "requires original Bgm archive; PCM state fixture, no audio device"]
 fn execute_real_opening_first_bgm() {
-    opening_state_trace(true, true, true, false);
+    opening_state_trace(true, true, true, false, false);
 }
 
 #[test]
 #[ignore = "requires original Se archive; nonvoice no-duck context and PCM state fixture"]
 fn execute_real_opening_first_sound() {
-    opening_state_trace(true, true, true, true);
+    opening_state_trace(true, true, true, true, false);
+}
+
+#[test]
+#[ignore = "requires original scripts, graphics and audio archives"]
+fn execute_real_opening_first_pna_layer() {
+    opening_state_trace(true, true, true, true, true);
 }
 
 fn opening_state_trace(
@@ -812,10 +818,26 @@ fn opening_state_trace(
     include_next_layer: bool,
     include_bgm: bool,
     include_sound: bool,
+    include_pna: bool,
 ) {
     use advhd_script::native_graphics::GraphicsLoadParameters;
     use advhd_vm::*;
     use std::rc::Rc;
+    enum ImagePayload {
+        Standard(Rc<advhd_image::DecodedImage>),
+        Pna {
+            canvas: (u32, u32),
+            images: Vec<advhd_image::DecodedImage>,
+        },
+    }
+    impl ImagePayload {
+        fn size(&self) -> (u32, u32) {
+            match self {
+                Self::Standard(p) => (p.width(), p.height()),
+                Self::Pna { canvas, .. } => *canvas,
+            }
+        }
+    }
     struct Host<'a> {
         archive: WillV2Archive<'a>,
         archive_name: Vec<u16>,
@@ -829,7 +851,7 @@ fn opening_state_trace(
         next_resource: Vec<u8>,
     }
     impl GraphicsHost for Host<'_> {
-        type Payload = Rc<advhd_image::DecodedImage>;
+        type Payload = ImagePayload;
         type Error = String;
         fn decode_layer_name(&mut self, name: &[u8]) -> Result<Vec<u16>, String> {
             if !name.is_ascii() {
@@ -877,7 +899,7 @@ fn opening_state_trace(
                 );
                 self.cached_images
                     .insert(id.resource.clone(), image.clone());
-                return Ok(image);
+                return Ok(ImagePayload::Standard(image));
             }
             let matches: Vec<_> = self
                 .archive
@@ -897,7 +919,7 @@ fn opening_state_trace(
             );
             self.cached_images
                 .insert(id.resource.clone(), image.clone());
-            Ok(image)
+            Ok(ImagePayload::Standard(image))
         }
         fn has_mos(&mut self, id: &GraphicIdentity) -> Result<bool, String> {
             let name = String::from_utf16(&id.resource).map_err(|e| e.to_string())?;
@@ -926,6 +948,56 @@ fn opening_state_trace(
         }
         fn notify_mos(&mut self, present: bool) {
             self.notices.push(present);
+        }
+    }
+    impl PnaGraphicsHost for Host<'_> {
+        fn resolve_pna(
+            &mut self,
+            _layer: &[u16],
+            resource: &[u16],
+        ) -> Result<GraphicIdentity, String> {
+            // Route from the original getGraphicsArcFileName configuration;
+            // this fixture is restricted to the observed opening resource.
+            if resource != "ANA039A.PNA".encode_utf16().collect::<Vec<_>>() {
+                return Err("unverified PNA archive route".into());
+            }
+            Ok(GraphicIdentity {
+                archive: self.archive_name.clone(),
+                resource: resource.to_vec(),
+            })
+        }
+        fn create_pna(
+            &mut self,
+            id: &GraphicIdentity,
+            _: bool,
+            _: u8,
+        ) -> Result<Self::Payload, String> {
+            let name = String::from_utf16(&id.resource).map_err(|e| e.to_string())?;
+            let entries: Vec<_> = self
+                .archive
+                .entries()
+                .iter()
+                .filter(|e| e.name().eq_ignore_ascii_case(&name))
+                .collect();
+            if id.archive != self.archive_name || entries.len() != 1 {
+                return Err("PNA archive identity mismatch".into());
+            }
+            let pna =
+                advhd_image::Pna::parse(entries[0].raw_payload()).map_err(|e| e.to_string())?;
+            let mut images = Vec::new();
+            for record in pna.records() {
+                if record.raw_record()[..4] != [0; 4] {
+                    return Err("initial PNA child creation is unimplemented".into());
+                }
+                images.push(
+                    advhd_image::decode_png_rgba8(record.payload(), Default::default())
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            Ok(ImagePayload::Pna {
+                canvas: pna.canvas_size(),
+                images,
+            })
         }
     }
     // This is a prepared-resource fixture for VM state tracing, not a renderer.
@@ -1068,6 +1140,23 @@ fn opening_state_trace(
         .map(|b| b.rotate_right(2))
         .collect();
     let called = NativeProgram::decode(&called_body, 1_000_000).unwrap();
+    let pna_call_body = if include_pna {
+        let entry = calls
+            .entries()
+            .iter()
+            .find(|e| e.name().eq_ignore_ascii_case("ANA039A.ws2"))
+            .unwrap();
+        Footer8Envelope::split_raw(entry.raw_payload())
+            .unwrap()
+            .encoded_body
+            .iter()
+            .map(|b| b.rotate_right(2))
+            .collect::<Vec<_>>()
+    } else {
+        vec![]
+    };
+    let pna_call = NativeProgram::decode(&pna_call_body, 1_000_000).unwrap();
+
     let graphics_bytes = read_archive(&graphics_path).unwrap();
     let mut host = Host {
         archive: WillV2Archive::parse(&graphics_bytes).unwrap(),
@@ -1092,8 +1181,7 @@ fn opening_state_trace(
         },
         next_resource: graphics_names[1].clone(),
     };
-    let mut scene: SceneState<StandardGraphic<Rc<advhd_image::DecodedImage>>, ()> =
-        Default::default();
+    let mut scene: SceneState<StandardGraphic<ImagePayload>, ()> = Default::default();
     // Explicit initial-state fixture, not a save-state importer. The observed
     // prefix writes its numeric inputs before using them. Capture is injected.
     let mut vm = NativeScriptVm::new(
@@ -1122,7 +1210,9 @@ fn opening_state_trace(
         let location = vm.location();
         if include_next_layer
             && location.pc
-                == if include_sound {
+                == if include_pna {
+                    635
+                } else if include_sound {
                     541
                 } else if include_bgm {
                     442
@@ -1131,6 +1221,41 @@ fn opening_state_trace(
                 }
         {
             break;
+        }
+        if include_pna && location.opcode == Some(0x51) {
+            vm.step_pna_key(
+                &mut scene,
+                |bytes| {
+                    if !bytes.is_ascii() {
+                        return Err("fixture only supports ASCII names");
+                    }
+                    Ok(bytes.iter().map(|&b| b as u16).collect())
+                },
+                StringLimits {
+                    max_expansions: 128,
+                    max_units: 32768,
+                },
+            )
+            .unwrap();
+            executed.push(0x51);
+            continue;
+        }
+        if include_pna && location.opcode == Some(0x34) {
+            vm.step_pna_graphics(
+                &mut scene,
+                &mut host,
+                GraphicsHostState {
+                    capture_object_present: true,
+                    notification_enabled: true,
+                },
+                StringLimits {
+                    max_expansions: 128,
+                    max_units: 32768,
+                },
+            )
+            .unwrap();
+            executed.push(0x34);
+            continue;
         }
         if include_sound && location.opcode == Some(0x6e) {
             vm.step_named_string(
@@ -1307,6 +1432,8 @@ fn opening_state_trace(
             |name| {
                 if name == call_name {
                     Some(&called)
+                } else if include_pna && name == b"ANA039A" {
+                    Some(&pna_call)
                 } else {
                     None
                 }
@@ -1394,11 +1521,18 @@ fn opening_state_trace(
         assert!(!audio.voice.as_ref().unwrap().2.finished());
         println!("OPENING_SOUND resource=original pcm_frames=10848 separate_bgm_retained=true offline_pull=true device_output=false completion_injected=false");
     }
+    if include_pna {
+        expected.extend([
+            0x34, 0x04, 0x04, 0x3f, 0x05, 0x51, 0x51, 0x51, 0x51, 0x05, 0x46, 0x6e,
+        ]);
+    }
     assert_eq!(executed, expected);
     assert_eq!(
         vm.control().pc(),
         if include_next_layer {
-            if include_sound {
+            if include_pna {
+                635
+            } else if include_sound {
                 541
             } else if include_bgm {
                 442
@@ -1412,19 +1546,45 @@ fn opening_state_trace(
         }
     );
     assert_eq!(vm.depth(), 0);
-    if include_sound {
+    if include_pna {
+        assert_eq!(
+            scene.layer_order(),
+            &["st02".encode_utf16().collect::<Vec<_>>()]
+        );
+        let layer = scene.layer(&scene.layer_order()[0]).unwrap();
+        assert_eq!(layer.payload.kind, GraphicKind::Pna);
+        assert!(layer.payload.enabled);
+        assert_eq!(layer.payload.option, 1);
+        let ImagePayload::Pna { canvas, images } = &layer.payload.payload else {
+            panic!("wrong layer kind")
+        };
+        assert_eq!(*canvas, (1280, 720));
+        assert_eq!(images.len(), 4);
+        assert!(images
+            .iter()
+            .all(|p| (p.width(), p.height()) == (1280, 720)));
+        let track = layer
+            .payload
+            .pna
+            .as_ref()
+            .unwrap()
+            .track(&"st02_ANIME".encode_utf16().collect::<Vec<_>>())
+            .unwrap();
+        assert_eq!(track.unique_frames(), &[0, 1, 2, 3]);
+        assert_eq!(
+            track.keys().iter().map(|k| k.fraction).collect::<Vec<_>>(),
+            [0.0, 0.25, 0.5, 0.75]
+        );
+        println!(
+            "OPENING_PNA decoded_images=4 initial_children=0 registered_keys=4 renderer=false"
+        );
+    } else if include_sound {
         assert!(scene.layer_order().is_empty());
     } else {
         assert_eq!(scene.layer_order().len(), 1);
         let layer = scene.layer(&scene.layer_order()[0]).unwrap();
         if !include_next_layer {
-            assert_eq!(
-                (
-                    layer.payload.payload.width(),
-                    layer.payload.payload.height()
-                ),
-                (1280, 720)
-            );
+            assert_eq!(layer.payload.payload.size(), (1280, 720));
             assert_eq!(layer.payload.vectors[0], [0.0; 3]);
         } else {
             for (actual, expected) in layer.payload.vectors[0].iter().zip([-1080.0, -610.0, 0.0]) {

@@ -23,6 +23,8 @@ fn scene() -> SceneState<StandardGraphic<()>, ()> {
             SceneLayer {
                 associated_name: vec![],
                 payload: StandardGraphic {
+                    kind: GraphicKind::Standard,
+                    pna: None,
                     identity: GraphicIdentity {
                         archive: vec![],
                         resource: vec![]

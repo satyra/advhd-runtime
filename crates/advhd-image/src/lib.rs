@@ -26,6 +26,14 @@ impl<'a> Pna<'a> {
         self.unknown_header
     }
 
+    /// Canvas extent read by native 1.9.9.10 resource constructor 0x4D8090.
+    pub fn canvas_size(&self) -> (u32, u32) {
+        (
+            u32::from_le_bytes(self.unknown_header[4..8].try_into().unwrap()),
+            u32::from_le_bytes(self.unknown_header[8..12].try_into().unwrap()),
+        )
+    }
+
     pub fn data_offset(&self) -> usize {
         self.data_offset
     }

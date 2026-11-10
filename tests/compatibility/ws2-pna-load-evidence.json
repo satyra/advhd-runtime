@@ -1,0 +1,25 @@
+{
+  "loader": "0x4D30D0",
+  "result": 0,
+  "canvas": [
+    1280,
+    720
+  ],
+  "children": [
+    0,
+    0,
+    0,
+    0
+  ],
+  "geometry": [
+    640.0,
+    360.0,
+    0.0,
+    640.0,
+    360.0,
+    0.0
+  ],
+  "enabled": 1,
+  "archive": "Chip2.arc",
+  "resource": "ANA039A.PNA"
+}

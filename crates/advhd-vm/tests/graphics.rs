@@ -80,6 +80,8 @@ fn reuse_preserves_payload_enabled_association_and_events_replacement_keeps_slot
             SceneLayer {
                 associated_name: vec![],
                 payload: StandardGraphic {
+                    kind: GraphicKind::Standard,
+                    pna: None,
                     animations: Default::default(),
                     identity: identity(b"b.png"),
                     enabled: true,
@@ -129,6 +131,8 @@ fn replacement_preserves_association_and_failed_prepare_keeps_old_state() {
             SceneLayer {
                 associated_name: wide(b"parent"),
                 payload: StandardGraphic {
+                    kind: GraphicKind::Standard,
+                    pna: None,
                     animations: Default::default(),
                     identity: identity(b"old.png"),
                     enabled: false,
@@ -346,6 +350,8 @@ fn read_vectors_match_native_bits_and_ordered_alias_writes() {
                 SceneLayer {
                     associated_name: vec![],
                     payload: StandardGraphic {
+                        kind: GraphicKind::Standard,
+                        pna: None,
                         animations: Default::default(),
                         identity: identity(b"image"),
                         enabled: true,
@@ -457,4 +463,117 @@ fn standard_graphic_reuse_preserves_running_animation_replacement_drops_it() {
         scene.layer(&wide(b"a")).unwrap().payload.vectors[0],
         [0.0; 3]
     );
+}
+
+impl PnaGraphicsHost for Host {
+    fn resolve_pna(&mut self, _: &[u16], resource: &[u16]) -> Result<GraphicIdentity, Self::Error> {
+        Ok(GraphicIdentity {
+            archive: wide(b"a.arc"),
+            resource: resource.to_vec(),
+        })
+    }
+    fn create_pna(
+        &mut self,
+        id: &GraphicIdentity,
+        enabled: bool,
+        option: u8,
+    ) -> Result<Resource, Self::Error> {
+        self.create_standard(id, enabled, option)
+    }
+}
+const STRING_LIMITS: StringLimits = StringLimits {
+    max_expansions: 128,
+    max_units: 32768,
+};
+
+#[test]
+fn pna_named_creation_reuse_and_cross_kind_replacement() {
+    let bytes = b"\x6e@layer\0a\0\x6e@image\0one.pna\0\x34@layer\0@image\0\x01\x02\x51@layer\0track\0\x00\x00\x00\x00\x00\x00\x00\x34a\0ONE.PNA\0\x00\x09\x33a\0ONE.PNA\0\x00\x03\x34a\0ONE.PNA\0\x01\x04";
+    let p = NativeProgram::decode(bytes, 20).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+    let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+    let mut host = Host::default();
+    for _ in 0..2 {
+        vm.step_named_string(|b| Ok::<_, ()>(wide(b)), STRING_LIMITS)
+            .unwrap();
+    }
+    vm.step_pna_graphics(&mut scene, &mut host, STATE, STRING_LIMITS)
+        .unwrap();
+    let a = wide(b"a");
+    assert_eq!(scene.layer(&a).unwrap().payload.kind, GraphicKind::Pna);
+    assert_eq!(
+        scene.layer(&a).unwrap().payload.identity.resource,
+        wide(b"ONE.PNA")
+    );
+    assert_eq!(host.loads, 1);
+    assert!(scene.take_dirty());
+    vm.step_pna_key(&mut scene, |b| Ok::<_, ()>(wide(b)), STRING_LIMITS)
+        .unwrap();
+    vm.step_pna_graphics(&mut scene, &mut host, STATE, STRING_LIMITS)
+        .unwrap();
+    let layer = scene.layer(&a).unwrap();
+    assert!(layer.payload.enabled); // unchanged on reuse
+    assert_eq!(layer.payload.option, 9);
+    assert_eq!(
+        layer
+            .payload
+            .pna
+            .as_ref()
+            .unwrap()
+            .track(&wide(b"track"))
+            .unwrap()
+            .keys()
+            .len(),
+        1
+    );
+    assert_eq!(host.loads, 1);
+    assert!(!scene.take_dirty());
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    assert_eq!(scene.layer(&a).unwrap().payload.kind, GraphicKind::Standard);
+    assert_eq!(host.loads, 2); // same names, different native type: replace
+    vm.step_pna_graphics(&mut scene, &mut host, STATE, STRING_LIMITS)
+        .unwrap();
+    assert_eq!(scene.layer(&a).unwrap().payload.kind, GraphicKind::Pna);
+    assert_eq!(host.loads, 3);
+    assert!(scene
+        .layer(&a)
+        .unwrap()
+        .payload
+        .pna
+        .as_ref()
+        .unwrap()
+        .track(&wide(b"track"))
+        .is_none());
+    assert_eq!(*host.dropped.borrow(), [1, 2]);
+    assert_eq!(scene.layer_order(), &[a]);
+    assert_eq!(host.notices, [false; 4]);
+    assert_eq!(vm.control().pc(), bytes.len());
+}
+
+#[test]
+fn pna_failure_preserves_existing_layer_pc_and_notifications() {
+    for query_error in [false, true] {
+        let p =
+            NativeProgram::decode(b"\x33a\0one.png\0\x01\x02\x34a\0two.pna\0\x00\x03", 10).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+        let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+        let mut host = Host::default();
+        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+            .unwrap();
+        let pc = vm.control().pc();
+        scene.take_dirty();
+        host.load_error = !query_error;
+        host.query_error = query_error;
+        assert!(vm
+            .step_pna_graphics(&mut scene, &mut host, STATE, STRING_LIMITS)
+            .is_err());
+        assert_eq!(vm.control().pc(), pc);
+        assert_eq!(
+            scene.layer(&wide(b"a")).unwrap().payload.kind,
+            GraphicKind::Standard
+        );
+        assert!(!scene.take_dirty());
+        assert_eq!(host.notices, [false]);
+    }
 }
