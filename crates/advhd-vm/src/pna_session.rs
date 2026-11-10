@@ -15,12 +15,12 @@ pub trait PnaAnimationHost: GraphicsHost {
         frames: &[i16],
     ) -> Result<u32, Self::Error>;
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PnaEvent {
     layer: Vec<u16>,
     animation: Vec<u16>,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct PnaSession {
     pub(crate) waiting: Option<PnaEvent>,
     events: VecDeque<PnaEvent>,

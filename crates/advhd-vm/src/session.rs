@@ -3,6 +3,11 @@ use crate::scene_capture::{PendingCapture, SceneCaptureRequest};
 use crate::{NativeControlVm, NativeProgram, StepOutcome, VmError};
 
 /// Immutable-program call subset. The host owns name resolution and script versions.
+/// Clone captures all VM-owned mutable state independently. Programs remain
+/// shared immutable references. This is an in-memory VM checkpoint only:
+/// the host must capture/restore scene, audio, text, history and external event
+/// queues at the same boundary, and retire notifications from the old timeline.
+#[derive(Clone)]
 pub struct NativeScriptVm<'program, 'bytes> {
     pub(crate) speaker_name: Vec<u16>,
     pub(crate) scene_shake: Option<crate::SceneShake>,

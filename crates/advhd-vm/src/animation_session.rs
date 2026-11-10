@@ -5,14 +5,14 @@ use crate::{
 use advhd_script::native_animation::{AnimationParameters, AnimationWaitParameters};
 use std::collections::VecDeque;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AnimationKey {
     layer: Vec<u16>,
     animation: Vec<u16>,
     context: i32,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct AnimationSession {
     pub(crate) waiting: Option<AnimationKey>,
     events: VecDeque<AnimationKey>,

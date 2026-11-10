@@ -110,6 +110,7 @@ impl<'a> NativeProgram<'a> {
     }
 }
 
+#[derive(Clone)]
 pub struct NativeControlVm<'program, 'bytes> {
     program: &'program NativeProgram<'bytes>,
     flags: Vec<bool>,

@@ -5,6 +5,7 @@ use crate::{
 use advhd_script::native_shake::ShakeParameters;
 /// Type 3 random translation, one cycle, no blocking registration.
 /// Draw offsets are scoped to one draw; the native layer is reset afterwards.
+#[derive(Clone)]
 pub struct SceneShake {
     stage: u8,
     amplitude: [f32; 2],

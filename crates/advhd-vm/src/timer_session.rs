@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use crate::{NativeScriptVm, ScriptStepOutcome, SessionError, StepOutcome, TimerBank, TimerScale};
 use advhd_script::native_timers::{TimerCreateParameters, TimerWaitParameters};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TimerSession {
     bank: TimerBank,
     pub(crate) waiting: Option<Vec<u16>>,

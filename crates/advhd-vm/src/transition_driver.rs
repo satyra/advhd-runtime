@@ -8,7 +8,7 @@ pub struct TransitionTick {
     pub completion_event: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct OneShotTransitionDriver {
     clock: Option<TransitionClock>,
     emit_completion: bool,
