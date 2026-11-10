@@ -4,6 +4,7 @@ use crate::{NativeControlVm, NativeProgram, StepOutcome, VmError};
 
 /// Immutable-program call subset. The host owns name resolution and script versions.
 pub struct NativeScriptVm<'program, 'bytes> {
+    pub(crate) timers: crate::timer_session::TimerSession,
     pub(crate) transition: crate::transition_session::TransitionSession,
     pub(crate) control: NativeControlVm<'program, 'bytes>,
     pub(crate) frames: Vec<(&'program NativeProgram<'bytes>, usize)>,
@@ -17,6 +18,7 @@ pub struct NativeScriptVm<'program, 'bytes> {
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     pub fn new(control: NativeControlVm<'program, 'bytes>, max_depth: usize) -> Self {
         Self {
+            timers: Default::default(),
             transition: Default::default(),
             control,
             frames: Vec::new(),
@@ -39,6 +41,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         &mut self,
         mut resolve: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
     ) -> Result<ScriptStepOutcome, SessionError> {
+        if self.timers.waiting.is_some() {
+            return Ok(ScriptStepOutcome::WaitingForTimer);
+        }
         if self.transition.waiting {
             return Ok(ScriptStepOutcome::WaitingForTransition);
         }
@@ -110,6 +115,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptStepOutcome {
+    WaitingForTimer,
     WaitingForTransition,
     TransitionDispatched {
         from: usize,

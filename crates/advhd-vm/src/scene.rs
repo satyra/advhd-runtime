@@ -126,6 +126,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         if self.pending_window.is_some()
             || self.pending_capture.is_some()
             || self.transition.waiting
+            || self.timers.waiting.is_some()
         {
             return self.step(resolve);
         }

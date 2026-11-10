@@ -1,0 +1,138 @@
+use std::collections::VecDeque;
+
+use crate::{NativeScriptVm, ScriptStepOutcome, SessionError, StepOutcome, TimerBank, TimerScale};
+use advhd_script::native_timers::{TimerCreateParameters, TimerWaitParameters};
+
+#[derive(Default)]
+pub(crate) struct TimerSession {
+    bank: TimerBank,
+    pub(crate) waiting: Option<Vec<u16>>,
+    events: VecDeque<Vec<u16>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TimerSettings {
+    pub speed: i32,
+    pub fast: bool,
+}
+
+#[derive(Debug)]
+pub enum TimerError<E> {
+    Session(SessionError),
+    Name(E),
+    NotTimer { pc: usize },
+    CallbackUnsupported { pc: usize },
+    MissingTimer { pc: usize, name: Vec<u16> },
+    UnsupportedDuration { pc: usize, bits: u32 },
+}
+
+impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
+    /// Single-context empty-callback subset. Name conversion and substitution
+    /// are explicit host work, not an assumed UTF-8 interpretation of WS2.
+    pub fn step_timer<E>(
+        &mut self,
+        mut resolve_name: impl FnMut(&[u8]) -> Result<Vec<u16>, E>,
+        settings: TimerSettings,
+    ) -> Result<ScriptStepOutcome, TimerError<E>> {
+        if self.pending_window.is_some()
+            || self.pending_capture.is_some()
+            || self.transition.waiting
+            || self.timers.waiting.is_some()
+        {
+            return self.step(|_| None).map_err(TimerError::Session);
+        }
+        let from = self.control.pc;
+        let opcode = self.location().opcode;
+        if !matches!(opcode, Some(0x11 | 0x12)) {
+            return Err(TimerError::NotTimer { pc: from });
+        }
+        let instruction = self.control.program.instructions[self
+            .control
+            .program
+            .index(from)
+            .map_err(|e| TimerError::Session(SessionError::Control(e)))?];
+        if opcode == Some(0x11) {
+            let parameters = TimerCreateParameters::parse(instruction.operands)
+                .expect("profile decoder validated 11 operands");
+            let mut duration = parameters.duration;
+            if parameters.duration_is_indirect() {
+                duration = self
+                    .control
+                    .indirect_number(duration)
+                    .map_err(|e| TimerError::Session(SessionError::Control(e)))?;
+            }
+            let ticks = duration * 1000.0;
+            if !(0.0..2147483648.0).contains(&ticks) {
+                return Err(TimerError::UnsupportedDuration {
+                    pc: from,
+                    bits: ticks.to_bits(),
+                });
+            }
+            let name = resolve_name(parameters.name).map_err(TimerError::Name)?;
+            self.timers.bank.create(name, ticks as u32);
+        } else {
+            let parameters = TimerWaitParameters::parse(instruction.operands)
+                .expect("profile decoder validated 12 operands");
+            if !parameters.callback.is_empty() && parameters.mode != 0xff {
+                return Err(TimerError::CallbackUnsupported { pc: from });
+            }
+            let name = resolve_name(parameters.name).map_err(TimerError::Name)?;
+            if self.timers.bank.get(&name).is_none() {
+                // Native FF silently returns; other modes log a diagnostic.
+                // Keep non-FF missing targets explicit at the host boundary.
+                if parameters.mode != 0xff {
+                    return Err(TimerError::MissingTimer { pc: from, name });
+                }
+            } else {
+                let scale = if parameters.mode == 0xff || settings.fast {
+                    Some(TimerScale::Fastest)
+                } else if parameters.mode == 0 {
+                    None
+                } else {
+                    Some(match settings.speed {
+                        1 => TimerScale::Fast,
+                        2 => TimerScale::Fastest,
+                        _ => TimerScale::Normal,
+                    })
+                };
+                if let Some(scale) = scale {
+                    self.timers.bank.scale(&name, scale);
+                }
+                if parameters.mode != 0xff {
+                    self.timers.waiting = Some(name);
+                }
+            }
+        }
+        self.control.pc = instruction.next_pc;
+        Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+            from,
+            to: instruction.next_pc,
+            opcode: instruction.opcode,
+        }))
+    }
+
+    pub fn timers(&self) -> &TimerBank {
+        &self.timers.bank
+    }
+
+    /// Advance all timers in native pool order and enqueue their type-2 events.
+    /// This does not acknowledge waits. The delta comes from the host frame loop.
+    pub fn advance_timers(&mut self, delta: u32) -> usize {
+        let completed = self.timers.bank.advance(delta);
+        let count = completed.len();
+        self.timers.events.extend(completed);
+        count
+    }
+
+    /// Empty-callback event-2 matching has the same removal/return -1 path as
+    /// event 6. No selected-event cleanup is performed on normal completion.
+    pub fn consume_timer_events(&mut self) -> usize {
+        let count = self.timers.events.len();
+        for name in self.timers.events.drain(..) {
+            if self.timers.waiting.as_ref() == Some(&name) {
+                self.timers.waiting = None;
+            }
+        }
+        count
+    }
+}

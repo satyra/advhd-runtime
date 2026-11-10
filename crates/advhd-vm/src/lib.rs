@@ -11,7 +11,11 @@ pub use graphics::{
 pub use scene::{NamedSceneEvent, SceneLayer, SceneState};
 mod coverage;
 pub use clear_layer::clear_layer_cancels_event;
+mod timer_bank;
+mod timer_session;
+pub use timer_session::{TimerError, TimerSettings};
 mod timer_clock;
+pub use timer_bank::TimerBank;
 mod transition_clock;
 pub use timer_clock::{TimerClock, TimerScale};
 mod transition_completion;

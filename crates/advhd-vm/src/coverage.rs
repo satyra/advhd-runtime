@@ -9,6 +9,8 @@ pub enum RuntimeRequirement {
     MessageWindowHost,
     SceneCaptureHost,
     TransitionHost,
+    TimerStateHost,
+    UnsupportedTimerCallback,
     UnsupportedTransitionCallback,
     SceneStateHost,
     StandardGraphicsHost,
@@ -47,6 +49,18 @@ impl NativeProgram<'_> {
                 0x04 => ScriptResolver,
                 0x05 => ReturnFrame,
                 0x16 => MessageWindowHost,
+                0x11 => TimerStateHost,
+                0x12 => {
+                    let p = advhd_script::native_timers::TimerWaitParameters::parse(
+                        instruction.operands,
+                    )
+                    .expect("profile decoder validated timer operands");
+                    if p.callback.is_empty() || p.mode == 0xff {
+                        TimerStateHost
+                    } else {
+                        UnsupportedTimerCallback
+                    }
+                }
                 0x33 => StandardGraphicsHost,
                 0x3f => SingleLayerOrderScene,
                 0x46 => {

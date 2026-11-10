@@ -897,9 +897,9 @@ fn execute_real_opening_standard_layer() {
         notices: vec![],
     };
     let mut scene: SceneState<StandardGraphic<advhd_image::DecodedImage>, ()> = Default::default();
-    // The prior window/capture/clear prefix is covered by the other opening
-    // regression. This begins at the first 33 with an explicit empty CPU scene.
-    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 8).unwrap(), 8);
+    // Continuous entry-prefix regression on one VM. Window/capture events are
+    // explicit test injections, not a claim that this CPU host rendered a frame.
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 8);
     let mut executed = vec![];
     for _ in 0..100 {
         let location = vm.location();
@@ -919,6 +919,20 @@ fn execute_real_opening_standard_layer() {
             },
         );
         match outcome {
+            Ok(ScriptStepOutcome::MessageWindowRequested(request)) => {
+                assert_eq!(request.raw, [0, 0]);
+                assert_eq!(
+                    vm.message_window_applied(request.id, true).unwrap(),
+                    MessageWindowProgress::WaitingForEffect
+                );
+                vm.message_window_effect_changed(request.id, false).unwrap();
+                executed.push(0x16);
+            }
+            Ok(ScriptStepOutcome::SceneCaptureRequested(request)) => {
+                assert_eq!(location.pc, 3);
+                vm.scene_captured(request.id).unwrap(); // test-only injected completion
+                executed.push(0x64);
+            }
             Ok(_) => executed.push(location.opcode.unwrap()),
             Err(GraphicsStepError::Session(SessionError::Control(
                 VmError::UnsupportedOpcode {
@@ -929,7 +943,7 @@ fn execute_real_opening_standard_layer() {
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
     }
-    assert_eq!(executed, [0x33, 0x04, 0x3f, 0x05, 0x46]);
+    assert_eq!(executed, [0x16, 0x64, 0x37, 0x33, 0x04, 0x3f, 0x05, 0x46]);
     assert_eq!(vm.control().pc(), 67);
     assert_eq!(vm.depth(), 0);
     assert_eq!(scene.layer_order().len(), 1);
@@ -942,5 +956,70 @@ fn execute_real_opening_standard_layer() {
         (1280, 720)
     );
     assert_eq!(layer.payload.vectors[0], [0.0; 3]);
-    println!("OPENING_STANDARD_GRAPHIC from_pc=8 resumed_pc=67 executed=33,04,3f,05,46 resource=original next_blocker=65 rendered=false text_wait_reached=false");
+    println!("OPENING_STANDARD_GRAPHIC from_pc=0 resumed_pc=67 executed=16,64,37,33,04,3f,05,46 host_events=injected resource=original next_blocker=65 rendered=false text_wait_reached=false");
+}
+
+#[test]
+#[ignore = "requires explicit original script archive; timer segment only, not a whole opening run"]
+fn execute_real_opening_timer_pair() {
+    use advhd_vm::*;
+    let path = PathBuf::from(env::var_os("ADVHD_ARCHIVE_PATH").unwrap());
+    let reference = env::var("ADVHD_REFERENCE_ENTRY").unwrap();
+    let bytes = read_archive(&path).unwrap();
+    let archive = WillV2Archive::parse(&bytes).unwrap();
+    let entries: Vec<_> = archive
+        .entries()
+        .iter()
+        .filter(|e| e.name().eq_ignore_ascii_case(&reference))
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let body: Vec<_> = Footer8Envelope::split_raw(entries[0].raw_payload())
+        .unwrap()
+        .encoded_body
+        .iter()
+        .map(|b| b.rotate_right(2))
+        .collect();
+    let program = NativeProgram::decode(&body, 1_000_000).unwrap();
+    let mut decoder = Decoder::new(&body, Profile::AdvHd19910Candidate);
+    let start = loop {
+        let instruction = decoder.next_instruction().unwrap().unwrap();
+        if instruction.opcode == 0x11 {
+            break instruction.pc;
+        }
+    };
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], start).unwrap(), 8);
+    let resolve = |name: &[u8]| -> Result<Vec<u16>, &'static str> {
+        if !name.is_ascii() {
+            return Err("sample timer name is not ASCII");
+        }
+        Ok(name.iter().map(|&b| u16::from(b)).collect())
+    };
+    let settings = TimerSettings {
+        speed: 0,
+        fast: false,
+    }; // explicit test configuration
+    vm.step_timer(resolve, settings).unwrap();
+    assert_eq!(vm.location().opcode, Some(0x12));
+    let duration = vm.timers().iter().next().unwrap().1.duration_ticks;
+    assert_eq!(duration, 500);
+    vm.step_timer(resolve, settings).unwrap();
+    assert_eq!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::WaitingForTimer
+    );
+    assert_eq!(vm.advance_timers(duration - 1), 0);
+    assert_eq!(vm.consume_timer_events(), 0);
+    assert_eq!(vm.advance_timers(1), 1);
+    assert_eq!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::WaitingForTimer
+    );
+    assert_eq!(vm.consume_timer_events(), 1);
+    assert_eq!(vm.location().opcode, Some(0x64));
+    assert_eq!(vm.location().pc, 106);
+    assert!(matches!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::SceneCaptureRequested(_)
+    ));
+    println!("OPENING_TIMER_SEGMENT from_pc={start} resumed_pc=106 elapsed_ticks={duration} completion=queued_and_consumed next_wait=scene_capture entry_prefix_executed=false rendered=false text_wait_reached=false");
 }

@@ -23,6 +23,7 @@ pub struct StepTrace<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStop {
+    WaitingForTimer,
     WaitingForTransition,
     WaitingForSceneCapture(crate::SceneCaptureRequest),
     WaitingForMessageWindow(crate::MessageWindowRequest),
@@ -99,6 +100,12 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 result,
             });
             match result {
+                Ok(ScriptStepOutcome::WaitingForTimer) => {
+                    return RunOutcome {
+                        steps,
+                        stop: RunStop::WaitingForTimer,
+                    };
+                }
                 Ok(ScriptStepOutcome::WaitingForTransition) => {
                     return RunOutcome {
                         steps,
