@@ -1,6 +1,8 @@
 package org.advhd.probe
 
 import android.app.Activity
+import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -14,6 +16,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.io.File
+import java.io.FileInputStream
 
 /** Development still-frame/text adapter, not the production scene renderer.
  * Rust owns decoding, VM state, history and the input wait. Android lays out
@@ -32,6 +35,41 @@ class MainActivity : Activity() {
     private lateinit var background: ImageView
     private var waitId: Long? = null
     private var running = false
+    private lateinit var gameRoot: File
+    private var music: MediaPlayer? = null
+    private var musicReady = false
+    private var foreground = false
+
+    private fun releaseMusic() {
+        music?.release()
+        music = null
+        musicReady = false
+    }
+
+    private fun playMusic(event: String) {
+        val fields = event.split('\t')
+        releaseMusic()
+        val player = MediaPlayer()
+        music = player
+        player.setAudioAttributes(AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_GAME)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build())
+        FileInputStream(File(gameRoot, "Bgm.arc")).use {
+            player.setDataSource(it.fd, fields[1].toLong(), fields[2].toLong())
+        }
+        player.isLooping = fields[3].toBooleanStrict()
+        player.setOnPreparedListener {
+            musicReady = true
+            if (foreground) it.start()
+        }
+        player.setOnErrorListener { _, what, extra ->
+            releaseMusic()
+            status.text = "BGM 播放失败（$what/$extra）"
+            true
+        }
+        player.prepareAsync()
+    }
     private val poll = object : Runnable {
         override fun run() {
             if (!running) return
@@ -39,6 +77,7 @@ class MainActivity : Activity() {
                 val event = nativePoll()
                 if (event.isNotEmpty()) {
                     when (event.substringBefore('\t')) {
+                        "B" -> playMusic(event)
                         "T" -> {
                             val fields = event.split('\t', limit = 5)
                             val pixels = nativeTakeFrame()
@@ -51,6 +90,7 @@ class MainActivity : Activity() {
                             subtitle.isClickable = waitId != null
                         }
                         "D", "E" -> {
+                            if (event.startsWith("E")) releaseMusic()
                             status.text = event.substringAfter('\t')
                             running = false
                             waitId = null
@@ -64,6 +104,7 @@ class MainActivity : Activity() {
                 running = false
                 waitId = null
                 subtitle.isClickable = false
+                releaseMusic()
                 nativeStop()
             }
             if (running) handler.postDelayed(this, 50)
@@ -77,7 +118,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.rgb(22, 26, 35))
         }
         status = TextView(this).apply {
-            text = "AdvHD 场景调试 · 真实图层静态帧与字幕\n转场逐帧显示、设备音频尚未接入"
+            text = "AdvHD 场景调试 · 真实图层静态帧与字幕\nBGM 播放 · 静态场景验证"
             setTextColor(Color.LTGRAY)
             textSize = 16f
         }
@@ -106,8 +147,8 @@ class MainActivity : Activity() {
         }
         start.setOnClickListener {
             try {
-                val root = File(requireNotNull(getExternalFilesDir(null)), "game")
-                nativeStart(root.absolutePath)
+                gameRoot = File(requireNotNull(getExternalFilesDir(null)), "game")
+                nativeStart(gameRoot.absolutePath)
                 running = true
                 start.visibility = View.GONE
                 status.text = "Rust 正在从 PC0 执行真实开场…"
@@ -126,7 +167,20 @@ class MainActivity : Activity() {
         layout.addView(scene, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(layout)
     }
+    override fun onResume() {
+        super.onResume()
+        foreground = true
+        if (musicReady) music?.start()
+    }
+
+    override fun onPause() {
+        foreground = false
+        if (musicReady) music?.pause()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        releaseMusic()
         running = false
         handler.removeCallbacks(poll)
         nativeStop()

@@ -114,7 +114,23 @@ pub fn run_opening_probe(
 pub fn run_opening_scene_probe(
     files: &OpeningFiles,
     scope: ProbeScope,
+    present: impl FnMut(&advhd_vm::TextSubmission, advhd_vm::TextWait, bool, Frame) -> bool,
+) -> bool {
+    run_opening_scene_probe_with_bgm(files, scope, present, |_| {})
+}
+
+#[derive(Clone)]
+pub struct BgmPlayback {
+    pub offset: u64,
+    pub length: u64,
+    pub looping: bool,
+}
+
+pub fn run_opening_scene_probe_with_bgm(
+    files: &OpeningFiles,
+    scope: ProbeScope,
     mut present: impl FnMut(&advhd_vm::TextSubmission, advhd_vm::TextWait, bool, Frame) -> bool,
+    mut play_bgm: impl FnMut(BgmPlayback),
 ) -> bool {
     let ProbeScope {
         include_transition,
@@ -636,6 +652,7 @@ pub fn run_opening_scene_probe(
     let mut audio = include_bgm.then(|| OpeningAudioFixture {
         archive: files.bgm.clone().expect("configured Bgm archive"),
         voice: None,
+        playback: None,
         se_archive: include_sound.then(|| files.se.clone().expect("configured Se archive")),
         sounds: BTreeMap::new(),
         voice_key: "char".encode_utf16().collect(),
@@ -1136,7 +1153,11 @@ pub fn run_opening_scene_probe(
             continue;
         }
         if include_bgm && location.opcode == Some(0x1e) {
-            vm.step_bgm(audio.as_mut().unwrap()).unwrap();
+            let audio = audio.as_mut().unwrap();
+            vm.step_bgm(audio).unwrap();
+            if let Some(playback) = audio.playback.take() {
+                play_bgm(playback);
+            }
             executed.push(0x1e);
             continue;
         }
@@ -1939,6 +1960,10 @@ fn read_index_prefix(file: &mut File) -> io::Result<(Vec<u8>, u64)> {
 }
 
 fn streamed_resource_payload(path: &Path, name: &str) -> io::Result<Vec<u8>> {
+    read_streamed_resource(path, name).map(|(payload, _)| payload)
+}
+
+fn read_streamed_resource(path: &Path, name: &str) -> io::Result<(Vec<u8>, u64)> {
     use std::io::{Seek, SeekFrom};
     let mut file = File::open(path)?;
     let (prefix, length) = read_index_prefix(&mut file)?;
@@ -1970,13 +1995,14 @@ fn streamed_resource_payload(path: &Path, name: &str) -> io::Result<Vec<u8>> {
         prefix.len(),
         payload.len()
     );
-    Ok(payload)
+    Ok((payload, entry.payload_offset() as u64))
 }
 
 // Explicit unity-volume, full-clip state fixture. Routing comes from the
 // externally evaluated original Lua; this is not a production Lua adapter.
 #[derive(Clone)]
 struct OpeningAudioFixture {
+    playback: Option<BgmPlayback>,
     archive: PathBuf,
     voice: Option<(Vec<u16>, Vec<u16>, advhd_audio::PcmVoice)>,
     se_archive: Option<PathBuf>,
@@ -2047,6 +2073,7 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
             || p.second_ticks != 0
             || p.control_u8 != 1
             || p.control_u32 != 0
+            || p.control_i16 != -1
         {
             return Err("fixture does not implement fade, delay, gain or seek controls".into());
         }
@@ -2061,13 +2088,18 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
             return Err("archive identity mismatch".into());
         }
         let resource_name = String::from_utf16(resource).map_err(|e| e.to_string())?;
-        let bytes =
-            streamed_resource_payload(&self.archive, &resource_name).map_err(|e| e.to_string())?;
+        let (bytes, offset) =
+            read_streamed_resource(&self.archive, &resource_name).map_err(|e| e.to_string())?;
         let clip = advhd_audio::PcmClip::decode_vorbis(&bytes, 44_100 * 60 * 10)
             .map_err(|e| format!("{e:?}"))?;
         let voice =
             advhd_audio::PcmVoice::new(clip, p.control_i16).map_err(|e| format!("{e:?}"))?;
         self.voice = Some((slot.to_vec(), resource.to_vec(), voice));
+        self.playback = Some(BgmPlayback {
+            offset,
+            length: bytes.len() as u64,
+            looping: true,
+        });
         Ok(())
     }
 }

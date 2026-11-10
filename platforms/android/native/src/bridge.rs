@@ -51,7 +51,7 @@ fn start(root: String) -> Result<(), String> {
         // Assertions belong to the shared regression probe. Catch only at this
         // development worker boundary, and expose failures to the UI explicitly.
         let result = std::panic::catch_unwind(|| {
-            advhd_probe::run_opening_scene_probe(
+            advhd_probe::run_opening_scene_probe_with_bgm(
                 &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
                 advhd_probe::ProbeScope::first_sixteen_pages(),
                 |text, wait, can_continue, frame| {
@@ -75,6 +75,12 @@ fn start(root: String) -> Result<(), String> {
                             Ok(Input::Cancel) | Err(_) => return false,
                         }
                     }
+                },
+                |bgm| {
+                    let _ = events.send((
+                        format!("B\t{}\t{}\t{}", bgm.offset, bgm.length, bgm.looping),
+                        None,
+                    ));
                 },
             )
         });

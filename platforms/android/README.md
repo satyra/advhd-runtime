@@ -18,7 +18,7 @@ TextView完成整页显示；用户点击字幕区后，JNI仅传递该ID，Rust
 第十五句之后加载 EV_CO01D2L.PNG，执行图层移动等待及音效和震动状态更新，抵达第十六句 PC8334。
 宿主检查 getClickVoice=true 的无匹配语音路径，不清除无关SE、BGM或已分离的SE淡出声部。
 
-当前无打字机效果、原版字体/字距还原、逐帧转场/PNA演出、设备音频、SAF游戏目录选择或完整Lua UI。
+当前无打字机效果、原版字体/字距还原、逐帧转场/PNA演出、设备音效与语音、SAF游戏目录选择或完整Lua UI。
 普通TextView是字幕链路验证适配器，避免在输入语义尚未确认时同时引入GPU与字体图集；
 生产Renderer仍需按统一接口评估wgpu，不将Android TextView成为VM依赖。
 Android系统布局处理Unicode和换行，显示尺寸跟随容器；VM不使用屏幕像素或Android API。
@@ -94,3 +94,7 @@ Chip1.arc 用于原 Lua 实际路由的 efmsk_ 遮罩。round45检查Chip7中354
 图层变换证据见[round44](../../docs/compatibility/otohime-ws2-round44.md)，
 九句推进、前瞻与尾部调查见[round45](../../docs/compatibility/otohime-ws2-round45.md)。
 十三句推进、背景/立绘与复合等待见[round46](../../docs/compatibility/otohime-ws2-round46.md)。
+
+### 开场 BGM
+
+WS2 的 0x1E 在 PC404 选择 BGM09.OGG，Rust 验证 Bgm.arc 条目及 Vorbis 数据后，把条目偏移和长度交给 Android MediaPlayer，以循环模式播放。AdvHD 独立模拟器完成十五次字幕点击到第十六句。Android 音频服务确认播放器启动、切到后台暂停、返回前台恢复。当前范围是开场 BGM，音效与语音仍只执行 VM 状态验证。
