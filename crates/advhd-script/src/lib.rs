@@ -4,6 +4,7 @@ use std::{error::Error, fmt};
 
 mod envelope;
 mod flow;
+pub mod native_effects;
 pub use envelope::{Footer8Envelope, MissingFooter};
 pub use flow::{
     audit_native_direct_transfers, DirectTransfer, FlowAuditError, NativeFlowAudit, TargetLocation,

@@ -11,6 +11,54 @@ use advhd_archive::{PayloadTransform, WillV2Archive};
 use advhd_script::{DecodeErrorKind, Decoder, Footer8Envelope, Profile};
 
 #[test]
+#[ignore = "requires explicit game archive path; parameter diagnostics only, not effect execution"]
+fn inspect_real_transition_parameters() {
+    use advhd_script::native_effects::{prepare_mode, TimingPlan, TransitionParameters};
+    let path = PathBuf::from(env::var_os("ADVHD_ARCHIVE_PATH").expect("set ADVHD_ARCHIVE_PATH"));
+    let bytes = read_archive(&path).unwrap();
+    let archive = WillV2Archive::parse(&bytes).unwrap();
+    let (mut scripts, mut prepares, mut transitions, mut clears, mut starts, mut unsupported) =
+        (0, 0, 0, 0, 0, 0);
+    let mut modes = BTreeMap::new();
+    let mut speeds = BTreeMap::new();
+    for entry in archive.entries().iter().filter(|e| is_ws2(e.name())) {
+        let envelope = Footer8Envelope::split_raw(entry.raw_payload()).unwrap();
+        let body: Vec<_> = envelope
+            .encoded_body
+            .iter()
+            .map(|b| b.rotate_right(2))
+            .collect();
+        let mut decoder = Decoder::new(&body, Profile::AdvHd19910Candidate);
+        scripts += 1;
+        while let Some(i) = decoder.next_instruction().unwrap() {
+            match i.opcode {
+                0x64 => {
+                    let _ = prepare_mode(i.operands[0]);
+                    *modes.entry(i.operands[0]).or_insert(0) += 1;
+                    prepares += 1;
+                }
+                0x65 => {
+                    let p = TransitionParameters::parse(i.operands).unwrap();
+                    transitions += 1;
+                    for speed in [0, 1, 2] {
+                        match p.timing_plan(speed) {
+                            Ok(TimingPlan::Clear) => clears += 1,
+                            Ok(TimingPlan::Start { .. }) => starts += 1,
+                            Err(_) => unsupported += 1,
+                        };
+                        *speeds.entry(speed).or_insert(0) += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(scripts > 0 && prepares > 0 && transitions > 0);
+    assert_eq!(unsupported, 0, "sample has unsupported timing inputs");
+    println!("EFFECT_DIAGNOSTICS scripts={scripts} prepares={prepares} transitions={transitions} clear_plans={clears} start_plans={starts} unsupported={unsupported} raw_prepare_modes={modes:?} injected_speed_counts={speeds:?}");
+}
+
+#[test]
 #[ignore = "requires explicit sample opening archive and entry; host completion events are injected"]
 fn resume_real_opening_message_window() {
     use advhd_vm::{
