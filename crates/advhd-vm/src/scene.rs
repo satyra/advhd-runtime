@@ -165,11 +165,36 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         if instruction.opcode != 0x37 {
             return self.step(resolve);
         }
-        if instruction.operands != b"*\0" {
-            return Err(SessionError::UnsupportedLayerSelector { pc });
-        }
         let next = instruction.next_pc;
-        scene.clear_all_layers();
+        if instruction.operands == b"*\0" {
+            scene.clear_all_layers();
+        } else {
+            let pattern = &instruction.operands[..instruction.operands.len() - 1];
+            // The original 4984A0 uses the same 44B300 regex search as 3F.
+            // Only ASCII literal patterns and scenes without associated
+            // objects are supported here. Association traversal is separate
+            // native work and must not be silently replaced by recursion.
+            if pattern
+                .iter()
+                .any(|b| !b.is_ascii() || b".\\^$*+?()[]{}|".contains(b))
+                || scene.layers.values().any(|l| !l.associated_name.is_empty())
+            {
+                return Err(SessionError::UnsupportedLayerSelector { pc });
+            }
+            let selector: Vec<u16> = pattern.iter().map(|&b| u16::from(b)).collect();
+            let names: Vec<_> = scene
+                .layers
+                .keys()
+                .filter(|name| {
+                    selector.is_empty() || name.windows(selector.len()).any(|s| s == selector)
+                })
+                .cloned()
+                .collect();
+            for name in names {
+                scene.remove_layer(&name);
+            }
+            scene.cancel_layer_events(&selector);
+        }
         self.control.pc = next;
         Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
             from: pc,

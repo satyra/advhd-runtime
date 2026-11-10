@@ -9,6 +9,8 @@ pub enum RuntimeRequirement {
     MessageWindowHost,
     SceneCaptureHost,
     TransitionHost,
+    TransitionMaskHost,
+    UnassociatedLiteralClearScene,
     TimerStateHost,
     UnsupportedTimerCallback,
     UnsupportedTransitionCallback,
@@ -92,7 +94,7 @@ impl NativeProgram<'_> {
                         instruction.operands,
                     )
                     .unwrap();
-                    if p.group == 1 && p.curve <= 3 && p.repeat == 0 {
+                    if matches!(p.group, 1 | 2) && p.curve <= 3 && p.repeat == 0 {
                         AnimationHost
                     } else {
                         UnsupportedAnimationParameters
@@ -127,11 +129,18 @@ impl NativeProgram<'_> {
                     }
                 }
                 0x37 if instruction.operands == b"*\0" => SceneStateHost,
+                0x37 if instruction.operands[..instruction.operands.len() - 1]
+                    .iter()
+                    .all(|b| b.is_ascii() && !b".\\^$*+?()[]{}|".contains(b)) =>
+                {
+                    UnassociatedLiteralClearScene
+                }
                 0x37 => UnsupportedLayerSelector,
                 0x64 if instruction.operands[0] == 0 => SceneCaptureHost,
                 0x64 => UnsupportedSceneCaptureMode(instruction.operands[0]),
                 0x65 if instruction.operands[12..] == [0] => TransitionHost,
                 0x65 => UnsupportedTransitionCallback,
+                0x66 => TransitionMaskHost,
                 _ => Unimplemented,
             };
             InstructionRequirement {

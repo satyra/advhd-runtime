@@ -92,7 +92,7 @@ fn association_scan_is_exact_single_pass_and_events_are_a_separate_phase() {
 }
 #[test]
 fn scene_step_executes_wildcard_and_rejects_unverified_selectors_without_mutation() {
-    let program = NativeProgram::decode(b"\x37*\0\x37a\0", 10).unwrap();
+    let program = NativeProgram::decode(b"\x37*\0\x37a.\0", 10).unwrap();
     let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 8);
     let mut scene: SceneState<(), ()> = SceneState::default();
     assert!(scene
@@ -167,7 +167,7 @@ fn pending_capture_prevents_clear_and_preserves_call_return() {
 #[test]
 fn scene_runner_traces_clear_and_obeys_budget() {
     use advhd_vm::{RunStop, RuntimeRequirement};
-    let program = NativeProgram::decode(b"\x37*\0\x37other\0", 10).unwrap();
+    let program = NativeProgram::decode(b"\x37*\0\x37other.\0", 10).unwrap();
     assert_eq!(
         program
             .runtime_requirements()
@@ -226,4 +226,52 @@ fn duplicate_layer_keeps_original_resource_and_order() {
     assert_eq!(*log.borrow(), ["duplicate"]);
     scene.clear_all_layers();
     assert_eq!(*log.borrow(), ["duplicate", "original"]);
+}
+
+#[test]
+fn literal_clear_searches_names_but_cancels_only_exact_selector_events() {
+    let p = NativeProgram::decode(b"\x37st09\0", 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 8);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut scene = SceneState::default();
+    for id in ["st09", "xxst09yy", "ST09", "st01"] {
+        assert!(scene.insert_layer(name(id), layer(id, "", &log)).is_ok());
+        scene.push_event(NamedSceneEvent {
+            kind: 7,
+            name: name(id),
+            payload: (),
+        });
+    }
+    vm.step_with_scene(&mut scene, |_| None).unwrap();
+    assert_eq!(scene.layer_order(), [name("ST09"), name("st01")]);
+    assert_eq!(*log.borrow(), ["st09", "xxst09yy"]);
+    assert_eq!(
+        scene
+            .events()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect::<Vec<_>>(),
+        [name("xxst09yy"), name("ST09"), name("st01")]
+    );
+}
+#[test]
+fn named_clear_with_associations_remains_explicitly_unsupported() {
+    let p = NativeProgram::decode(b"\x37root\0", 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 8);
+    let mut scene: SceneState<(), ()> = SceneState::default();
+    assert!(scene
+        .insert_layer(
+            name("child"),
+            SceneLayer {
+                associated_name: name("root"),
+                payload: ()
+            }
+        )
+        .is_ok());
+    assert_eq!(
+        vm.step_with_scene(&mut scene, |_| None),
+        Err(SessionError::UnsupportedLayerSelector { pc: 0 })
+    );
+    assert_eq!(scene.layer_order(), [name("child")]);
+    assert_eq!(vm.control().pc(), 0);
 }

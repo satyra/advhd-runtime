@@ -39,7 +39,8 @@ pub enum AnimationError<E> {
 }
 
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
-    /// Group 1, nonrepeating individual segments, paired XY queues. Empty
+    /// Groups 1/2, nonrepeating position/scale XY queues. A name cannot mix
+    /// targets in this subset. Empty
     /// callback mode 0/2, flag zero, finite whole-sequence replays only.
     /// prepare_wait represents the verified resource preparation boundary;
     /// a no-op closure is not a production implementation of native prefetch.
@@ -84,7 +85,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             let p = AnimationParameters::parse(instruction.operands).expect("validated 47 layout");
             let curve = AnimationCurve::try_from(p.curve)
                 .map_err(|_| AnimationError::UnsupportedParameters { pc: from })?;
-            if p.group != 1 || p.repeat != 0 {
+            if !matches!(p.group, 1 | 2) || p.repeat != 0 {
                 return Err(AnimationError::UnsupportedParameters { pc: from });
             }
             let mut values = [
@@ -120,7 +121,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 layer
                     .payload
                     .animations
-                    .register(
+                    .register_vector(
                         animation,
                         PositionAnimationSegment {
                             displacement: [values[0], values[1]],
@@ -128,6 +129,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                             duration: ticks[0],
                             delay: ticks[1],
                         },
+                        if p.group == 1 { 0 } else { 2 },
                     )
                     .map_err(|error| AnimationError::Bank { pc: from, error })?;
             }
@@ -195,7 +197,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             for animation in
                 graphic
                     .animations
-                    .advance(&mut graphic.vectors[0], delta, first_tick_cap)
+                    .advance_vectors(&mut graphic.vectors, delta, first_tick_cap)
             {
                 self.animations.events.push_back(AnimationKey {
                     layer: name.clone(),

@@ -5,6 +5,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.graphics.Color
+import android.graphics.Bitmap
+import android.widget.ImageView
+import android.widget.FrameLayout
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -12,7 +15,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import java.io.File
 
-/** Development subtitle adapter, not the production scene renderer.
+/** Development still-frame/text adapter, not the production scene renderer.
  * Rust owns decoding, VM state, history and the input wait. Android lays out
  * Unicode text and sends a single request-scoped user click back through JNI.
  */
@@ -20,11 +23,13 @@ class MainActivity : Activity() {
     companion object { init { System.loadLibrary("advhd_android_probe") } }
     private external fun nativeStart(root: String)
     private external fun nativePoll(): String
+    private external fun nativeTakeFrame(): IntArray
     private external fun nativeAdvance(id: Long)
     private external fun nativeStop()
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var status: TextView
     private lateinit var subtitle: TextView
+    private lateinit var background: ImageView
     private var waitId: Long? = null
     private var running = false
     private val poll = object : Runnable {
@@ -36,10 +41,13 @@ class MainActivity : Activity() {
                     when (event.substringBefore('\t')) {
                         "T" -> {
                             val fields = event.split('\t', limit = 5)
+                            val pixels = nativeTakeFrame()
+                            val image = Bitmap.createBitmap(pixels, 2, pixels[0], pixels[0], pixels[1], Bitmap.Config.ARGB_8888)
+                            background.setImageBitmap(image)
                             subtitle.text = fields[4]
                             waitId = if (fields[3].toBooleanStrict()) fields[1].toLong() else null
                             status.text = "真实脚本 · PC ${fields[2]} · " +
-                                if (waitId != null) "点击字幕继续" else "第二句已显示"
+                                if (waitId != null) "点击字幕继续" else "第三句已显示"
                             subtitle.isClickable = waitId != null
                         }
                         "D", "E" -> {
@@ -69,7 +77,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.rgb(22, 26, 35))
         }
         status = TextView(this).apply {
-            text = "AdvHD 字幕调试 · 原始开场 → 两页文本\n无场景渲染、无设备音频；资源需放入本应用的 files/game"
+            text = "AdvHD 场景调试 · 真实图层静态帧与字幕\n转场逐帧显示、设备音频尚未接入"
             setTextColor(Color.LTGRAY)
             textSize = 16f
         }
@@ -79,7 +87,7 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER_VERTICAL
             setPadding(24, 16, 24, 16)
-            setBackgroundColor(Color.rgb(36, 42, 54))
+            setBackgroundColor(Color.argb(190, 22, 26, 35))
             contentDescription = "游戏字幕，完整显示后点击继续"
             setOnClickListener {
                 val id = waitId ?: return@setOnClickListener
@@ -108,8 +116,14 @@ class MainActivity : Activity() {
         }
         layout.addView(status, LinearLayout.LayoutParams(-1, -2))
         layout.addView(start, LinearLayout.LayoutParams(-1, -2))
-        layout.addView(View(this), LinearLayout.LayoutParams(-1, 0, 1f))
-        layout.addView(subtitle, LinearLayout.LayoutParams(-1, 0, 1f))
+        val scene = FrameLayout(this)
+        background = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "Rust 虚拟机当前场景"
+        }
+        scene.addView(background, FrameLayout.LayoutParams(-1, -1))
+        scene.addView(subtitle, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        layout.addView(scene, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(layout)
     }
     override fun onDestroy() {

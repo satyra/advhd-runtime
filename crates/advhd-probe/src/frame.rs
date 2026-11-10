@@ -1,0 +1,99 @@
+//! CPU still-frame reference for the development probe. No platform APIs.
+//! Only positive, unrotated standard images are supported; this is not a
+//! transition/PNA renderer. Sampling is nearest-neighbour, not D3D filtering.
+
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    /// Opaque 0xAARRGGBB pixels in top-to-bottom order.
+    pub argb: Vec<i32>,
+}
+
+impl Frame {
+    pub fn black(width: u32, height: u32) -> Self {
+        assert!(width > 0 && height > 0);
+        let count = usize::try_from(u64::from(width) * u64::from(height)).unwrap();
+        Self {
+            width,
+            height,
+            argb: vec![0xff000000_u32 as i32; count],
+        }
+    }
+
+    /// Native 48B560 + standard-image default pivots from 4E65A8:
+    /// image centre remains at (position + image centre) while scaling.
+    pub fn standard(&mut self, size: [u32; 2], rgba: &[u8], position: [f32; 2], scale: [f32; 2]) {
+        let [w, h] = size;
+        assert!(w > 0 && h > 0);
+        assert_eq!(rgba.len() as u64, u64::from(w) * u64::from(h) * 4);
+        assert!(position.iter().all(|v| v.is_finite()));
+        assert!(scale.iter().all(|v| v.is_finite() && *v > 0.0));
+        let left = position[0] + w as f32 * 0.5 * (1.0 - scale[0]);
+        let top = position[1] + h as f32 * 0.5 * (1.0 - scale[1]);
+        for y in 0..self.height {
+            let sy = ((y as f32 + 0.5 - top) / scale[1]).floor();
+            if sy < 0.0 || sy >= h as f32 {
+                continue;
+            }
+            for x in 0..self.width {
+                let sx = ((x as f32 + 0.5 - left) / scale[0]).floor();
+                if sx < 0.0 || sx >= w as f32 {
+                    continue;
+                }
+                let src = &rgba[((sy as usize * w as usize + sx as usize) * 4)..][..4];
+                let dst = &mut self.argb[y as usize * self.width as usize + x as usize];
+                let a = u32::from(src[3]);
+                let old = *dst as u32;
+                let mut result = 0xff000000;
+                for (channel, shift) in [(0, 16), (1, 8), (2, 0)] {
+                    let mixed =
+                        (u32::from(src[channel]) * a + ((old >> shift) & 255) * (255 - a) + 127)
+                            / 255;
+                    result |= mixed << shift;
+                }
+                *dst = result as i32;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn translated_clipped_layer_and_transparent_pixels_preserve_backdrop() {
+        let mut f = Frame::black(2, 1);
+        f.standard(
+            [2, 1],
+            &[255, 0, 0, 255, 0, 255, 0, 255],
+            [-1.0, 0.0],
+            [1.0, 1.0],
+        );
+        f.standard(
+            [2, 1],
+            &[0, 0, 255, 128, 255, 255, 255, 0],
+            [0.0, 0.0],
+            [1.0, 1.0],
+        );
+        assert_eq!(f.argb, [0xff007f80u32 as i32, 0xff000000u32 as i32]);
+    }
+    #[test]
+    fn scaling_uses_image_centre_not_top_left() {
+        let mut f = Frame::black(4, 1);
+        f.standard(
+            [2, 1],
+            &[255, 0, 0, 255, 0, 255, 0, 255],
+            [1.0, 0.0],
+            [2.0, 1.0],
+        );
+        assert_eq!(
+            f.argb,
+            [
+                0xffff0000u32 as i32,
+                0xffff0000u32 as i32,
+                0xff00ff00u32 as i32,
+                0xff00ff00u32 as i32
+            ]
+        );
+    }
+}

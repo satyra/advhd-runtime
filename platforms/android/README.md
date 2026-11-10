@@ -1,7 +1,7 @@
-# Android 字幕调试入口
+# Android 场景与字幕调试入口
 
-这是开发验证 APK，限定当前研究样本的开场至第二句；不是游戏管理器或通用播放器。
-Android/Kotlin 只负责文字布局与触摸，Rust 工作线程运行同一 advhd-vm。
+这是开发验证 APK，限定当前研究样本的开场至第三句；不是游戏管理器或通用播放器。
+Android/Kotlin 只负责静态帧呈现、文字布局与触摸，Rust 工作线程运行同一 advhd-vm。
 `advhd-probe` 从现有 real_ws2 回归中机械抽取，保留真实资源解析、实际调用脚本和断言；
 CPU 场景/音频及注入的窗口/捕获事件仍是明确的测试夹具。
 不在 Kotlin、JNI 或界面资源中写入游戏对白，不从 PC2220 直接启动，更不把脚本转换成其他引擎。
@@ -10,10 +10,11 @@ CPU 场景/音频及注入的窗口/捕获事件仍是明确的测试夹具。
 
 原始 CO_01 PC0 → 14@2220 → 首句PC2278。Rust发送解码后的Unicode文字和等待ID；
 TextView完成整页显示；用户点击字幕区后，JNI仅传递该ID，Rust完成页清理及等待解除，
-执行15@2278、14@2281 → 第二句PC2323。第二句为本调试范围终点，不再自动继续。
+执行15@2278、14@2281 → 第二句PC2323。第二次点击后执行消息窗口关闭、清层、遮罩加载、转场控制器、资源切换与缩放动画，
+到达第三句PC3301；第三句为当前调试范围终点，不再自动继续。
 宿主还检查 getClickVoice=true 的无匹配语音路径，不清除BGM或已分离的SE淡出声部。
 
-当前无打字机效果、原版字体/字距还原、背景/立绘绘制、设备音频、SAF游戏目录选择或完整Lua UI。
+当前无打字机效果、原版字体/字距还原、逐帧转场/PNA演出、设备音频、SAF游戏目录选择或完整Lua UI。
 普通TextView是字幕链路验证适配器，避免在输入语义尚未确认时同时引入GPU与字体图集；
 生产Renderer仍需按统一接口评估wgpu，不将Android TextView成为VM依赖。
 Android系统布局处理Unicode和换行，显示尺寸跟随容器；VM不使用屏幕像素或Android API。
@@ -40,8 +41,8 @@ Gradle8.7、AGP8.5.2、Kotlin1.9.24、Android SDK35。此调试构建显式压�
 
 ## 本地资源与运行
 
-应用包名 `org.advhd.probe`。将合法取得的当前样本原始六个包复制到应用外部私有目录
-`/sdcard/Android/data/org.advhd.probe/files/game/`：AdvHD.cmv、Chip2.arc、Chip7.arc、Rio.arc、Bgm.arc、Se.arc。
+应用包名 `org.advhd.probe`。将合法取得的当前样本原始七个包复制到应用外部私有目录
+`/sdcard/Android/data/org.advhd.probe/files/game/`：AdvHD.cmv、Chip1.arc、Chip2.arc、Chip7.arc、Rio.arc、Bgm.arc、Se.arc。
 调试阶段可以通过adb install和adb push部署；应用不请求外部存储全盘权限。
 APK不包含任何原版游戏资源，仓库也不保存这些资源。
 
@@ -49,7 +50,7 @@ APK不包含任何原版游戏资源，仓库也不保存这些资源。
 不解除新等待。关闭Activity发送Cancel，旧会话的接收通道被丢弃；再次启动重新从入口运行。
 不宣称当前具有后台存档恢复、进程重建恢复或正式Surface生命周期处理。
 
-2026-11-10在LDPlayer 9的Android环境中实际显示首句并点击到第二句。
+2026-11-10在LDPlayer 9的Android环境中实际显示首句背景，两次点击推进到第三句并切换CG。
 该模拟器报告x86_64和ARM64兼容ABI；执行的是APK中的ARM64库，通过其ARM翻译支持运行。
 这不是物理ARM64设备验证，不据此宣称真机性能或整部游戏兼容。
 
@@ -66,4 +67,18 @@ ADB设备为`emulator-5572`，其ro.serialno与按实例名查询结果一致。
 Neko使用的实例不可复用，不执行quitall、kill-server或其他影响全部实例的操作。
 项目持久规则位于`.cursor/rules/android-emulator-isolation.mdc`。
 
-最终APK已在上述AdvHD独立实例重新验证首句显示和一次点击到第二句。
+round44 APK已在上述AdvHD独立实例验证背景显示、两次点击到第三句及CG切换。
+
+
+## 静态帧边界（round44）
+
+`advhd-probe::Frame` 在 Rust 中按实际 SceneState 顺序合成标准 PNG 图层，
+支持正缩放、平移、裁切、源 alpha 合成；旋转与 PNA 在呈现点明确拒绝。
+JNI 将与文本事件配对的整帧 ARGB 交给 Bitmap/ImageView，保持纵横比。
+1280×720 是当前样本夹具的逻辑画布，非 Android 屏幕尺寸；生产宿主仍需从游戏配置提供。
+当前是文本等待点静态帧，不展示中间动画；最近邻采样、颜色管理及原版 UI 排版尚未还原。
+这条实现不引入 Windows 宿主，也不让 VM 依赖 Bitmap 或 Android API。
+
+Chip1.arc 用于原 Lua 实际路由的 efmsk_ 遮罩。新 CG 的 PNG 尾部四个零字节只在
+样本适配器接受，通用严格 PNG 解析器不放宽。证据及回归见
+[round44](../../docs/compatibility/otohime-ws2-round44.md)。

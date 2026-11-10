@@ -40,12 +40,14 @@ mod transition_clock;
 pub use timer_clock::{TimerClock, TimerScale};
 mod transition_completion;
 mod transition_driver;
+mod transition_mask;
 mod transition_session;
 pub use transition_clock::{TransitionClock, TransitionClockPhase};
 pub use transition_completion::{
     consume_selected_transition, consume_transition_notification, TransitionCompletionHost,
 };
 pub use transition_driver::{OneShotTransitionDriver, TransitionTick};
+pub use transition_mask::{TransitionMaskError, TransitionMaskHost};
 pub use transition_session::{TransitionError, TransitionHost, TransitionSettings};
 mod scene_capture;
 mod session;

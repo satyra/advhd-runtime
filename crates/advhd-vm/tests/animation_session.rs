@@ -178,7 +178,7 @@ fn unsupported_wait_mode_and_group_stop_before_start_or_registration() {
     assert_eq!(vm.advance_animations(&mut scene, 1000, 1000, -1), 0);
     assert_eq!(scene.layer(&[97]).unwrap().payload.vectors[0], [0.0; 3]);
     let mut bytes = body(0, 0.0, 0);
-    bytes[1 + b"a\0effect\0".len()] = 2;
+    bytes[1 + b"a\0effect\0".len()] = 3;
     let p = NativeProgram::decode(&bytes, 10).unwrap();
     let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
     assert!(matches!(
@@ -210,4 +210,67 @@ fn zero_history_limit_preserves_disabled_history_nonzero_stops() {
         }
         assert_eq!(scene.layer(&[97]).unwrap().payload.vectors[0], [0.0; 3]);
     }
+}
+
+#[test]
+fn group_two_changes_scale_and_emits_one_completion_without_moving_position() {
+    let mut bytes = body(0, 0.0, 2);
+    bytes[10] = 2; // group after both NUL-terminated names
+    let p = NativeProgram::decode(&bytes, 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+    let mut scene = scene();
+    vm.step_animation(&mut scene, wide, || Ok(())).unwrap();
+    vm.step_animation(&mut scene, wide, || Ok(())).unwrap();
+    // Original 490750(group=2) -> 424050 oracle, initial scale zero.
+    // This fixture starts at one, so the same increments are added to one.
+    for (delta, expected, completed) in [
+        (16, [3.197668, 2.2558103], 0),
+        (100, [16.397871, 9.798783], 0),
+        (284, [36.0, 21.0], 1),
+        (16, [36.0, 21.0], 0),
+    ] {
+        assert_eq!(vm.advance_animations(&mut scene, delta, 16, -1), completed);
+        let g = &scene.layer(&[97]).unwrap().payload;
+        assert_eq!(g.vectors[0], [0.0; 3]);
+        assert_eq!(g.vectors[2][2], 1.0);
+        for (a, b) in g.vectors[2][..2].iter().zip(expected) {
+            assert!((a - b).abs() < 0.00001);
+        }
+    }
+    assert_eq!(
+        vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn mixed_target_name_is_rejected_before_advancing_or_altering_position_track() {
+    let position = body(0, 0.0, 2);
+    let mut scale = position.clone();
+    scale[10] = 2;
+    let mut bytes = position[..40].to_vec();
+    bytes.extend(&scale[..40]);
+    let p = NativeProgram::decode(&bytes, 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+    let mut scene = scene();
+    vm.step_animation(&mut scene, wide, || Ok(())).unwrap();
+    let pc = vm.control().pc();
+    assert!(matches!(
+        vm.step_animation(&mut scene, wide, || Ok(())),
+        Err(AnimationError::Bank {
+            error: PositionAnimationError::MixedVectorTarget,
+            ..
+        })
+    ));
+    assert_eq!(vm.control().pc(), pc);
+    assert_eq!(
+        scene.layer(&[97]).unwrap().payload.vectors,
+        [[0.0; 3], [0.0; 3], [1.0; 3]]
+    );
 }

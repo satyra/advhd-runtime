@@ -12,12 +12,14 @@ pub struct PositionAnimationSegment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PositionAnimationError {
     AlreadyRunning,
+    MixedVectorTarget,
     MissingName,
     UnsupportedHistoryLimit(i16),
 }
 
 #[derive(Default, Clone)]
 struct NamedPositionAnimation {
+    vector: usize,
     segments: Vec<PositionAnimationSegment>,
     queue: VecDeque<PositionAnimationSegment>,
     active: Option<[OneShotAnimationScalar; 2]>,
@@ -25,7 +27,7 @@ struct NamedPositionAnimation {
     remaining_replays: u16,
 }
 
-/// Group-1 paired XY channels and finite whole-sequence replay subset.
+/// Paired position/scale XY channels and finite whole-sequence replay subset.
 /// Register/start while running is not modeled. No hidden script wait release.
 #[derive(Default, Clone)]
 pub struct PositionAnimationBank {
@@ -48,10 +50,22 @@ impl PositionAnimationBank {
         name: Vec<u16>,
         segment: PositionAnimationSegment,
     ) -> Result<(), PositionAnimationError> {
+        self.register_vector(name, segment, 0)
+    }
+    pub(crate) fn register_vector(
+        &mut self,
+        name: Vec<u16>,
+        segment: PositionAnimationSegment,
+        vector: usize,
+    ) -> Result<(), PositionAnimationError> {
         let animation = self.named.entry(name).or_default();
+        if !animation.segments.is_empty() && animation.vector != vector {
+            return Err(PositionAnimationError::MixedVectorTarget);
+        }
         if animation.running {
             return Err(PositionAnimationError::AlreadyRunning);
         }
+        animation.vector = vector;
         animation.segments.push(segment);
         Ok(())
     }
@@ -90,6 +104,21 @@ impl PositionAnimationBank {
         delta: u32,
         first_tick_cap: u32,
     ) -> Vec<Vec<u16>> {
+        let mut vectors = [*position, [0.0; 3], [0.0; 3]];
+        assert!(
+            self.named.values().all(|a| a.vector == 0),
+            "use advance_vectors for scale tracks"
+        );
+        let completed = self.advance_vectors(&mut vectors, delta, first_tick_cap);
+        *position = vectors[0];
+        completed
+    }
+    pub(crate) fn advance_vectors(
+        &mut self,
+        vectors: &mut [[f32; 3]; 3],
+        delta: u32,
+        first_tick_cap: u32,
+    ) -> Vec<Vec<u16>> {
         let mut completed = vec![];
         for (name, animation) in &mut self.named {
             if !animation.running {
@@ -111,7 +140,10 @@ impl PositionAnimationBank {
                 }));
             }
             let tracks = animation.active.as_mut().unwrap();
-            for (position, track) in position[..2].iter_mut().zip(tracks.iter_mut()) {
+            for (position, track) in vectors[animation.vector][..2]
+                .iter_mut()
+                .zip(tracks.iter_mut())
+            {
                 *position += track.advance(delta);
             }
             if tracks

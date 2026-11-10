@@ -25,7 +25,8 @@ impl NativeScriptVm<'_, '_> {
     }
 
     /// Verified empty-name, untranslated branch with an immediately following
-    /// 14. Native 455EC0 lookahead returns false in this case. More general
+    /// 14 or 16. Native 455EC0 lookahead returns false in these cases (16 exits
+    /// at 456012 without inspecting text). More general
     /// lookahead (including another 15 before 14) remains unsupported.
     pub fn step_speaker<H: SpeakerHost>(
         &mut self,
@@ -54,13 +55,14 @@ impl NativeScriptVm<'_, '_> {
         let p = SpeakerParameters::parse(i.operands).expect("validated 15 layout");
         if !p.name.is_empty()
             || host.translation_enabled()
-            || self
-                .control
-                .program
-                .instructions
-                .get(index + 1)
-                .map(|i| i.opcode)
-                != Some(0x14)
+            || !matches!(
+                self.control
+                    .program
+                    .instructions
+                    .get(index + 1)
+                    .map(|i| i.opcode),
+                Some(0x14 | 0x16)
+            )
         {
             return Err(SpeakerError::Unsupported { pc });
         }
@@ -125,7 +127,7 @@ mod tests {
     fn unsupported_name_lookahead_and_translation_do_not_call_host() {
         for (b, translated) in [
             (vec![0x15, b'A', 0, 0, 0x14, 0, 0, 0, 0, 0, 0, 0], false),
-            (vec![0x15, 0, 0, 0x16, 0, 0], false),
+            (vec![0x15, 0, 0, 0x15, 0, 0], false),
             (vec![0x15, 0, 0, 0x14, 0, 0, 0, 0, 0, 0, 0], true),
         ] {
             let p = NativeProgram::decode(&b, 10).unwrap();
@@ -142,6 +144,22 @@ mod tests {
             assert_eq!(vm.control().pc(), 0);
             assert_eq!(h.calls, 0);
         }
+    }
+    #[test]
+    fn empty_name_before_window_close_clears_and_preserves_window_instruction() {
+        let p = NativeProgram::decode(&[0x15, 0, 0, 0x16, 0, 0], 10).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 8);
+        vm.speaker_name = vec![65];
+        let mut h = Host {
+            fail: false,
+            translated: false,
+            calls: 0,
+        };
+        vm.step_speaker(&mut h).unwrap();
+        assert_eq!(vm.control().pc(), 3);
+        assert_eq!(vm.location().opcode, Some(0x16));
+        assert!(vm.speaker_name().is_empty());
+        assert_eq!(h.calls, 1);
     }
     #[test]
     fn pending_window_prevents_speaker_side_effects() {

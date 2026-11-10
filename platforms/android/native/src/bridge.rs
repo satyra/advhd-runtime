@@ -1,6 +1,6 @@
 use jni::{
     objects::{JObject, JString},
-    sys::{jlong, jstring},
+    sys::{jintArray, jlong, jstring},
     JNIEnv,
 };
 use std::{
@@ -17,7 +17,8 @@ enum Input {
 }
 struct Session {
     input: Sender<Input>,
-    events: Receiver<String>,
+    events: Receiver<(String, Option<advhd_probe::Frame>)>,
+    frame: Option<advhd_probe::Frame>,
 }
 static SESSION: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
 fn session() -> &'static Mutex<Option<Session>> {
@@ -31,6 +32,7 @@ fn start(root: String) -> Result<(), String> {
     }
     for name in [
         "AdvHD.cmv",
+        "Chip1.arc",
         "Chip2.arc",
         "Chip7.arc",
         "Rio.arc",
@@ -47,15 +49,15 @@ fn start(root: String) -> Result<(), String> {
         // Assertions belong to the shared regression probe. Catch only at this
         // development worker boundary, and expose failures to the UI explicitly.
         let result = std::panic::catch_unwind(|| {
-            advhd_probe::run_opening_probe(
+            advhd_probe::run_opening_scene_probe(
                 &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
-                advhd_probe::ProbeScope::first_two_pages(),
-                |text, wait, can_continue| {
+                advhd_probe::ProbeScope::first_three_pages(),
+                |text, wait, can_continue, frame| {
                     let body = String::from_utf16(&text.markup.text).expect("validated text");
                     if events
-                        .send(format!(
-                            "T\t{}\t{}\t{}\t{body}",
-                            wait.id, wait.next_pc, can_continue
+                        .send((
+                            format!("T\t{}\t{}\t{}\t{body}", wait.id, wait.next_pc, can_continue),
+                            Some(frame),
                         ))
                         .is_err()
                     {
@@ -75,7 +77,7 @@ fn start(root: String) -> Result<(), String> {
             )
         });
         let outcome = match result {
-            Ok(true) => "D\t两页真实脚本验证完成；后续剧情尚未接入此调试入口".into(),
+            Ok(true) => "D\t三页真实脚本与背景验证完成；后续剧情尚未接入此调试入口".into(),
             Ok(false) => "D\t已停止".into(),
             Err(error) => format!(
                 "E\tProbe failed: {}",
@@ -87,11 +89,12 @@ fn start(root: String) -> Result<(), String> {
             ),
         };
         // Activity closure intentionally drops the receiver.
-        let _ = events.send(outcome);
+        let _ = events.send((outcome, None));
     });
     *current = Some(Session {
         input: tx,
         events: rx,
+        frame: None,
     });
     Ok(())
 }
@@ -122,12 +125,15 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativePoll(
     _: JObject,
 ) -> jstring {
     let result = (|| -> Result<String, String> {
-        let current = session().lock().map_err(|e| e.to_string())?;
-        let Some(s) = current.as_ref() else {
+        let mut current = session().lock().map_err(|e| e.to_string())?;
+        let Some(s) = current.as_mut() else {
             return Ok(String::new());
         };
         match s.events.try_recv() {
-            Ok(event) => Ok(event),
+            Ok((event, frame)) => {
+                s.frame = frame;
+                Ok(event)
+            }
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => Ok(String::new()),
         }
     })();
@@ -137,6 +143,38 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativePoll(
             .map_err(|e| e.to_string())
     }) {
         Ok(s) => s,
+        Err(e) => {
+            throw(&mut env, e);
+            std::ptr::null_mut()
+        }
+    }
+}
+/// Consume the frame paired with the most recent text event. Header: width,
+/// height; remaining integers are opaque ARGB. No commercial resources in APK.
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeTakeFrame(
+    mut env: JNIEnv,
+    _: JObject,
+) -> jintArray {
+    let result = (|| -> Result<jintArray, String> {
+        let frame = session()
+            .lock()
+            .map_err(|e| e.to_string())?
+            .as_mut()
+            .ok_or("No session")?
+            .frame
+            .take()
+            .ok_or("No frame for event")?;
+        let len = i32::try_from(frame.argb.len() + 2).map_err(|e| e.to_string())?;
+        let array = env.new_int_array(len).map_err(|e| e.to_string())?;
+        env.set_int_array_region(&array, 0, &[frame.width as i32, frame.height as i32])
+            .map_err(|e| e.to_string())?;
+        env.set_int_array_region(&array, 2, &frame.argb)
+            .map_err(|e| e.to_string())?;
+        Ok(array.into_raw())
+    })();
+    match result {
+        Ok(array) => array,
         Err(e) => {
             throw(&mut env, e);
             std::ptr::null_mut()

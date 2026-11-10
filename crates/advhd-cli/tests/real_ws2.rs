@@ -955,3 +955,26 @@ fn execute_real_opening_timer_pair() {
     ));
     println!("OPENING_TIMER_SEGMENT from_pc={start} resumed_pc=106 elapsed_ticks={duration} completion=queued_and_consumed next_wait=scene_capture entry_prefix_executed=false rendered=false text_wait_reached=false");
 }
+
+#[test]
+#[ignore = "requires legally supplied original game archives including Chip1.arc"]
+fn real_opening_third_page_with_scene() {
+    let mut pages = Vec::new();
+    let mut frames = Vec::new();
+    assert!(advhd_probe::run_opening_scene_probe(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::first_three_pages(),
+        |text, wait, can_continue, frame| {
+            assert_eq!((frame.width, frame.height), (1280, 720));
+            assert!(frame.argb.iter().any(|p| *p as u32 != 0xff000000));
+            frames.push(frame.argb.iter().fold(0xcbf29ce484222325u64, |h, p| {
+                (h ^ u64::from(*p as u32)).wrapping_mul(0x100000001b3)
+            }));
+            pages.push((text.line_id, wait.next_pc));
+            can_continue
+        }
+    ));
+    assert_eq!(pages, [(0, 2278), (1, 2323), (2, 3301)]);
+    assert_eq!(frames[0], frames[1]);
+    assert_ne!(frames[1], frames[2]);
+}

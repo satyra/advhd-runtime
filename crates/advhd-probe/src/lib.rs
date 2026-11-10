@@ -1,7 +1,9 @@
 //! Development-only original-opening regression probe, not a production game host.
 //! The same CPU fixtures run in desktop tests and the Android subtitle probe.
+mod frame;
 use advhd_archive::WillV2Archive;
 use advhd_script::{Decoder, Footer8Envelope, Profile};
+pub use frame::Frame;
 use std::{
     collections::BTreeMap,
     env,
@@ -54,6 +56,12 @@ pub struct ProbeScope {
     pub extended_stop: usize,
 }
 impl ProbeScope {
+    pub fn first_three_pages() -> Self {
+        Self {
+            extended_stop: 3301,
+            ..Self::first_two_pages()
+        }
+    }
     pub fn first_two_pages() -> Self {
         Self {
             include_transition: true,
@@ -73,6 +81,16 @@ pub fn run_opening_probe(
     files: &OpeningFiles,
     scope: ProbeScope,
     mut present: impl FnMut(&advhd_vm::TextSubmission, advhd_vm::TextWait, bool) -> bool,
+) -> bool {
+    run_opening_scene_probe(files, scope, |text, wait, can_continue, _| {
+        present(text, wait, can_continue)
+    })
+}
+
+pub fn run_opening_scene_probe(
+    files: &OpeningFiles,
+    scope: ProbeScope,
+    mut present: impl FnMut(&advhd_vm::TextSubmission, advhd_vm::TextWait, bool, Frame) -> bool,
 ) -> bool {
     let ProbeScope {
         include_transition,
@@ -114,7 +132,8 @@ pub fn run_opening_probe(
         selected_effect: Option<(u16, u8)>,
         special_resets: usize,
         next_archive: Option<PathBuf>,
-        next_resource: Vec<u8>,
+        mask_archive: PathBuf,
+        mask: Option<advhd_image::DecodedImage>,
     }
     impl GraphicsHost for Host<'_> {
         type Payload = ImagePayload;
@@ -126,7 +145,11 @@ pub fn run_opening_probe(
             Ok(name.iter().map(|&b| u16::from(b)).collect())
         }
         fn resolve(&mut self, p: GraphicsLoadParameters<'_>) -> Result<ResolvedGraphic, String> {
-            let archive_name = if p.resource_name == self.next_resource {
+            let archive_name = if p
+                .resource_name
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"ev_c"))
+            {
                 self.next_archive
                     .as_ref()
                     .ok_or("next archive is not configured")?
@@ -159,10 +182,7 @@ pub fn run_opening_probe(
                     .as_ref()
                     .ok_or("next archive is not configured")?;
                 let data = streamed_resource_payload(path, &name).map_err(|e| e.to_string())?;
-                let image = Rc::new(
-                    advhd_image::decode_png_rgba8(&data, Default::default())
-                        .map_err(|e| e.to_string())?,
-                );
+                let image = Rc::new(decode_sample_png(&data).map_err(|e| e.to_string())?);
                 self.cached_images
                     .insert(id.resource.clone(), image.clone());
                 return Ok(ImagePayload::Standard(image));
@@ -179,10 +199,8 @@ pub fn run_opening_probe(
                     matches.len()
                 ));
             }
-            let image = Rc::new(
-                advhd_image::decode_png_rgba8(matches[0].raw_payload(), Default::default())
-                    .map_err(|e| e.to_string())?,
-            );
+            let image =
+                Rc::new(decode_sample_png(matches[0].raw_payload()).map_err(|e| e.to_string())?);
             self.cached_images
                 .insert(id.resource.clone(), image.clone());
             Ok(ImagePayload::Standard(image))
@@ -298,6 +316,7 @@ pub fn run_opening_probe(
     // The actual prefetch loop and image capture are not simulated as supported.
     impl TransitionCompletionHost for Host<'_> {
         fn clear_transition_capture(&mut self) {
+            self.mask = None; // native 499120 releases component+224
             self.injected_capture = false;
             self.selected_effect = None;
         }
@@ -319,8 +338,8 @@ pub fn run_opening_probe(
     impl TransitionHost for Host<'_> {
         type Error = String;
         fn prepare_transition_resources(&mut self) -> Result<(), String> {
-            if !self.injected_capture || self.scene_snapshot.is_empty() {
-                return Err("prepared-state fixture lacks capture or scene".into());
+            if self.scene_snapshot.is_empty() {
+                return Err("prepared-state fixture lacks scene".into());
             }
             for id in &self.scene_snapshot {
                 if !self.cached_images.contains_key(&id.resource) {
@@ -335,17 +354,44 @@ pub fn run_opening_probe(
         fn effect_available(&self, index: u16) -> bool {
             // Live scene table and constructor (EDI = scene + 0x24) agree:
             // 0 -> 5160C0, 22 -> 5196F0, 38 -> 51CDB0. Controller state only, no pixels.
-            matches!(index, 0 | 22 | 38)
+            matches!(index, 0 | 22 | 38 | 100)
         }
         fn select_transition(&mut self, index: u16, style: u8) -> Result<(), String> {
-            if !matches!((index, style), (0 | 22 | 38, 0)) {
+            if !matches!((index, style), (0 | 22 | 38 | 100, 0)) {
                 return Err("unverified fixture effect/style".into());
+            }
+            if index == 100 && self.mask.is_none() {
+                return Err("effect 100 requires decoded mask".into());
             }
             self.selected_effect = Some((index, style));
             Ok(())
         }
         fn clear_captured_layer(&mut self) {
             self.injected_capture = false;
+        }
+    }
+    impl TransitionMaskHost for Host<'_> {
+        type Error = String;
+        fn load_transition_mask(&mut self, resource: &[u8]) -> Result<(), String> {
+            // Actual ArcFileName Lua routes efmsk_ to Chip1.arc.
+            if !resource
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"efmsk_"))
+            {
+                return Err("unverified transition resource route".into());
+            }
+            let name = std::str::from_utf8(resource).map_err(|e| e.to_string())?;
+            let bytes = read_archive(&self.mask_archive).map_err(|e| e.to_string())?;
+            let archive = WillV2Archive::parse(&bytes).map_err(|e| e.to_string())?;
+            let entry = archive
+                .entries()
+                .iter()
+                .find(|e| e.name().eq_ignore_ascii_case(name))
+                .ok_or("mask missing")?;
+            let decoded = advhd_image::decode_png_rgba8(entry.raw_payload(), Default::default())
+                .map_err(|e| e.to_string())?;
+            self.mask = Some(decoded);
+            Ok(())
         }
     }
     let opening_path = files.opening.clone();
@@ -479,7 +525,8 @@ pub fn run_opening_probe(
         } else {
             None
         },
-        next_resource: graphics_names[1].clone(),
+        mask_archive: graphics_path.with_file_name("Chip1.arc"),
+        mask: None,
     };
     let mut scene: SceneState<StandardGraphic<ImagePayload>, ()> = Default::default();
     // Explicit initial-state fixture, not a save-state importer. The observed
@@ -551,6 +598,7 @@ pub fn run_opening_probe(
         name: NameFixture,
         message: MessageComponent,
         captured_scene: Vec<GraphicIdentity>,
+        transition_mask: Option<advhd_image::DecodedImage>,
         capture_present: bool,
         selected_effect: Option<(u16, u8)>,
         special_resets: usize,
@@ -623,6 +671,7 @@ pub fn run_opening_probe(
                 name: self.name.clone(),
                 message: message.clone(),
                 captured_scene: self.graphics.scene_snapshot.clone(),
+                transition_mask: self.graphics.mask.clone(),
                 capture_present: self.graphics.injected_capture,
                 selected_effect: self.graphics.selected_effect,
                 special_resets: self.graphics.special_resets,
@@ -712,8 +761,7 @@ pub fn run_opening_probe(
                 Some(wait),
                 "no Advance without presenter input"
             );
-            assert_eq!(extended_stop, 2323);
-            assert!(delivered_input.is_none(), "only one explicit test gesture");
+            assert!(extended_stop >= 2323);
             assert!(message.active && !message.text.is_empty());
             let mut input_host = AdvanceHost {
                 audio: audio.as_ref().unwrap(),
@@ -744,7 +792,34 @@ pub fn run_opening_probe(
             executed.push(0x14);
             let wait = vm.pending_text().unwrap();
             let can_continue = wait.next_pc < extended_stop;
-            let advance = present(text_state.current.as_ref().unwrap(), wait, can_continue);
+            // Logical canvas is this sample's verified game configuration, not
+            // the device's screen size. Android scales the completed canvas.
+            let mut frame = Frame::black(1280, 720);
+            for name in scene.layer_order() {
+                let g = &scene.layer(name).unwrap().payload;
+                if !g.enabled {
+                    continue;
+                }
+                assert_eq!(g.vectors[1], [0.0; 3], "still-frame rotation unsupported");
+                let ImagePayload::Standard(image) = &g.payload else {
+                    panic!(
+                        "PNA still-frame presentation unsupported at PC {}",
+                        wait.from
+                    );
+                };
+                frame.standard(
+                    [image.width(), image.height()],
+                    image.rgba(),
+                    [g.vectors[0][0], g.vectors[0][1]],
+                    [g.vectors[2][0], g.vectors[2][1]],
+                );
+            }
+            let advance = present(
+                text_state.current.as_ref().unwrap(),
+                wait,
+                can_continue,
+                frame,
+            );
             if can_continue {
                 if !advance {
                     return false;
@@ -753,6 +828,11 @@ pub fn run_opening_probe(
             } else {
                 assert!(!advance, "input beyond bounded probe");
             }
+            continue;
+        }
+        if location.opcode == Some(0x66) {
+            vm.step_transition_mask(&mut host).unwrap();
+            executed.push(0x66);
             continue;
         }
         if location.opcode == Some(0x15) {
@@ -988,18 +1068,32 @@ pub fn run_opening_probe(
                 speed: 0,
                 first_tick_cap: 16,
             };
+            let result = vm.step_transition(&mut host, settings).unwrap();
+            let transition_parameters = advhd_script::native_effects::TransitionParameters::parse(
+                opening_instructions[&location.pc].operands,
+            )
+            .unwrap();
+            if transition_parameters.primary == 0.0 {
+                assert!(matches!(
+                    result,
+                    ScriptStepOutcome::TransitionDispatched {
+                        started: false,
+                        batch_end: true,
+                        ..
+                    }
+                ));
+                assert!(!host.injected_capture);
+                executed.push(0x65);
+                continue;
+            }
             assert!(matches!(
-                vm.step_transition(&mut host, settings).unwrap(),
+                result,
                 ScriptStepOutcome::TransitionDispatched {
                     started: true,
                     batch_end: true,
                     ..
                 }
             ));
-            let transition_parameters = advhd_script::native_effects::TransitionParameters::parse(
-                opening_instructions[&location.pc].operands,
-            )
-            .unwrap();
             if transition_parameters.mode == 0 {
                 // Mode zero starts the controller and ends this batch, but
                 // does not register a wait. No completion event is invented.
@@ -1144,7 +1238,10 @@ pub fn run_opening_probe(
                         || (include_sound && location.pc == 485)
                         || (include_layer_order && location.pc == 668)
                         || (extended_stop > 1207
-                            && matches!(location.pc, 1207 | 1548 | 1650 | 1821 | 1919))
+                            && matches!(
+                                location.pc,
+                                1207 | 1548 | 1650 | 1821 | 1919 | 2329 | 2421 | 3004
+                            ))
                 );
                 host.injected_capture = true;
                 vm.scene_captured(request.id).unwrap(); // test-only injected completion
@@ -1159,6 +1256,42 @@ pub fn run_opening_probe(
             ))) => break,
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
+    }
+    if extended_stop == 3301 {
+        assert_eq!(vm.location().pc, 3301);
+        assert_eq!(text_state.current.as_ref().unwrap().line_id, 2);
+        assert!(vm.pending_text().is_some());
+        assert!(host.mask.is_some());
+        assert_eq!(text_state.history.records().len(), 3);
+        assert_eq!(
+            message_calls.iter().filter(|&&c| c == "clear_page").count(),
+            2
+        );
+        let checkpoint = text_state.history.records().back().unwrap();
+        assert!(checkpoint
+            .checkpoint
+            .as_ref()
+            .unwrap()
+            .transition_mask
+            .is_some());
+        assert_eq!(
+            scene.layer_order(),
+            ["st01".encode_utf16().collect::<Vec<_>>()]
+        );
+        assert_eq!(
+            String::from_utf16(
+                &scene
+                    .layer(&scene.layer_order()[0])
+                    .unwrap()
+                    .payload
+                    .identity
+                    .resource
+            )
+            .unwrap(),
+            "EV_CO01A2M.PNG"
+        );
+        println!("OPENING_THIRD_PAGE pc=3301 real_resource=true pending_text=true");
+        return true;
     }
     let mut expected = vec![0x16, 0x64, 0x37, 0x33, 0x04, 0x3f, 0x05, 0x46];
     if include_transition {
@@ -1861,5 +1994,48 @@ impl advhd_vm::AudioStopHost for OpeningAudioFixture {
             }
         }
         Ok(())
+    }
+}
+
+// This sample includes both standalone PNGs and PNG + exactly four zero bytes.
+// Keep the general PNG decoder strict; do not discard arbitrary trailing data.
+fn decode_sample_png(bytes: &[u8]) -> Result<advhd_image::DecodedImage, String> {
+    let (image, tail) = advhd_image::decode_embedded_png_rgba8(bytes, Default::default())
+        .map_err(|e| e.to_string())?;
+    if !tail.is_empty() && tail != [0, 0, 0, 0] {
+        return Err(format!(
+            "unverified sample PNG trailer: {} bytes",
+            tail.len()
+        ));
+    }
+    Ok(image)
+}
+
+#[cfg(test)]
+mod sample_image_tests {
+    use super::*;
+    #[test]
+    fn sample_trailer_contract_does_not_weaken_png_integrity() {
+        let png = vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 16, 50, 9,
+            251, 15, 0, 2, 148, 1, 156, 29, 91, 70, 95, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ];
+        assert_eq!(
+            decode_sample_png(&png).unwrap().rgba(),
+            [0x12, 0x34, 0x56, 255]
+        );
+        let mut padded = png.clone();
+        padded.extend([0; 4]);
+        assert!(decode_sample_png(&padded).is_ok());
+        padded.push(0);
+        assert!(decode_sample_png(&padded).is_err());
+        padded.pop();
+        *padded.last_mut().unwrap() = 1;
+        assert!(decode_sample_png(&padded).is_err());
+        let mut corrupt = png;
+        corrupt[29] ^= 1;
+        assert!(decode_sample_png(&corrupt).is_err());
     }
 }

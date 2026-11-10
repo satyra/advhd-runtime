@@ -1,5 +1,10 @@
 # AdvHD Runtime
 
+当前进展（round44）：Android独立模拟器已显示真实背景与字幕，两次点击推进至第三句PC3301并切换CG。
+这是受限开发probe，转场逐帧呈现、设备音频、完整存档与后续剧情尚未完成。
+见[Android入口](platforms/android/README.md)及[本轮证据与测试](docs/compatibility/otohime-ws2-round44.md)。
+
+
 最新进展（第四十三轮）：ARM64 Android字幕调试APK已显示真实开场首句，并由触摸输入驱动同一Rust VM到第二句（PC2278→2323）。普通测试226项、真实开场18项通过。当前限定两页、使用部分CPU宿主夹具，无背景演出或设备音频；见[验证报告](docs/compatibility/otohime-ws2-round43.md)与[Android构建说明](platforms/android/README.md)。
 
 最新里程碑（2026-11-10）：同一 Rust VM 已用真实开场及调用脚本从 PC0 执行至首个文本等待 **PC2278**，验证已读、历史和等待快照。工作区225项、真实开场17项测试通过。当前是无图形核心验证，部分宿主事件与配置仍由显式测试夹具提供，尚无实际字幕显示、设备音频或可玩 Android 客户端。见[第四十二轮报告](docs/compatibility/otohime-ws2-round42.md)。以下资源检查说明和早期范围记录保留为各阶段背景。
