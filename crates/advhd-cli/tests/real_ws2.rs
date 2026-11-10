@@ -780,37 +780,43 @@ fn decode_real_opening_graphics_resource() {
 #[test]
 #[ignore = "requires explicit script, Lua-resolved graphics, and call archives; CPU-only graphics host"]
 fn execute_real_opening_standard_layer() {
-    opening_state_trace(false, false, false, false, false);
+    opening_state_trace(false, false, false, false, false, false);
 }
 
 #[test]
 #[ignore = "real scripts and pixels, explicit prepared-state host fixture; no renderer or native prefetch"]
 fn execute_real_opening_through_transition_and_timer() {
-    opening_state_trace(true, false, false, false, false);
+    opening_state_trace(true, false, false, false, false, false);
 }
 
 #[test]
 #[ignore = "requires Lua-resolved next graphics archive; prepared-state fixture without rendering"]
 fn execute_real_opening_next_layer() {
-    opening_state_trace(true, true, false, false, false);
+    opening_state_trace(true, true, false, false, false, false);
 }
 
 #[test]
 #[ignore = "requires original Bgm archive; PCM state fixture, no audio device"]
 fn execute_real_opening_first_bgm() {
-    opening_state_trace(true, true, true, false, false);
+    opening_state_trace(true, true, true, false, false, false);
 }
 
 #[test]
 #[ignore = "requires original Se archive; nonvoice no-duck context and PCM state fixture"]
 fn execute_real_opening_first_sound() {
-    opening_state_trace(true, true, true, true, false);
+    opening_state_trace(true, true, true, true, false, false);
 }
 
 #[test]
 #[ignore = "requires original scripts, graphics and audio archives"]
 fn execute_real_opening_first_pna_layer() {
-    opening_state_trace(true, true, true, true, true);
+    opening_state_trace(true, true, true, true, true, false);
+}
+
+#[test]
+#[ignore = "requires original scripts, graphics and audio archives"]
+fn execute_real_opening_pna_playback_and_wait() {
+    opening_state_trace(true, true, true, true, true, true);
 }
 
 fn opening_state_trace(
@@ -819,6 +825,7 @@ fn opening_state_trace(
     include_bgm: bool,
     include_sound: bool,
     include_pna: bool,
+    include_pna_play: bool,
 ) {
     use advhd_script::native_graphics::GraphicsLoadParameters;
     use advhd_vm::*;
@@ -828,6 +835,7 @@ fn opening_state_trace(
         Pna {
             canvas: (u32, u32),
             images: Vec<advhd_image::DecodedImage>,
+            prepared: Vec<i16>,
         },
     }
     impl ImagePayload {
@@ -997,7 +1005,35 @@ fn opening_state_trace(
             Ok(ImagePayload::Pna {
                 canvas: pna.canvas_size(),
                 images,
+                prepared: Vec::new(),
             })
+        }
+    }
+    impl PnaAnimationHost for Host<'_> {
+        fn prepare_pna_frames(
+            &mut self,
+            payload: &mut Self::Payload,
+            frames: &[i16],
+        ) -> Result<u32, String> {
+            let ImagePayload::Pna {
+                images, prepared, ..
+            } = payload
+            else {
+                return Err("not a PNA payload".into());
+            };
+            for &index in frames {
+                let index = usize::try_from(index).map_err(|_| "negative PNA frame")?;
+                let image = images
+                    .get(index)
+                    .ok_or("PNA frame exceeds decoded resources")?;
+                if image.width() == 0 || image.height() == 0 {
+                    return Err("empty decoded PNA image".into());
+                }
+            }
+            *prepared = frames.to_vec();
+            // Explicit predecoded CPU resource fixture with zero preparation
+            // ticks, not a renderer or measured original GPU upload duration.
+            Ok(0)
         }
     }
     // This is a prepared-resource fixture for VM state tracing, not a renderer.
@@ -1210,7 +1246,9 @@ fn opening_state_trace(
         let location = vm.location();
         if include_next_layer
             && location.pc
-                == if include_pna {
+                == if include_pna_play {
+                    668
+                } else if include_pna {
                     635
                 } else if include_sound {
                     541
@@ -1221,6 +1259,59 @@ fn opening_state_trace(
                 }
         {
             break;
+        }
+        if include_pna_play && location.opcode == Some(0x52) {
+            vm.step_pna_playback(
+                &mut scene,
+                &mut host,
+                StringLimits {
+                    max_expansions: 128,
+                    max_units: 32768,
+                },
+                16,
+            )
+            .unwrap();
+            executed.push(0x52);
+            assert_eq!(
+                vm.step(|_| None).unwrap(),
+                ScriptStepOutcome::WaitingForPnaAnimation
+            );
+            assert_eq!(vm.consume_pna_events(), 0);
+            let mut selected = Vec::new();
+            let mut completed = false;
+            for _ in 0..1000 {
+                let count = vm.advance_pna_animations(&mut scene, 16);
+                let graphic = &scene
+                    .layer(&"st02".encode_utf16().collect::<Vec<_>>())
+                    .unwrap()
+                    .payload;
+                let track = graphic
+                    .pna
+                    .as_ref()
+                    .unwrap()
+                    .track(&"st02_ANIME".encode_utf16().collect::<Vec<_>>())
+                    .unwrap();
+                let frame = track.current_frame().unwrap();
+                if selected.last() != Some(&frame) {
+                    selected.push(frame);
+                }
+                assert_eq!(
+                    vm.step(|_| None).unwrap(),
+                    ScriptStepOutcome::WaitingForPnaAnimation
+                );
+                if count != 0 {
+                    assert_eq!(count, 1);
+                    assert_eq!(vm.consume_pna_events(), 1);
+                    completed = true;
+                    break;
+                }
+                assert_eq!(vm.consume_pna_events(), 0);
+            }
+            assert!(completed, "PNA clock exceeded frame budget");
+            assert_eq!(selected, [0, 1, 2, 3]);
+            assert_eq!(vm.consume_pna_events(), 0);
+            println!("OPENING_PNA_PLAY selected_frames={selected:?} normal_clock=true event_type=10 completion_injected=false renderer=false");
+            continue;
         }
         if include_pna && location.opcode == Some(0x51) {
             vm.step_pna_key(
@@ -1526,11 +1617,16 @@ fn opening_state_trace(
             0x34, 0x04, 0x04, 0x3f, 0x05, 0x51, 0x51, 0x51, 0x51, 0x05, 0x46, 0x6e,
         ]);
     }
+    if include_pna_play {
+        expected.push(0x52);
+    }
     assert_eq!(executed, expected);
     assert_eq!(
         vm.control().pc(),
         if include_next_layer {
-            if include_pna {
+            if include_pna_play {
+                668
+            } else if include_pna {
                 635
             } else if include_sound {
                 541
@@ -1555,7 +1651,12 @@ fn opening_state_trace(
         assert_eq!(layer.payload.kind, GraphicKind::Pna);
         assert!(layer.payload.enabled);
         assert_eq!(layer.payload.option, 1);
-        let ImagePayload::Pna { canvas, images } = &layer.payload.payload else {
+        let ImagePayload::Pna {
+            canvas,
+            images,
+            prepared,
+        } = &layer.payload.payload
+        else {
             panic!("wrong layer kind")
         };
         assert_eq!(*canvas, (1280, 720));
@@ -1573,7 +1674,19 @@ fn opening_state_trace(
         assert_eq!(track.unique_frames(), &[0, 1, 2, 3]);
         assert_eq!(
             track.keys().iter().map(|k| k.fraction).collect::<Vec<_>>(),
-            [0.0, 0.25, 0.5, 0.75]
+            if include_pna_play {
+                vec![0.0, 0.25, 0.5, 0.75, 1.0]
+            } else {
+                vec![0.0, 0.25, 0.5, 0.75]
+            }
+        );
+        assert_eq!(
+            prepared.as_slice(),
+            if include_pna_play {
+                &[0, 1, 2, 3][..]
+            } else {
+                &[][..]
+            }
         );
         println!(
             "OPENING_PNA decoded_images=4 initial_children=0 registered_keys=4 renderer=false"

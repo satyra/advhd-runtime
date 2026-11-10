@@ -116,6 +116,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.transition.waiting
             || self.timers.waiting.is_some()
             || self.animations.waiting.is_some()
+            || self.pna_session.waiting.is_some()
         {
             return self
                 .step_with_scene(scene, resolve_script)
@@ -170,6 +171,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.transition.waiting
             || self.timers.waiting.is_some()
             || self.animations.waiting.is_some()
+            || self.pna_session.waiting.is_some()
             || self.location().opcode != Some(0x34)
         {
             return self.step_with_graphics(scene, host, state, |_| None);

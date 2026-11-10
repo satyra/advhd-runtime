@@ -16,7 +16,9 @@ mod clear_layer;
 pub use animation_scalar::{AnimationCurve, OneShotAnimationScalar};
 mod graphics;
 mod pna_animation;
-pub use pna_animation::{PnaAnimationBank, PnaKey, PnaKeyError, PnaStepError, PnaTrack};
+pub use pna_animation::{
+    PnaAnimationBank, PnaKey, PnaKeyError, PnaPlayError, PnaStepError, PnaTrack,
+};
 mod position_animation;
 pub use position_animation::{
     PositionAnimationBank, PositionAnimationError, PositionAnimationSegment,
@@ -397,3 +399,6 @@ impl std::error::Error for VmError {
         }
     }
 }
+
+mod pna_session;
+pub use pna_session::{PnaAnimationHost, PnaPlaybackError};

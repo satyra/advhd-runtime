@@ -53,3 +53,57 @@ fn registration_matches_original_track_routine() {
     );
     assert_eq!(bank.track(&name).unwrap().keys(), before);
 }
+
+fn track_bank() -> PnaAnimationBank {
+    let mut bank = PnaAnimationBank::default();
+    for frame in 0..4 {
+        bank.register(
+            vec![1],
+            PnaKey {
+                frame,
+                fraction: frame as f32 / 4.0,
+                flag: false,
+            },
+        )
+        .unwrap();
+    }
+    bank
+}
+#[test]
+fn playback_matches_original_start_clock_frame_and_completion() {
+    let mut bank = track_bank();
+    let mut current = None;
+    let mut events = 0;
+    for line in include_str!("../../../tests/compatibility/ws2-pna-clock-evidence.txt").lines() {
+        let v: Vec<u32> = line
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let config = (v[0], v[1], v[2]);
+        if current != Some(config) {
+            bank = track_bank();
+            bank.play_once(&[1], v[0], v[1], v[2]).unwrap();
+            events = 0;
+            current = Some(config);
+            assert_eq!(bank.track(&[1]).unwrap().keys().len(), 5);
+            assert_eq!(bank.track(&[1]).unwrap().current_frame(), None);
+            assert!(!bank
+                .register(
+                    vec![1],
+                    PnaKey {
+                        frame: 8,
+                        fraction: 1.0,
+                        flag: false
+                    }
+                )
+                .unwrap());
+        }
+        events += bank.advance(v[3]).len();
+        let track = bank.track(&[1]).unwrap();
+        assert_eq!(track.current_frame(), Some(v[4] as i16), "{line}");
+        assert_eq!(track.current_key(), Some(v[5] as usize), "{line}");
+        assert_eq!(track.finished(), v[6] == 3, "{line}");
+        assert_eq!(track.elapsed(), Some(v[7]));
+        assert_eq!(events, v[8] as usize, "{line}");
+    }
+}

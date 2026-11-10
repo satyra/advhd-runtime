@@ -4,6 +4,7 @@ use crate::{NativeControlVm, NativeProgram, StepOutcome, VmError};
 
 /// Immutable-program call subset. The host owns name resolution and script versions.
 pub struct NativeScriptVm<'program, 'bytes> {
+    pub(crate) pna_session: crate::pna_session::PnaSession,
     pub(crate) named_strings: crate::NamedStrings,
     pub(crate) animations: crate::animation_session::AnimationSession,
     pub(crate) timers: crate::timer_session::TimerSession,
@@ -20,6 +21,7 @@ pub struct NativeScriptVm<'program, 'bytes> {
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     pub fn new(control: NativeControlVm<'program, 'bytes>, max_depth: usize) -> Self {
         Self {
+            pna_session: Default::default(),
             named_strings: Default::default(),
             animations: Default::default(),
             timers: Default::default(),
@@ -45,6 +47,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         &mut self,
         mut resolve: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
     ) -> Result<ScriptStepOutcome, SessionError> {
+        if self.pna_session.waiting.is_some() {
+            return Ok(ScriptStepOutcome::WaitingForPnaAnimation);
+        }
         if self.animations.waiting.is_some() {
             return Ok(ScriptStepOutcome::WaitingForAnimation);
         }
@@ -123,6 +128,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptStepOutcome {
     WaitingForAnimation,
+    WaitingForPnaAnimation,
     AnimationDispatched {
         from: usize,
         to: usize,

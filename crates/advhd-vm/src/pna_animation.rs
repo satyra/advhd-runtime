@@ -15,6 +15,7 @@ pub struct PnaKey {
 pub struct PnaTrack {
     keys: Vec<PnaKey>,
     unique_frames: Vec<i16>,
+    playback: Option<PnaPlayback>,
 }
 impl PnaTrack {
     pub fn keys(&self) -> &[PnaKey] {
@@ -38,13 +39,15 @@ impl PnaAnimationBank {
     }
     /// Native 0x4D1120 ignores out-of-order/out-of-range keys, retaining the
     /// named track. Frame indices are checked when loading, not registration.
-    /// Running-track edits and non-finite fractions are not supported yet.
+    /// Started tracks ignore further registration, including after completion.
+    /// Non-finite fractions remain unsupported.
     pub fn register(&mut self, name: Vec<u16>, key: PnaKey) -> Result<bool, PnaKeyError> {
         if !key.fraction.is_finite() {
             return Err(PnaKeyError::NonFiniteFraction);
         }
         let track = self.tracks.entry(name).or_default();
-        if !(0.0..=1.0).contains(&key.fraction)
+        if track.playback.is_some()
+            || !(0.0..=1.0).contains(&key.fraction)
             || track
                 .keys
                 .last()
@@ -79,6 +82,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.transition.waiting
             || self.timers.waiting.is_some()
             || self.animations.waiting.is_some()
+            || self.pna_session.waiting.is_some()
         {
             return self.step(|_| None).map_err(PnaStepError::Session);
         }
@@ -129,5 +133,120 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             to: i.next_pc,
             opcode: 0x51,
         }))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PnaPlayback {
+    clock: crate::TransitionClock,
+    duration: u32,
+    key_index: Option<usize>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PnaPlayError {
+    MissingAnimation,
+    EmptyAnimation,
+    UnsupportedFlags,
+    MultipleTracks,
+    UnsupportedParameters,
+    UnsupportedDeferredFrames,
+}
+impl PnaTrack {
+    pub fn current_key(&self) -> Option<usize> {
+        self.playback.as_ref()?.key_index
+    }
+    pub fn current_frame(&self) -> Option<i16> {
+        Some(self.keys[self.current_key()?].frame)
+    }
+    pub fn elapsed(&self) -> Option<u32> {
+        Some(self.playback.as_ref()?.clock.elapsed())
+    }
+    pub fn finished(&self) -> bool {
+        self.playback
+            .as_ref()
+            .is_some_and(|p| p.clock.phase() == crate::TransitionClockPhase::Finished)
+    }
+}
+impl PnaAnimationBank {
+    pub fn check_play(&self, name: &[u16]) -> Result<&[i16], PnaPlayError> {
+        let track = self
+            .tracks
+            .get(name)
+            .ok_or(PnaPlayError::MissingAnimation)?;
+        if track.keys.is_empty() {
+            return Err(PnaPlayError::EmptyAnimation);
+        }
+        if track.keys.iter().any(|k| k.flag) {
+            return Err(PnaPlayError::UnsupportedFlags);
+        }
+        if self
+            .tracks
+            .iter()
+            .any(|(n, t)| n.as_slice() != name && t.playback.is_some())
+        {
+            return Err(PnaPlayError::MultipleTracks);
+        }
+        if track.unique_frames.len() >= 15 {
+            return Err(PnaPlayError::UnsupportedDeferredFrames);
+        }
+        Ok(&track.unique_frames)
+    }
+    pub fn play_once(
+        &mut self,
+        name: &[u16],
+        duration: u32,
+        delay: u32,
+        first_tick_cap: u32,
+    ) -> Result<(), PnaPlayError> {
+        self.check_play(name)?;
+        let track = self.tracks.get_mut(name).unwrap();
+        let last = *track.keys.last().unwrap();
+        if last.fraction < 1.0 {
+            track.keys.push(PnaKey {
+                frame: last.frame,
+                fraction: 1.0,
+                flag: false,
+            });
+        }
+        track.playback = Some(PnaPlayback {
+            clock: crate::TransitionClock::new(duration, delay, first_tick_cap),
+            duration: duration.max(1),
+            key_index: None,
+        });
+        Ok(())
+    }
+    /// Advances only the verified one-shot path. Completion is emitted once;
+    /// the last selected frame remains available after completion.
+    pub fn advance(&mut self, delta: u32) -> Vec<Vec<u16>> {
+        let mut completed = Vec::new();
+        for (name, track) in &mut self.tracks {
+            let Some(play) = &mut track.playback else {
+                continue;
+            };
+            let was_finished = play.clock.phase() == crate::TransitionClockPhase::Finished;
+            play.clock.advance(delta);
+            let finished = play.clock.phase() == crate::TransitionClockPhase::Finished;
+            let index = if finished {
+                track.keys.len() - 1
+            } else {
+                // Original computes f64 elapsed/duration then rounds to f32.
+                let fraction = (f64::from(play.clock.elapsed()) / f64::from(play.duration)) as f32;
+                let index = track
+                    .keys
+                    .iter()
+                    .position(|key| key.fraction >= fraction)
+                    .unwrap_or(0);
+                if track.keys[index].fraction == fraction {
+                    index
+                } else {
+                    index.saturating_sub(1)
+                }
+            };
+            play.key_index = Some(index);
+            if finished && !was_finished {
+                completed.push(name.clone());
+            }
+        }
+        completed
     }
 }

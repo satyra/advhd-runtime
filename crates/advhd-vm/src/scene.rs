@@ -128,6 +128,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.transition.waiting
             || self.timers.waiting.is_some()
             || self.animations.waiting.is_some()
+            || self.pna_session.waiting.is_some()
         {
             return self.step(resolve);
         }

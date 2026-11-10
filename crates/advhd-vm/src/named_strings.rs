@@ -118,6 +118,7 @@ impl NativeScriptVm<'_, '_> {
             || self.transition.waiting
             || self.timers.waiting.is_some()
             || self.animations.waiting.is_some()
+            || self.pna_session.waiting.is_some()
         {
             return self.step(|_| None).map_err(NamedStringStepError::Session);
         }
