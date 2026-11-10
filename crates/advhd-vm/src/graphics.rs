@@ -38,6 +38,8 @@ pub struct StandardGraphic<P> {
     pub association_mode: u32,
     /// Native vectors at +08, +14, +20 (position/rotation/scale candidates).
     pub vectors: [[f32; 3]; 3],
+    /// Native RGBA at +38, exposed as property 6.
+    pub color: [f32; 4],
     pub payload: P,
     pub animations: crate::PositionAnimationBank,
 }
@@ -289,6 +291,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     option,
                     association_mode,
                     vectors: [[0.0; 3], [0.0; 3], [1.0; 3]],
+                    color: [1.0; 4],
                     animations: Default::default(),
                     payload,
                 },
@@ -320,7 +323,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     }
 
     /// 0x45 validates all four float-encoded destination indices first. For
-    /// properties 0..2 only three variables are written, in operand order.
+    /// properties 0..2 only three variables are written. Property 6 writes all
+    /// four. Writes follow operand order.
     fn get_graphic_vector<H: GraphicsHost, E>(
         &mut self,
         scene: &SceneState<StandardGraphic<H::Payload>, E>,
@@ -348,15 +352,16 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 .map_err(|e| GraphicsStepError::Session(SessionError::Control(e)))?;
         }
         if let Some(layer) = scene.layers.get(&name) {
-            if property > 2 {
-                return Err(GraphicsStepError::Session(
-                    SessionError::UnsupportedLayerProperty { pc: from, property },
-                ));
-            }
-            for (&destination, &value) in destinations[..3]
-                .iter()
-                .zip(&layer.payload.vectors[usize::from(property)])
-            {
+            let values: &[f32] = match property {
+                0..=2 => &layer.payload.vectors[usize::from(property)],
+                6 => &layer.payload.color,
+                _ => {
+                    return Err(GraphicsStepError::Session(
+                        SessionError::UnsupportedLayerProperty { pc: from, property },
+                    ));
+                }
+            };
+            for (&destination, &value) in destinations.iter().zip(values) {
                 self.control.numbers[destination] = value;
             }
         }
@@ -397,12 +402,15 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             }
         }
         if let Some(layer) = scene.layers.get_mut(&name) {
-            if property > 2 {
-                return Err(GraphicsStepError::Session(
-                    SessionError::UnsupportedLayerProperty { pc: from, property },
-                ));
+            match property {
+                0..=2 => layer.payload.vectors[usize::from(property)].copy_from_slice(&values[..3]),
+                6 => layer.payload.color = values,
+                _ => {
+                    return Err(GraphicsStepError::Session(
+                        SessionError::UnsupportedLayerProperty { pc: from, property },
+                    ));
+                }
             }
-            layer.payload.vectors[usize::from(property)].copy_from_slice(&values[..3]);
         }
         self.control.pc = instruction.next_pc;
         Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {

@@ -1,15 +1,16 @@
-use crate::{
-    NativeScriptVm, ScriptStepOutcome, SessionError, StepOutcome, TransitionClock,
-    TransitionClockPhase, TransitionSettings,
-};
+use crate::{NativeScriptVm, ScriptStepOutcome, SessionError, StepOutcome, TransitionSettings};
 use advhd_script::native_shake::ShakeParameters;
-/// Type 3 random translation, one cycle, no blocking registration.
+/// Type 3 random translation, finite repetitions, no blocking registration.
 /// Draw offsets are scoped to one draw; the native layer is reset afterwards.
 #[derive(Clone)]
 pub struct SceneShake {
     stage: u8,
     amplitude: [f32; 2],
-    clock: TransitionClock,
+    duration: u32,
+    first_tick_cap: Option<u32>,
+    elapsed: u32,
+    remaining_repeats: u32,
+    active: bool,
 }
 impl SceneShake {
     pub fn new(
@@ -18,26 +19,63 @@ impl SceneShake {
         duration: u32,
         first_tick_cap: u32,
     ) -> Result<Self, ShakeValueError> {
+        Self::with_repeats(stage, amplitude, duration, first_tick_cap, 0)
+    }
+
+    fn with_repeats(
+        stage: u8,
+        amplitude: [f32; 2],
+        duration: u32,
+        first_tick_cap: u32,
+        remaining_repeats: u32,
+    ) -> Result<Self, ShakeValueError> {
         if amplitude.iter().any(|v| !(0.0..2147483648.0).contains(v)) {
             return Err(ShakeValueError);
         }
         Ok(Self {
             stage,
             amplitude,
-            clock: TransitionClock::new(duration, 0, first_tick_cap),
+            duration: duration.max(1),
+            first_tick_cap: Some(first_tick_cap),
+            elapsed: 0,
+            remaining_repeats,
+            active: true,
         })
     }
     pub fn elapsed(&self) -> u32 {
-        self.clock.elapsed()
+        self.elapsed
     }
     pub fn active(&self) -> bool {
-        self.clock.phase() != TransitionClockPhase::Finished
+        self.active
     }
     /// True exactly once for native event 14, name %Quake%. No wait is released.
     pub fn advance(&mut self, delta: u32) -> bool {
-        let was = self.active();
-        self.clock.advance(delta);
-        was && !self.active()
+        if !self.active {
+            return false;
+        }
+        let delta = self
+            .first_tick_cap
+            .take()
+            .map_or(delta, |cap| delta.min(cap));
+        if delta == 0 {
+            return false;
+        }
+
+        self.elapsed = self.elapsed.wrapping_add(delta);
+        if self.remaining_repeats > 0 {
+            // 428830 wraps strictly past the endpoint. The entire update
+            // wraps even if this delta exhausts the remaining repetitions.
+            if self.elapsed > self.duration {
+                let wraps = (self.elapsed - 1) / self.duration;
+                self.elapsed -= wraps * self.duration;
+                self.remaining_repeats = self.remaining_repeats.saturating_sub(wraps);
+            }
+            return false;
+        }
+
+        self.elapsed = self.elapsed.min(self.duration);
+        self.active = self.elapsed < self.duration;
+        !self.active
     }
     /// The adapter supplies its random source. Native uses CRT rand at draw time;
     /// deterministic test samples are not claims of matching a live random seed.
@@ -92,18 +130,19 @@ impl NativeScriptVm<'_, '_> {
         let duration = p.seconds * 1000.0;
         if settings.speed != 0
             || p.kind != 3
-            || p.repeats != 0
+            || p.repeats < 0
             || p.wait_mode != 0
             || p.values[2..] != [0.0, 0.0]
             || !(0.0..2147483648.0).contains(&duration)
         {
             return Err(ShakeError::UnsupportedParameters { pc });
         }
-        let shake = SceneShake::new(
+        let shake = SceneShake::with_repeats(
             p.stage,
             [p.values[0], p.values[1]],
             duration as u32,
             settings.first_tick_cap,
+            p.repeats as u32,
         )
         .map_err(|_| ShakeError::UnsupportedParameters { pc })?;
         self.scene_shake = Some(shake);

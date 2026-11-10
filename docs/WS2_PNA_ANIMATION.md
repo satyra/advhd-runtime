@@ -1,5 +1,8 @@
 # 1.9.9.10 PNA 图层与动画
 
+round46增量：52的mode1及其不可由type0输入解除的等待已实现；mode2输入解除后轨道继续。
+原链路对照、真实ANA026F时钟与宿主事件顺序见[round46](compatibility/otohime-ws2-round46.md)。
+
 证据限定本地 AdvHD_CN.exe，SHA256 为
 `f3826cfc878aec4fee75b624fd8b04245e5bd26b915f6ca78836dfa8ae9c59b1`。
 以下区分原机器码执行观测与静态分析，不能外推全部 AdvHD 版本。

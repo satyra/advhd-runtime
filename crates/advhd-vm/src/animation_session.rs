@@ -1,6 +1,6 @@
 use crate::{
-    AnimationCurve, NativeScriptVm, PositionAnimationError, PositionAnimationSegment, SceneState,
-    ScriptStepOutcome, SessionError, StandardGraphic, StepOutcome,
+    AnimationCurve, NativeScriptVm, PositionAnimationError, SceneState, ScriptStepOutcome,
+    SessionError, StandardGraphic, StepOutcome,
 };
 use advhd_script::native_animation::{AnimationParameters, AnimationWaitParameters};
 use std::collections::VecDeque;
@@ -14,7 +14,8 @@ pub(crate) struct AnimationKey {
 
 #[derive(Default, Clone)]
 pub(crate) struct AnimationSession {
-    pub(crate) waiting: Option<AnimationKey>,
+    pub(crate) waiting: Option<Vec<AnimationKey>>,
+    same_batch_waits: Vec<AnimationKey>,
     events: VecDeque<AnimationKey>,
 }
 
@@ -39,9 +40,10 @@ pub enum AnimationError<E> {
 }
 
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
-    /// Groups 1/2, nonrepeating position/scale XY queues. A name cannot mix
-    /// targets in this subset. Empty
-    /// callback mode 0/2, flag zero, finite whole-sequence replays only.
+    /// Groups 0..2, independent alpha and position/scale XY tracks
+    /// under one name. Empty callback mode 0/2/3, flag zero, finite replays only.
+    /// Mode 3 registers a wait without ending this dispatch batch. The host
+    /// must call `end_animation_dispatch_batch` on other batch boundaries.
     /// prepare_wait represents the verified resource preparation boundary;
     /// a no-op closure is not a production implementation of native prefetch.
     pub fn step_animation<P, S, E>(
@@ -85,7 +87,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             let p = AnimationParameters::parse(instruction.operands).expect("validated 47 layout");
             let curve = AnimationCurve::try_from(p.curve)
                 .map_err(|_| AnimationError::UnsupportedParameters { pc: from })?;
-            if !matches!(p.group, 1 | 2) || p.repeat != 0 {
+            if p.group > 2 || p.repeat != 0 {
                 return Err(AnimationError::UnsupportedParameters { pc: from });
             }
             let mut values = [
@@ -118,19 +120,16 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             let layer = resolve_name(p.layer_name).map_err(AnimationError::Host)?;
             let animation = resolve_name(p.animation_name).map_err(AnimationError::Host)?;
             if let Some(layer) = scene.layers.get_mut(&layer) {
+                let (channel, displacements) = match p.group {
+                    0 => (0, &values[3..4]),
+                    1 => (1, &values[..2]),
+                    2 => (3, &values[..2]),
+                    _ => unreachable!(),
+                };
                 layer
                     .payload
                     .animations
-                    .register_vector(
-                        animation,
-                        PositionAnimationSegment {
-                            displacement: [values[0], values[1]],
-                            curve,
-                            duration: ticks[0],
-                            delay: ticks[1],
-                        },
-                        if p.group == 1 { 0 } else { 2 },
-                    )
+                    .register_channels(animation, channel, displacements, curve, ticks[0], ticks[1])
                     .map_err(|error| AnimationError::Bank { pc: from, error })?;
             }
         } else {
@@ -138,7 +137,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 AnimationWaitParameters::parse(instruction.operands).expect("validated 48 layout");
             if p.flag != 0
                 || !p.callback.is_empty()
-                || !matches!(p.wait_mode, 0 | 2)
+                || !matches!(p.wait_mode, 0 | 2 | 3)
                 || p.repeat_override < 0
             {
                 return Err(AnimationError::UnsupportedParameters { pc: from });
@@ -160,16 +159,20 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     .start(&animation, p.repeat_override as u16)
                     .map_err(|error| AnimationError::Bank { pc: from, error })?;
                 if p.wait_mode != 0 {
-                    self.animations.waiting = Some(AnimationKey {
+                    self.animations.same_batch_waits.push(AnimationKey {
                         layer: layer_name,
                         animation,
                         context: -1,
                     });
+                    let batch_end = p.wait_mode == 2;
+                    if batch_end {
+                        self.end_animation_dispatch_batch();
+                    }
                     self.control.pc = instruction.next_pc;
                     return Ok(ScriptStepOutcome::AnimationDispatched {
                         from,
                         to: instruction.next_pc,
-                        batch_end: true,
+                        batch_end,
                     });
                 }
             }
@@ -180,6 +183,20 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             to: instruction.next_pc,
             opcode: opcode.unwrap(),
         }))
+    }
+
+    /// Seal waits registered by mode 3. Call whenever the host ends a script
+    /// dispatch batch, before attempting the next batch. Mode 2 seals its own
+    /// batch; repeated calls without new registrations have no effect.
+    pub fn end_animation_dispatch_batch(&mut self) {
+        if !self.animations.same_batch_waits.is_empty() {
+            self.animations.waiting = Some(std::mem::take(&mut self.animations.same_batch_waits));
+        }
+    }
+
+    /// Whether the current batch boundary is blocked by animation waits.
+    pub fn has_pending_animation_wait(&self) -> bool {
+        self.animations.waiting.is_some()
     }
 
     /// Normal-speed frame update. Caller supplies the native event context;
@@ -194,11 +211,12 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         let mut count = 0;
         for name in &scene.order {
             let graphic = &mut scene.layers.get_mut(name).unwrap().payload;
-            for animation in
-                graphic
-                    .animations
-                    .advance_vectors(&mut graphic.vectors, delta, first_tick_cap)
-            {
+            for animation in graphic.animations.advance_layer(
+                &mut graphic.vectors,
+                &mut graphic.color[3],
+                delta,
+                first_tick_cap,
+            ) {
                 self.animations.events.push_back(AnimationKey {
                     layer: name.clone(),
                     animation,
@@ -220,8 +238,16 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         let mut count = 0;
         while let Some(event) = self.animations.events.front() {
             finish_event(&event.layer, &event.animation, event.context)?;
-            if self.animations.waiting.as_ref() == Some(event) {
-                self.animations.waiting = None;
+            let waits = self
+                .animations
+                .waiting
+                .as_mut()
+                .unwrap_or(&mut self.animations.same_batch_waits);
+            if let Some(index) = waits.iter().position(|key| key == event) {
+                waits.remove(index);
+                if waits.is_empty() {
+                    self.animations.waiting = None;
+                }
             }
             self.animations.events.pop_front();
             count += 1;
@@ -245,11 +271,11 @@ mod tests {
                 .map(|v| v.parse().unwrap())
                 .collect();
             let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
-            vm.animations.waiting = Some(AnimationKey {
+            vm.animations.waiting = Some(vec![AnimationKey {
                 layer: vec![1],
                 animation: vec![2],
                 context: -1,
-            });
+            }]);
             vm.animations.events.push_back(AnimationKey {
                 layer: vec![if v[0] == 1 { 1 } else { 3 }],
                 animation: vec![if v[1] == 1 { 2 } else { 3 }],

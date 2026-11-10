@@ -16,13 +16,18 @@ pub trait PnaAnimationHost: GraphicsHost {
     ) -> Result<u32, Self::Error>;
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PnaEvent {
+struct PnaEvent {
     layer: Vec<u16>,
     animation: Vec<u16>,
 }
+#[derive(Clone)]
+pub(crate) struct PnaWait {
+    event: PnaEvent,
+    accepts_input: bool,
+}
 #[derive(Default, Clone)]
 pub(crate) struct PnaSession {
-    pub(crate) waiting: Option<PnaEvent>,
+    pub(crate) waiting: Option<PnaWait>,
     events: VecDeque<PnaEvent>,
 }
 #[derive(Debug)]
@@ -34,7 +39,7 @@ pub enum PnaPlaybackError<E> {
     NotPlayback { pc: usize },
 }
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
-    /// Positive/eager duration, non-repeating playback, normal mode 0 or 2,
+    /// Nonnegative/eager duration, non-repeating playback, modes 0 through 2,
     /// empty callback, and keys without per-key transitions. Other branches
     /// remain explicit errors. Renderer reads the track's current_frame state.
     pub fn step_pna_playback<H: PnaAnimationHost, S>(
@@ -65,7 +70,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             .map_err(|e| PnaPlaybackError::Session(SessionError::Control(e)))?;
         let i = self.control.program.instructions[index];
         let p = PnaPlayParameters::parse(i.operands).expect("validated 52 layout");
-        if p.repeats != 0 || !matches!(p.mode, 0 | 2) || !p.callback.is_empty() {
+        if p.repeats != 0 || p.mode > 2 || !p.callback.is_empty() {
             return Err(PnaPlaybackError::Play(PnaPlayError::UnsupportedParameters));
         }
         let ticks = |value: f32| {
@@ -113,7 +118,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             )
             .map_err(PnaPlaybackError::Play)?;
             if p.mode != 0 {
-                self.pna_session.waiting = Some(PnaEvent { layer, animation });
+                self.pna_session.waiting = Some(PnaWait {
+                    event: PnaEvent { layer, animation },
+                    accepts_input: p.mode == 2,
+                });
                 self.control.pc = i.next_pc;
                 return Ok(ScriptStepOutcome::AnimationDispatched {
                     from,
@@ -155,16 +163,39 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         count
     }
     /// Original type 10 matches both names, ignoring event context. Its normal
-    /// dispatcher has no type-specific cleanup. Only matching events release wait.
+    /// dispatcher has no type-specific cleanup. As in the native dispatcher,
+    /// drain completion events before starting the next batch of script steps.
     pub fn consume_pna_events(&mut self) -> usize {
         let mut count = 0;
         while let Some(event) = self.pna_session.events.pop_front() {
-            if self.pna_session.waiting.as_ref() == Some(&event) {
+            if self
+                .pna_session
+                .waiting
+                .as_ref()
+                .is_some_and(|wait| wait.event == event)
+            {
                 self.pna_session.waiting = None;
             }
             count += 1;
         }
         count
+    }
+
+    /// Dispatches a native input event to the current PNA wait. Type 0
+    /// releases mode 2 while the animation keeps running.
+    pub fn dispatch_pna_input_event(&mut self, kind: u32) -> bool {
+        if kind == 0
+            && self
+                .pna_session
+                .waiting
+                .as_ref()
+                .is_some_and(|wait| wait.accepts_input)
+        {
+            self.pna_session.waiting = None;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -182,9 +213,12 @@ mod tests {
                 .map(|s| s.parse().unwrap())
                 .collect();
             let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 1);
-            vm.pna_session.waiting = Some(PnaEvent {
-                layer: vec![1],
-                animation: vec![2],
+            vm.pna_session.waiting = Some(PnaWait {
+                event: PnaEvent {
+                    layer: vec![1],
+                    animation: vec![2],
+                },
+                accepts_input: true,
             });
             vm.pna_session.events.push_back(PnaEvent {
                 layer: vec![if v[0] == 1 { 1 } else { 3 }],

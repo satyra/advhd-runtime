@@ -1,5 +1,9 @@
 # 候选 1.9.9.10 动画参数与通道
 
+round46增量：已对照原管理器实现group0的alpha、同名group1/2混合轨道及mode3同批等待。
+整组重播、多个完成事件与宿主封批边界见[round46](compatibility/otohime-ws2-round46.md)；
+下文早期范围记录不表示上述新路径仍未实现。
+
 依据固定样本 AdvHD_CN.exe handler 45EED0/45F3B0；仅限该候选版本。
 
 47：NUL 原始图层名、NUL 原始动画名、u16 group、u8 curve、u8 indirect_mask、

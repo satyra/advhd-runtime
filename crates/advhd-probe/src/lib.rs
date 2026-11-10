@@ -56,6 +56,12 @@ pub struct ProbeScope {
     pub extended_stop: usize,
 }
 impl ProbeScope {
+    pub fn first_thirteen_pages() -> Self {
+        Self {
+            extended_stop: 7478,
+            ..Self::first_nine_pages()
+        }
+    }
     pub fn first_nine_pages() -> Self {
         Self {
             extended_stop: 5169,
@@ -138,8 +144,33 @@ pub fn run_opening_scene_probe(
         selected_effect: Option<(u16, u8)>,
         special_resets: usize,
         next_archive: Option<PathBuf>,
+        background_archive: PathBuf,
+        character_archive: PathBuf,
         mask_archive: PathBuf,
         mask: Option<advhd_image::DecodedImage>,
+    }
+    impl Host<'_> {
+        fn external_archive(&self, id: &GraphicIdentity) -> Result<&Path, String> {
+            for path in [
+                Some(&self.background_archive),
+                Some(&self.character_archive),
+                self.next_archive.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let name: Vec<u16> = path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .collect();
+                if id.archive == name {
+                    return Ok(path);
+                }
+            }
+            Err("unconfigured graphics archive".into())
+        }
     }
     impl GraphicsHost for Host<'_> {
         type Payload = ImagePayload;
@@ -164,6 +195,30 @@ pub fn run_opening_scene_probe(
                     .to_string_lossy()
                     .encode_utf16()
                     .collect()
+            } else if p
+                .resource_name
+                .get(..2)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"bg"))
+            {
+                // Original getGraphicsArcFileName routes `bg` to Chip3.arc.
+                self.background_archive
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .collect()
+            } else if p
+                .resource_name
+                .get(..2)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"st"))
+            {
+                // Original getGraphicsArcFileName routes `st` to Chip4.arc.
+                self.character_archive
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .collect()
             } else {
                 self.archive_name.clone()
             };
@@ -183,10 +238,7 @@ pub fn run_opening_scene_probe(
         ) -> Result<Self::Payload, String> {
             let name = String::from_utf16(&id.resource).map_err(|e| e.to_string())?;
             if id.archive != self.archive_name {
-                let path = self
-                    .next_archive
-                    .as_ref()
-                    .ok_or("next archive is not configured")?;
+                let path = self.external_archive(id)?;
                 let data = streamed_resource_payload(path, &name).map_err(|e| e.to_string())?;
                 let image = Rc::new(decode_sample_png(&data).map_err(|e| e.to_string())?);
                 self.cached_images
@@ -217,10 +269,7 @@ pub fn run_opening_scene_probe(
             let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
             let companion = format!("{stem}.mos");
             if id.archive != self.archive_name {
-                let path = self
-                    .next_archive
-                    .as_ref()
-                    .ok_or("next archive is not configured")?;
+                let path = self.external_archive(id)?;
                 let mut file = File::open(path).map_err(|e| e.to_string())?;
                 let (prefix, length) = read_index_prefix(&mut file).map_err(|e| e.to_string())?;
                 let index = advhd_archive::WillV2Index::parse(&prefix, length)
@@ -561,6 +610,8 @@ pub fn run_opening_scene_probe(
             None
         },
         mask_archive: graphics_path.with_file_name("Chip1.arc"),
+        background_archive: graphics_path.with_file_name("Chip3.arc"),
+        character_archive: graphics_path.with_file_name("Chip4.arc"),
         mask: None,
     };
     let mut scene: SceneState<StandardGraphic<ImagePayload>, ()> = Default::default();
@@ -774,8 +825,18 @@ pub fn run_opening_scene_probe(
     let mut executed = vec![];
     let mut shake_draws = Vec::new();
     let mut shake_completions = 0;
+    let mut unsealed_animation_batch = false;
     for _ in 0..1000 {
         let location = vm.location();
+        if unsealed_animation_batch {
+            // The verified mode-3 interval contains only these same-batch
+            // operations and ends at mode 2. Other batch boundaries need an
+            // explicit host integration; never run past them silently.
+            assert!(
+                matches!(location.opcode, Some(0x09 | 0x45 | 0x47 | 0x48 | 0x57)),
+                "unverified animation batch boundary at {location:?}"
+            );
+        }
         if include_next_layer
             && location.pc
                 == if include_layer_order {
@@ -840,6 +901,10 @@ pub fn run_opening_scene_probe(
                     continue;
                 }
                 assert_eq!(g.vectors[1], [0.0; 3], "still-frame rotation unsupported");
+                assert_eq!(
+                    g.color, [1.0; 4],
+                    "still-frame color modulation unsupported"
+                );
                 let ImagePayload::Standard(image) = &g.payload else {
                     panic!(
                         "PNA still-frame presentation unsupported at PC {}",
@@ -983,6 +1048,9 @@ pub fn run_opening_scene_probe(
             if location.pc == 3497 {
                 assert_eq!(selected, [0, 1, 2]);
             }
+            if location.pc == 5771 {
+                assert_eq!(selected, [0, 1, 2]);
+            }
             assert!(!selected.is_empty());
             assert_eq!(vm.consume_pna_events(), 0);
             println!("OPENING_PNA_PLAY selected_frames={selected:?} normal_clock=true event_type=10 completion_injected=false renderer=false");
@@ -1075,10 +1143,20 @@ pub fn run_opening_scene_probe(
             if matches!(
                 animation_outcome,
                 ScriptStepOutcome::AnimationDispatched {
+                    batch_end: false,
+                    ..
+                }
+            ) {
+                unsealed_animation_batch = true;
+            }
+            if matches!(
+                animation_outcome,
+                ScriptStepOutcome::AnimationDispatched {
                     batch_end: true,
                     ..
                 }
             ) {
+                unsealed_animation_batch = false;
                 assert_eq!(
                     vm.step(|_| None).unwrap(),
                     ScriptStepOutcome::WaitingForAnimation
@@ -1099,14 +1177,15 @@ pub fn run_opening_scene_probe(
                         ScriptStepOutcome::WaitingForAnimation
                     );
                     if count != 0 {
-                        assert_eq!(count, 1);
                         assert_eq!(
                             vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                                 .unwrap(),
-                            1
+                            count
                         );
-                        completed = true;
-                        break;
+                        if !vm.has_pending_animation_wait() {
+                            completed = true;
+                            break;
+                        }
                     }
                     assert_eq!(
                         vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
@@ -1291,32 +1370,11 @@ pub fn run_opening_scene_probe(
                 if include_transition && !include_next_layer && location.pc == 106 {
                     break;
                 }
-                assert!(
-                    location.pc == 3
-                        || (include_next_layer && location.pc == 106)
-                        || (include_sound && location.pc == 485)
-                        || (include_layer_order && location.pc == 668)
-                        || (extended_stop > 1207
-                            && matches!(
-                                location.pc,
-                                1207 | 1548
-                                    | 1650
-                                    | 1821
-                                    | 1919
-                                    | 2329
-                                    | 2421
-                                    | 3004
-                                    | 3350
-                                    | 3530
-                                    | 3651
-                                    | 4000
-                                    | 4092
-                                    | 4234
-                                    | 4650
-                                    | 4926
-                                    | 5001
-                            ))
-                );
+                // VM accepts only verified capture mode 0. Confirm the actual
+                // decoded instruction rather than maintaining a list of story PCs.
+                let instruction = opening_instructions[&location.pc];
+                assert_eq!(instruction.opcode, 0x64);
+                assert_eq!(instruction.operands, [0]);
                 host.injected_capture = true;
                 vm.scene_captured(request.id).unwrap(); // test-only injected completion
                 executed.push(0x64);
@@ -1330,6 +1388,19 @@ pub fn run_opening_scene_probe(
             ))) => break,
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
+    }
+    if extended_stop == 7478 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert_eq!(text_state.current.as_ref().unwrap().line_id, 12);
+        assert_eq!(text_state.history.records().len(), 13);
+        assert_eq!(
+            message_calls.iter().filter(|&&c| c == "clear_page").count(),
+            12
+        );
+        assert!(vm.pending_text().is_some());
+        assert_eq!(vm.depth(), 0);
+        println!("OPENING_THIRTEEN_PAGES pc=7478 history=13 actual_script=true");
+        return true;
     }
     if extended_stop == 5169 {
         assert_eq!(vm.location().pc, extended_stop);

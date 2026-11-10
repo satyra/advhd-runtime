@@ -87,6 +87,7 @@ fn scene(enabled: bool) -> SceneState<StandardGraphic<Vec<i16>>, ()> {
                     option: 1,
                     association_mode: 0,
                     vectors: [[0.0; 3], [0.0; 3], [1.0; 3]],
+                    color: [1.0; 4],
                     payload: vec![],
                     animations: Default::default(),
                 }
@@ -95,11 +96,16 @@ fn scene(enabled: bool) -> SceneState<StandardGraphic<Vec<i16>>, ()> {
         .is_ok());
     scene
 }
-fn body(mode: u8) -> Vec<u8> {
-    let mut b = b"\x52a\0b\0".to_vec();
-    b.extend(0.24f32.to_le_bytes());
+fn playback(layer: u8, mode: u8, duration: f32) -> Vec<u8> {
+    let mut b = vec![0x52, layer, 0, b'b', 0];
+    b.extend(duration.to_le_bytes());
     b.extend([0; 6]);
     b.extend([mode, 0]);
+    b
+}
+
+fn body(mode: u8) -> Vec<u8> {
+    let mut b = playback(b'a', mode, 0.24);
     b.extend(b"\x37*\0");
     b
 }
@@ -188,14 +194,14 @@ fn real_clock_completion_must_be_consumed_and_cannot_be_bypassed() {
 }
 #[test]
 fn disabled_layer_does_not_advance_and_unsupported_mode_keeps_pc() {
-    for mode in [1, 2] {
+    for mode in [1, 2, 3] {
         let bytes = body(mode);
         let p = NativeProgram::decode(&bytes, 10).unwrap();
         let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
         let mut scene = scene(false);
         let mut host = Host::default();
         let result = vm.step_pna_playback(&mut scene, &mut host, LIMITS, 16);
-        if mode == 1 {
+        if mode == 3 {
             assert!(result.is_err());
             assert_eq!(vm.control().pc(), 0);
             assert_eq!(host.prepares, 0);
@@ -209,4 +215,74 @@ fn disabled_layer_does_not_advance_and_unsupported_mode_keeps_pc() {
             );
         }
     }
+}
+
+#[test]
+fn pna_modes_distinguish_input_events_from_clock_completion() {
+    for (mode, accepts_input) in [(1, false), (2, true)] {
+        let mut bytes = playback(b'a', mode, f32::from_bits(0x3e2e147b));
+        let next_pc = bytes.len();
+        bytes.extend(b"\x37*\0");
+        let p = NativeProgram::decode(&bytes, 10).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+        let mut scene = scene(true);
+        let mut host = Host::default();
+        assert_eq!(
+            vm.step_pna_playback(&mut scene, &mut host, LIMITS, 16)
+                .unwrap(),
+            ScriptStepOutcome::AnimationDispatched {
+                from: 0,
+                to: next_pc,
+                batch_end: true,
+            },
+        );
+        assert_eq!(host.prepares, 1);
+        assert_eq!(vm.advance_pna_animations(&mut scene, 16), 0);
+        assert!(!vm.dispatch_pna_input_event(1));
+        assert_eq!(vm.dispatch_pna_input_event(0), accepts_input);
+        assert!(!vm.dispatch_pna_input_event(0));
+        if !accepts_input {
+            assert_eq!(
+                vm.step(|_| None).unwrap(),
+                ScriptStepOutcome::WaitingForPnaAnimation
+            );
+        }
+        assert_eq!(vm.advance_pna_animations(&mut scene, 153), 0);
+        assert_eq!(vm.advance_pna_animations(&mut scene, 1), 1);
+        assert_eq!(vm.consume_pna_events(), 1);
+        assert!(!vm.dispatch_pna_input_event(0));
+        vm.step_with_scene(&mut scene, |_| None).unwrap();
+        assert!(scene.layer_order().is_empty());
+    }
+}
+
+#[test]
+fn previous_track_completion_does_not_release_another_track_wait() {
+    let mut bytes = playback(b'a', 2, 0.24);
+    bytes.extend(playback(b'c', 1, 0.24));
+    bytes.extend(b"\x37*\0");
+    let p = NativeProgram::decode(&bytes, 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+    let mut scene = scene(true);
+    assert!(scene
+        .insert_layer(vec![u16::from(b'c')], scene.layer(&[97]).unwrap().clone())
+        .is_ok());
+    let mut host = Host::default();
+    vm.step_pna_playback(&mut scene, &mut host, LIMITS, 16)
+        .unwrap();
+    assert_eq!(vm.advance_pna_animations(&mut scene, 16), 0);
+    assert!(vm.dispatch_pna_input_event(0));
+    vm.step_pna_playback(&mut scene, &mut host, LIMITS, 16)
+        .unwrap();
+    assert_eq!(vm.advance_pna_animations(&mut scene, 16), 0);
+    assert_eq!(vm.advance_pna_animations(&mut scene, 208), 1);
+    assert_eq!(vm.consume_pna_events(), 1);
+    assert_eq!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::WaitingForPnaAnimation
+    );
+    assert_eq!(vm.advance_pna_animations(&mut scene, 16), 1);
+    assert_eq!(vm.consume_pna_events(), 1);
+    vm.step_with_scene(&mut scene, |_| None).unwrap();
+    assert!(scene.layer_order().is_empty());
 }

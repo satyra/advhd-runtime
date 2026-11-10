@@ -1,4 +1,15 @@
 use advhd_vm::*;
+
+fn shake_code(repeats: i16, duration: f32, mode: u8) -> Vec<u8> {
+    let mut code = vec![0x67, 3, 2];
+    code.extend(repeats.to_le_bytes());
+    for f in [duration, 20., 20., 0., 0.] {
+        code.extend(f.to_le_bytes());
+    }
+    code.push(mode);
+    code
+}
+
 #[test]
 fn native_clock_and_single_completion() {
     let mut shake = None;
@@ -40,19 +51,15 @@ fn original_random_draw_offsets_and_rng_consumption() {
 }
 #[test]
 fn nonblocking_dispatch_rejects_unknown_modes_atomically() {
-    for mode in [0, 1] {
-        let mut code = vec![0x67, 3, 2, 0, 0];
-        for f in [0.3f32, 20., 20., 0., 0.] {
-            code.extend(f.to_le_bytes());
-        }
-        code.push(mode);
+    for (repeats, mode) in [(0, 0), (0, 1), (-1, 0)] {
+        let code = shake_code(repeats, 0.3, mode);
         let p = NativeProgram::decode(&code, 10).unwrap();
         let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 8);
         let result = vm.step_scene_shake(TransitionSettings {
             speed: 0,
             first_tick_cap: 16,
         });
-        if mode == 0 {
+        if repeats >= 0 && mode == 0 {
             assert!(result.is_ok());
             assert_eq!(vm.control().pc(), 26);
             assert!(vm.scene_shake().unwrap().active());
@@ -60,6 +67,111 @@ fn nonblocking_dispatch_rejects_unknown_modes_atomically() {
             assert!(result.is_err());
             assert_eq!(vm.control().pc(), 0);
             assert!(vm.scene_shake().is_none());
+        }
+    }
+}
+
+#[test]
+fn native_repeat_clock_preserves_boundary_draw_and_completes_once() {
+    // Original 463FF0 -> 515AF0 / 428830, followed through completion.
+    // Each row contains delta, elapsed, running, and event-14 emission.
+    for (repeats, duration, cap, frames) in [
+        (
+            1,
+            0.3,
+            16,
+            &[
+                (16, 16, true, false),
+                (283, 299, true, false),
+                (1, 300, true, false),
+                (0, 300, true, false),
+                (1, 1, true, false),
+                (298, 299, true, false),
+                (1, 300, false, true),
+                (1000, 300, false, false),
+            ][..],
+        ),
+        (
+            1,
+            0.3,
+            16,
+            &[
+                (16, 16, true, false),
+                (584, 300, true, false),
+                (0, 300, true, false),
+                (1, 300, false, true),
+            ][..],
+        ),
+        (
+            1,
+            0.3,
+            16,
+            &[
+                (16, 16, true, false),
+                (985, 101, true, false),
+                (299, 300, false, true),
+            ][..],
+        ),
+        (
+            2,
+            0.3,
+            16,
+            &[
+                (16, 16, true, false),
+                (584, 300, true, false),
+                (1, 1, true, false),
+                (299, 300, false, true),
+            ][..],
+        ),
+        (
+            1,
+            0.0,
+            0,
+            &[
+                (1, 0, true, false),
+                (1, 1, true, false),
+                (1, 1, true, false),
+                (0, 1, true, false),
+                (1, 1, false, true),
+            ][..],
+        ),
+        (
+            i16::MAX,
+            0.0,
+            16,
+            &[
+                (0, 0, true, false),
+                (32768, 1, true, false),
+                (0, 1, true, false),
+                (1, 1, false, true),
+            ][..],
+        ),
+    ] {
+        let code = shake_code(repeats, duration, 0);
+        let program = NativeProgram::decode(&code, 10).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 8);
+        assert_eq!(
+            vm.step_scene_shake(TransitionSettings {
+                speed: 0,
+                first_tick_cap: cap
+            })
+            .unwrap(),
+            ScriptStepOutcome::Control(StepOutcome::Advanced {
+                from: 0,
+                to: 26,
+                opcode: 0x67
+            }),
+        );
+        for &(delta, elapsed, running, event) in frames {
+            assert_eq!(vm.advance_scene_shake(delta), event);
+            let shake = vm.scene_shake().unwrap();
+            assert_eq!(shake.elapsed(), elapsed);
+            assert_eq!(shake.active(), running);
+            let mut random = [0, 19].into_iter();
+            assert_eq!(
+                shake.draw_offset(2, || random.next().unwrap()),
+                running.then_some([-10.0, 9.0])
+            );
         }
     }
 }

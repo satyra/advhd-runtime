@@ -1,5 +1,8 @@
 # WS2 0x67 场景震动：类型3、单次非阻塞子集
 
+round46增量：已扩展普通速度type3/mode0的非负有限重复，严格端点回卷和单次最终事件
+通过原函数83帧对照；见[round46](compatibility/otohime-ws2-round46.md)。下文保留最初单次子集的调查记录。
+
 证据版本：AdvHD_CN.exe 1.9.9.10，SHA-256
 `f3826cfc878aec4fee75b624fd8b04245e5bd26b915f6ca78836dfa8ae9c59b1`。
 

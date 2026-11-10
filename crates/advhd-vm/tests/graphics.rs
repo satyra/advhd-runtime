@@ -88,6 +88,7 @@ fn reuse_preserves_payload_enabled_association_and_events_replacement_keeps_slot
                     option: 0,
                     association_mode: 0,
                     vectors: [[0.0; 3], [0.0; 3], [1.0; 3]],
+                    color: [1.0; 4],
                     payload: Resource(98, host.dropped.clone())
                 }
             }
@@ -139,6 +140,7 @@ fn replacement_preserves_association_and_failed_prepare_keeps_old_state() {
                     option: 7,
                     association_mode: 19,
                     vectors: [[0.0; 3], [0.0; 3], [1.0; 3]],
+                    color: [1.0; 4],
                     payload: Resource(99, host.dropped.clone())
                 }
             }
@@ -358,6 +360,7 @@ fn read_vectors_match_native_bits_and_ordered_alias_writes() {
                         option: 0,
                         association_mode: 0,
                         vectors,
+                        color: [1.0; 4],
                         payload: Resource(0, host.dropped.clone()),
                     }
                 }
@@ -378,6 +381,56 @@ fn read_vectors_match_native_bits_and_ordered_alias_writes() {
         assert_eq!(host.loads, 0);
         assert!(!scene.take_dirty()); // no layer mutation; native global redraw flag is separate
     }
+}
+
+#[test]
+fn color_property_copies_four_values_and_reads_destinations_in_order() {
+    let mut bytes = b"\x33a\0one.png\0\x01\x01\x46a\0\x06\x00\xf0".to_vec();
+    for index in [0.0f32, 1.0, 2.0, 3.0] {
+        bytes.extend_from_slice(&index.to_le_bytes());
+    }
+    bytes.extend_from_slice(b"\x45a\0\x06\x00");
+    for index in [4.0f32, 5.0, 5.0, 6.0] {
+        bytes.extend_from_slice(&index.to_le_bytes());
+    }
+    bytes.extend_from_slice(b"\x33a\0one.png\0\x01\x01\x33a\0two.png\0\x01\x01");
+    let program = NativeProgram::decode(&bytes, 10).unwrap();
+    let mut numbers = vec![0.0; 7];
+    let color = [0.25f32, 0.5, -0.0, 0.75];
+    numbers[..4].copy_from_slice(&color);
+    let mut vm = NativeScriptVm::new(
+        NativeControlVm::with_numbers(&program, vec![], numbers, 0).unwrap(),
+        2,
+    );
+    let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+    let mut host = Host::default();
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    assert_eq!(scene.layer(&wide(b"a")).unwrap().payload.color, [1.0; 4]);
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    let graphic = &scene.layer(&wide(b"a")).unwrap().payload;
+    assert_eq!(graphic.color.map(f32::to_bits), color.map(f32::to_bits));
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    assert_eq!(vm.control().numbers()[4], color[0]);
+    assert_eq!(vm.control().numbers()[5].to_bits(), color[2].to_bits());
+    assert_eq!(vm.control().numbers()[6], color[3]);
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    assert_eq!(
+        scene
+            .layer(&wide(b"a"))
+            .unwrap()
+            .payload
+            .color
+            .map(f32::to_bits),
+        color.map(f32::to_bits)
+    );
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    let graphic = &scene.layer(&wide(b"a")).unwrap().payload;
+    assert_eq!(graphic.color, [1.0; 4]);
 }
 
 #[test]

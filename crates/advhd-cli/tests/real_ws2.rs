@@ -981,6 +981,52 @@ fn real_opening_third_page_with_scene() {
 
 #[test]
 #[ignore = "requires legally supplied original game archives"]
+fn real_opening_thirteen_pages_with_scene() {
+    let mut pages = Vec::new();
+    let mut frames = Vec::new();
+    assert!(advhd_probe::run_opening_scene_probe(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::first_thirteen_pages(),
+        |text, wait, can_continue, frame| {
+            assert_eq!((frame.width, frame.height), (1280, 720));
+            assert!(frame.argb.iter().any(|p| *p as u32 != 0xff000000));
+            frames.push(frame.argb.iter().fold(0xcbf29ce484222325u64, |h, p| {
+                (h ^ u64::from(*p as u32)).wrapping_mul(0x100000001b3)
+            }));
+            pages.push((text.line_id, wait.next_pc));
+            can_continue
+        }
+    ));
+    assert_eq!(
+        pages,
+        [
+            (0, 2278),
+            (1, 2323),
+            (2, 3301),
+            (3, 3884),
+            (4, 3951),
+            (5, 4569),
+            (6, 4644),
+            (7, 5080),
+            (8, 5169),
+            (9, 7281),
+            (10, 7326),
+            (11, 7389),
+            (12, 7478)
+        ]
+    );
+    assert_ne!(
+        frames[8], frames[9],
+        "new background and character scene must replace the CG"
+    );
+    assert!(
+        frames[9..].windows(2).all(|pair| pair[0] == pair[1]),
+        "this still-frame probe does not advance the 30-second animations during text input"
+    );
+}
+
+#[test]
+#[ignore = "requires legally supplied original game archives"]
 fn real_opening_nine_pages_with_scene() {
     let mut pages = Vec::new();
     assert!(advhd_probe::run_opening_scene_probe(

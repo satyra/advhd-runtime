@@ -1,6 +1,6 @@
 # Android 场景与字幕调试入口
 
-这是开发验证 APK，限定当前研究样本的开场至第九句；不是游戏管理器或通用播放器。
+这是开发验证 APK，限定当前研究样本的开场至第十三句；不是游戏管理器或通用播放器。
 Android/Kotlin 只负责静态帧呈现、文字布局与触摸，Rust 工作线程运行同一 advhd-vm。
 `advhd-probe` 从现有 real_ws2 回归中机械抽取，保留真实资源解析、实际调用脚本和断言；
 CPU 场景/音频及注入的窗口/捕获事件仍是明确的测试夹具。
@@ -12,7 +12,9 @@ CPU 场景/音频及注入的窗口/捕获事件仍是明确的测试夹具。
 TextView完成整页显示；用户点击字幕区后，JNI仅传递该ID，Rust完成页清理及等待解除，
 执行15@2278、14@2281 → 第二句PC2323。第二次点击后执行消息窗口关闭、清层、遮罩加载、转场控制器、资源切换与缩放动画，
 到达第三句PC3301。继续点击经过新的PNA脚本调用和等待、清层、CG切换及位置动画，
-依次到达PC3884、3951、4569、4644、5080、5169；第九句为当前调试范围终点。
+依次到达PC3884、3951、4569、4644、5080、5169。
+继续经过alpha/位置/缩放动画、PNA mode1、有限循环震动及双图层等待，切换为Chip3背景和Chip4立绘，
+到达PC7281、7326、7389、7478；第十三句为当前调试范围终点。
 宿主检查 getClickVoice=true 的无匹配语音路径，不清除无关SE、BGM或已分离的SE淡出声部。
 
 当前无打字机效果、原版字体/字距还原、逐帧转场/PNA演出、设备音频、SAF游戏目录选择或完整Lua UI。
@@ -42,8 +44,8 @@ Gradle8.7、AGP8.5.2、Kotlin1.9.24、Android SDK35。此调试构建显式压�
 
 ## 本地资源与运行
 
-应用包名 `org.advhd.probe`。将合法取得的当前样本原始七个包复制到应用外部私有目录
-`/sdcard/Android/data/org.advhd.probe/files/game/`：AdvHD.cmv、Chip1.arc、Chip2.arc、Chip7.arc、Rio.arc、Bgm.arc、Se.arc。
+应用包名 `org.advhd.probe`。将合法取得的当前样本原始九个包复制到应用外部私有目录
+`/sdcard/Android/data/org.advhd.probe/files/game/`：AdvHD.cmv、Chip1.arc、Chip2.arc、Chip3.arc、Chip4.arc、Chip7.arc、Rio.arc、Bgm.arc、Se.arc。
 调试阶段可以通过adb install和adb push部署；应用不请求外部存储全盘权限。
 APK不包含任何原版游戏资源，仓库也不保存这些资源。
 
@@ -51,7 +53,7 @@ APK不包含任何原版游戏资源，仓库也不保存这些资源。
 不解除新等待。关闭Activity发送Cancel，旧会话的接收通道被丢弃；再次启动重新从入口运行。
 不宣称当前具有后台存档恢复、进程重建恢复或正式Surface生命周期处理。
 
-2026-11-10在LDPlayer 9的Android环境中实际显示首句背景，八次点击推进到第九句并多次切换CG。
+2026-11-10在LDPlayer 9的Android环境中实际显示首句背景，十二次点击推进到第十三句，切换CG及独立背景/立绘。
 该模拟器报告x86_64和ARM64兼容ABI；执行的是APK中的ARM64库，通过其ARM翻译支持运行。
 这不是物理ARM64设备验证，不据此宣称真机性能或整部游戏兼容。
 
@@ -68,7 +70,7 @@ ADB设备为`emulator-5572`，其ro.serialno与按实例名查询结果一致。
 Neko使用的实例不可复用，不执行quitall、kill-server或其他影响全部实例的操作。
 项目持久规则位于`.cursor/rules/android-emulator-isolation.mdc`。
 
-round45 APK已在上述AdvHD独立实例验证背景显示、八次点击到第九句及CG切换。
+round46 APK已在上述AdvHD独立实例验证背景、立绘显示及十二次点击到第十三句。
 
 
 ## 静态帧边界（round44）
@@ -78,9 +80,11 @@ round45 APK已在上述AdvHD独立实例验证背景显示、八次点击到第�
 JNI 将与文本事件配对的整帧 ARGB 交给 Bitmap/ImageView，保持纵横比。
 1280×720 是当前样本夹具的逻辑画布，非 Android 屏幕尺寸；生产宿主仍需从游戏配置提供。
 当前是文本等待点静态帧，不展示中间动画；最近邻采样、颜色管理及原版 UI 排版尚未还原。
+round46图层RGBA进入核心状态，但此静态渲染器仅接受全1颜色；文本等待中的30秒非阻塞动画尚不逐帧显示。
 这条实现不引入 Windows 宿主，也不让 VM 依赖 Bitmap 或 Android API。
 
 Chip1.arc 用于原 Lua 实际路由的 efmsk_ 遮罩。round45检查Chip7中354张PNG后，
 样本适配器接受无尾部，或1至7个零将总长度补齐到8字节；不接受其他尾部，通用严格PNG解析器不放宽。
 图层变换证据见[round44](../../docs/compatibility/otohime-ws2-round44.md)，
 九句推进、前瞻与尾部调查见[round45](../../docs/compatibility/otohime-ws2-round45.md)。
+十三句推进、背景/立绘与复合等待见[round46](../../docs/compatibility/otohime-ws2-round46.md)。
