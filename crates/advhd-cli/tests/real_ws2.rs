@@ -780,43 +780,55 @@ fn decode_real_opening_graphics_resource() {
 #[test]
 #[ignore = "requires explicit script, Lua-resolved graphics, and call archives; CPU-only graphics host"]
 fn execute_real_opening_standard_layer() {
-    opening_state_trace(false, false, false, false, false, false);
+    opening_state_trace(false, false, false, false, false, false, 0);
 }
 
 #[test]
 #[ignore = "real scripts and pixels, explicit prepared-state host fixture; no renderer or native prefetch"]
 fn execute_real_opening_through_transition_and_timer() {
-    opening_state_trace(true, false, false, false, false, false);
+    opening_state_trace(true, false, false, false, false, false, 0);
 }
 
 #[test]
 #[ignore = "requires Lua-resolved next graphics archive; prepared-state fixture without rendering"]
 fn execute_real_opening_next_layer() {
-    opening_state_trace(true, true, false, false, false, false);
+    opening_state_trace(true, true, false, false, false, false, 0);
 }
 
 #[test]
 #[ignore = "requires original Bgm archive; PCM state fixture, no audio device"]
 fn execute_real_opening_first_bgm() {
-    opening_state_trace(true, true, true, false, false, false);
+    opening_state_trace(true, true, true, false, false, false, 0);
 }
 
 #[test]
 #[ignore = "requires original Se archive; nonvoice no-duck context and PCM state fixture"]
 fn execute_real_opening_first_sound() {
-    opening_state_trace(true, true, true, true, false, false);
+    opening_state_trace(true, true, true, true, false, false, 0);
 }
 
 #[test]
 #[ignore = "requires original scripts, graphics and audio archives"]
 fn execute_real_opening_first_pna_layer() {
-    opening_state_trace(true, true, true, true, true, false);
+    opening_state_trace(true, true, true, true, true, false, 0);
 }
 
 #[test]
 #[ignore = "requires original scripts, graphics and audio archives"]
 fn execute_real_opening_pna_playback_and_wait() {
-    opening_state_trace(true, true, true, true, true, true);
+    opening_state_trace(true, true, true, true, true, true, 0);
+}
+
+#[test]
+#[ignore = "requires original archives; CPU scene state, not rendered frames"]
+fn real_opening_two_layers_ordered() {
+    opening_state_trace(true, true, true, true, true, true, 791);
+}
+
+#[test]
+#[ignore = "requires original archives; CPU scene and audio decoding only"]
+fn real_opening_layer_quake_and_timer() {
+    opening_state_trace(true, true, true, true, true, true, 1187);
 }
 
 fn opening_state_trace(
@@ -826,7 +838,9 @@ fn opening_state_trace(
     include_sound: bool,
     include_pna: bool,
     include_pna_play: bool,
+    extended_stop: usize,
 ) {
+    let include_layer_order = extended_stop != 0;
     use advhd_script::native_graphics::GraphicsLoadParameters;
     use advhd_vm::*;
     use std::rc::Rc;
@@ -1076,11 +1090,11 @@ fn opening_state_trace(
         }
         fn effect_available(&self, index: u16) -> bool {
             // Live scene table and constructor (EDI = scene + 0x24) agree:
-            // 0 -> 5160C0, 38 -> 51CDB0. Controller state only, no pixels.
-            matches!(index, 0 | 38)
+            // 0 -> 5160C0, 22 -> 5196F0, 38 -> 51CDB0. Controller state only, no pixels.
+            matches!(index, 0 | 22 | 38)
         }
         fn select_transition(&mut self, index: u16, style: u8) -> Result<(), String> {
-            if !matches!((index, style), (0 | 38, 0)) {
+            if !matches!((index, style), (0 | 22 | 38, 0)) {
                 return Err("unverified fixture effect/style".into());
             }
             self.selected_effect = Some((index, style));
@@ -1246,7 +1260,9 @@ fn opening_state_trace(
         let location = vm.location();
         if include_next_layer
             && location.pc
-                == if include_pna_play {
+                == if include_layer_order {
+                    extended_stop
+                } else if include_pna_play {
                     668
                 } else if include_pna {
                     635
@@ -1259,6 +1275,19 @@ fn opening_state_trace(
                 }
         {
             break;
+        }
+        if location.opcode == Some(0x3f) {
+            vm.step_layer_order(
+                &mut scene,
+                |bytes| host.decode_layer_name(bytes),
+                StringLimits {
+                    max_expansions: 128,
+                    max_units: 32768,
+                },
+            )
+            .unwrap();
+            executed.push(0x3f);
+            continue;
         }
         if include_pna_play && location.opcode == Some(0x52) {
             vm.step_pna_playback(
@@ -1383,20 +1412,27 @@ fn opening_state_trace(
             continue;
         }
         if include_next_layer && matches!(location.opcode, Some(0x47 | 0x48 | 0x57)) {
-            vm.step_animation(
-                &mut scene,
-                |name| {
-                    if name.is_ascii() {
-                        Ok(name.iter().map(|&b| u16::from(b)).collect())
-                    } else {
-                        Err("fixture only supports observed ASCII names".to_string())
-                    }
-                },
-                || host.prepare_transition_resources(),
-            )
-            .unwrap();
+            let animation_outcome = vm
+                .step_animation(
+                    &mut scene,
+                    |name| {
+                        if name.is_ascii() {
+                            Ok(name.iter().map(|&b| u16::from(b)).collect())
+                        } else {
+                            Err("fixture only supports observed ASCII names".to_string())
+                        }
+                    },
+                    || host.prepare_transition_resources(),
+                )
+                .unwrap();
             executed.push(location.opcode.unwrap());
-            if location.opcode == Some(0x48) {
+            if matches!(
+                animation_outcome,
+                ScriptStepOutcome::AnimationDispatched {
+                    batch_end: true,
+                    ..
+                }
+            ) {
                 assert_eq!(
                     vm.step(|_| None).unwrap(),
                     ScriptStepOutcome::WaitingForAnimation
@@ -1442,6 +1478,7 @@ fn opening_state_trace(
                 .iter()
                 .map(|name| scene.layer(name).unwrap().payload.identity.clone())
                 .collect();
+            let previous_resets = host.special_resets;
             let settings = TransitionSettings {
                 speed: 0,
                 first_tick_cap: 16,
@@ -1481,9 +1518,12 @@ fn opening_state_trace(
                 ScriptStepOutcome::WaitingForTransition
             );
             assert!(vm.consume_transition_completion(&mut host, true));
-            assert_eq!(host.selected_effect, Some((0, 0)));
+            assert_eq!(
+                host.selected_effect,
+                Some((if location.pc == 67 { 0 } else { 22 }, 0))
+            );
             assert!(host.injected_capture); // normal completion does not clear capture
-            assert_eq!(host.special_resets, 1);
+            assert_eq!(host.special_resets, previous_resets + 1);
             executed.push(0x65);
             continue;
         }
@@ -1501,8 +1541,13 @@ fn opening_state_trace(
                     vm.step(|_| None).unwrap(),
                     ScriptStepOutcome::WaitingForTimer
                 );
+                for _ in 0..31 {
+                    vm.advance_animations(&mut scene, 16, 16, -1);
+                }
+                vm.advance_animations(&mut scene, 3, 16, -1);
                 assert_eq!(vm.advance_timers(499), 0);
                 assert_eq!(vm.consume_timer_events(), 0);
+                vm.advance_animations(&mut scene, 1, 16, -1);
                 assert_eq!(vm.advance_timers(1), 1);
                 assert_eq!(
                     vm.step(|_| None).unwrap(),
@@ -1548,6 +1593,7 @@ fn opening_state_trace(
                     location.pc == 3
                         || (include_next_layer && location.pc == 106)
                         || (include_sound && location.pc == 485)
+                        || (include_layer_order && location.pc == 668)
                 );
                 host.injected_capture = true;
                 vm.scene_captured(request.id).unwrap(); // test-only injected completion
@@ -1601,16 +1647,23 @@ fn opening_state_trace(
             "st02_ANIME".encode_utf16().collect::<Vec<_>>()
         );
         let sound = audio.sounds.values_mut().next().unwrap();
-        assert_eq!(sound.voice.clip().frames(), 10848);
+        let sound_frames = sound.voice.clip().frames();
+        assert_eq!(
+            sound_frames,
+            if extended_stop <= 791 { 10848 } else { 51467 }
+        );
         assert_eq!(sound.voice.position_frames(), 0);
-        let mut output = vec![0; 10848 * 2 + 2];
-        assert_eq!(sound.voice.read_into(&mut output).unwrap(), 10848 * 2);
+        let mut output = vec![0; sound_frames * 2 + 2];
+        assert_eq!(
+            sound.voice.read_into(&mut output).unwrap(),
+            sound_frames * 2
+        );
         assert!(output.iter().any(|&v| v != 0));
         assert!(sound.voice.finished());
         assert!(sound.associated_name.is_empty());
         assert_eq!((sound.associated_context, sound.associated_value), (0, 0.0));
         assert!(!audio.voice.as_ref().unwrap().2.finished());
-        println!("OPENING_SOUND resource=original pcm_frames=10848 separate_bgm_retained=true offline_pull=true device_output=false completion_injected=false");
+        println!("OPENING_SOUND resource=original pcm_frames={sound_frames} separate_bgm_retained=true offline_pull=true device_output=false completion_injected=false");
     }
     if include_pna {
         expected.extend([
@@ -1620,11 +1673,23 @@ fn opening_state_trace(
     if include_pna_play {
         expected.push(0x52);
     }
+    if include_layer_order {
+        expected.extend([
+            0x64, 0x37, 0x33, 0x04, 0x3f, 0x05, 0x46, 0x33, 0x04, 0x3f, 0x05, 0x46,
+        ]);
+    }
+    if extended_stop > 791 {
+        expected.extend([
+            0x65, 0x28, 0x45, 0x47, 0x47, 0x47, 0x47, 0x47, 0x47, 0x48, 0x11, 0x12,
+        ]);
+    }
     assert_eq!(executed, expected);
     assert_eq!(
         vm.control().pc(),
         if include_next_layer {
-            if include_pna_play {
+            if include_layer_order {
+                extended_stop
+            } else if include_pna_play {
                 668
             } else if include_pna {
                 635
@@ -1642,7 +1707,29 @@ fn opening_state_trace(
         }
     );
     assert_eq!(vm.depth(), 0);
-    if include_pna {
+    if include_layer_order {
+        assert_eq!(
+            scene.layer_order(),
+            [
+                "st09".encode_utf16().collect::<Vec<_>>(),
+                "st10".encode_utf16().collect()
+            ]
+        );
+        for name in scene.layer_order() {
+            let graphic = &scene.layer(name).unwrap().payload;
+            assert_eq!(graphic.kind, GraphicKind::Standard);
+            assert_eq!(graphic.payload.size(), (1280, 720));
+            if extended_stop <= 791 || name == &"st09".encode_utf16().collect::<Vec<_>>() {
+                assert_eq!(graphic.vectors[0], [0.0; 3]);
+            } else {
+                assert!(graphic.vectors[0].iter().all(|v| v.is_finite()));
+                assert!(graphic
+                    .animations
+                    .contains(&"ST_QUAKE".encode_utf16().collect::<Vec<_>>()));
+                assert_ne!(graphic.vectors[0], [0.0; 3]);
+            }
+        }
+    } else if include_pna {
         assert_eq!(
             scene.layer_order(),
             &["st02".encode_utf16().collect::<Vec<_>>()]

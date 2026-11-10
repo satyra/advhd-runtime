@@ -8,6 +8,7 @@ pub mod native_animation;
 pub mod native_audio;
 pub mod native_effects;
 pub mod native_graphics;
+pub mod native_layer_order;
 pub mod native_pna;
 pub mod native_timers;
 pub use envelope::{Footer8Envelope, MissingFooter};

@@ -402,3 +402,6 @@ impl std::error::Error for VmError {
 
 mod pna_session;
 pub use pna_session::{PnaAnimationHost, PnaPlaybackError};
+
+mod layer_order;
+pub use layer_order::LayerOrderError;

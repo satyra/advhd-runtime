@@ -1,0 +1,8 @@
+c,a,b||c,a,b|0
+c,a,b|a|a,c,b|0
+c,a,b|b,a|b,a,c|0
+st09,st10|st09,st10|st09,st10|0
+a,ba,ab,z|a,b,a|ba,ab,a,z|0
+x,a,b|missing|x,a,b|0
+a|a|a|0
+ST09,st09blink,xxst09yy,st09|st09|xxst09yy,st09blink,st09,ST09|0
