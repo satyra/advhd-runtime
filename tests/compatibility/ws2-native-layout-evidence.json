@@ -1,0 +1,745 @@
+{
+  "exe_sha256": "f3826cfc878aec4fee75b624fd8b04245e5bd26b915f6ca78836dfa8ae9c59b1",
+  "examples": {
+    "04": {
+      "archive": "Rio.arc",
+      "entry": 0,
+      "pc": 0,
+      "next_pc": 13,
+      "next_opcode": "51",
+      "length": 138,
+      "raw_sha256": "ed11080fa763da14e0f29a701a0e78046a1e290006f301a8cbf0bd1b0bd9ef41",
+      "decoded_sha256": "dd82882d975f383675bbbda16e988d14157bcee338447d35eb3e93113c11801d"
+    },
+    "51": {
+      "archive": "Rio.arc",
+      "entry": 0,
+      "pc": 13,
+      "next_pc": 54,
+      "next_opcode": "51",
+      "length": 138,
+      "raw_sha256": "ed11080fa763da14e0f29a701a0e78046a1e290006f301a8cbf0bd1b0bd9ef41",
+      "decoded_sha256": "dd82882d975f383675bbbda16e988d14157bcee338447d35eb3e93113c11801d"
+    },
+    "05": {
+      "archive": "Rio.arc",
+      "entry": 0,
+      "pc": 136,
+      "next_pc": 137,
+      "next_opcode": "FF",
+      "length": 138,
+      "raw_sha256": "ed11080fa763da14e0f29a701a0e78046a1e290006f301a8cbf0bd1b0bd9ef41",
+      "decoded_sha256": "dd82882d975f383675bbbda16e988d14157bcee338447d35eb3e93113c11801d"
+    },
+    "FF": {
+      "archive": "Rio.arc",
+      "entry": 0,
+      "pc": 137,
+      "next_pc": 138,
+      "next_opcode": null,
+      "length": 138,
+      "raw_sha256": "ed11080fa763da14e0f29a701a0e78046a1e290006f301a8cbf0bd1b0bd9ef41",
+      "decoded_sha256": "dd82882d975f383675bbbda16e988d14157bcee338447d35eb3e93113c11801d"
+    },
+    "38": {
+      "archive": "Rio.arc",
+      "entry": 71,
+      "pc": 0,
+      "next_pc": 19,
+      "next_opcode": "53",
+      "length": 102,
+      "raw_sha256": "fdfc5ea9350010065be95aa880b54c8a4881c2489bf7abdf3cf622204c1020cd",
+      "decoded_sha256": "eb43e7d3f7bccb55336a15879148dac7b0a29d77af7eb24edbeb4fc624a68328"
+    },
+    "53": {
+      "archive": "Rio.arc",
+      "entry": 71,
+      "pc": 19,
+      "next_pc": 59,
+      "next_opcode": "6F",
+      "length": 102,
+      "raw_sha256": "fdfc5ea9350010065be95aa880b54c8a4881c2489bf7abdf3cf622204c1020cd",
+      "decoded_sha256": "eb43e7d3f7bccb55336a15879148dac7b0a29d77af7eb24edbeb4fc624a68328"
+    },
+    "6F": {
+      "archive": "Rio.arc",
+      "entry": 71,
+      "pc": 59,
+      "next_pc": 77,
+      "next_opcode": "6F",
+      "length": 102,
+      "raw_sha256": "fdfc5ea9350010065be95aa880b54c8a4881c2489bf7abdf3cf622204c1020cd",
+      "decoded_sha256": "eb43e7d3f7bccb55336a15879148dac7b0a29d77af7eb24edbeb4fc624a68328"
+    },
+    "13": {
+      "archive": "Rio.arc",
+      "entry": 71,
+      "pc": 100,
+      "next_pc": 101,
+      "next_opcode": "FF",
+      "length": 102,
+      "raw_sha256": "fdfc5ea9350010065be95aa880b54c8a4881c2489bf7abdf3cf622204c1020cd",
+      "decoded_sha256": "eb43e7d3f7bccb55336a15879148dac7b0a29d77af7eb24edbeb4fc624a68328"
+    },
+    "01": {
+      "archive": "Rio.arc",
+      "entry": 74,
+      "pc": 0,
+      "next_pc": 16,
+      "next_opcode": "01",
+      "length": 43658,
+      "raw_sha256": "2ce1d4845fb525d3d16b5e3e95b765b688c24dbfe2d8526ea12e96ef8e2ecb54",
+      "decoded_sha256": "a06e6efab061f6c10c97f3fb50999c8405821819505d3f48a0290f002a819ec6"
+    },
+    "1C": {
+      "archive": "Rio.arc",
+      "entry": 74,
+      "pc": 32,
+      "next_pc": 65,
+      "next_opcode": "01",
+      "length": 43658,
+      "raw_sha256": "2ce1d4845fb525d3d16b5e3e95b765b688c24dbfe2d8526ea12e96ef8e2ecb54",
+      "decoded_sha256": "a06e6efab061f6c10c97f3fb50999c8405821819505d3f48a0290f002a819ec6"
+    },
+    "06": {
+      "archive": "Rio.arc",
+      "entry": 74,
+      "pc": 81,
+      "next_pc": 86,
+      "next_opcode": "01",
+      "length": 43658,
+      "raw_sha256": "2ce1d4845fb525d3d16b5e3e95b765b688c24dbfe2d8526ea12e96ef8e2ecb54",
+      "decoded_sha256": "a06e6efab061f6c10c97f3fb50999c8405821819505d3f48a0290f002a819ec6"
+    },
+    "07": {
+      "archive": "Rio.arc",
+      "entry": 78,
+      "pc": 16,
+      "next_pc": 23,
+      "next_opcode": "02",
+      "length": 45,
+      "raw_sha256": "8085d9aceedd874bcabb35f4b99f54a31cbd64086b26192353f5457dcaf966cd",
+      "decoded_sha256": "d74eafeb2ac8e975b083ed8ab5e6400a541204002f1b5d1fc2567ea6d718d814"
+    },
+    "02": {
+      "archive": "Rio.arc",
+      "entry": 78,
+      "pc": 23,
+      "next_pc": 28,
+      "next_opcode": "09",
+      "length": 45,
+      "raw_sha256": "8085d9aceedd874bcabb35f4b99f54a31cbd64086b26192353f5457dcaf966cd",
+      "decoded_sha256": "d74eafeb2ac8e975b083ed8ab5e6400a541204002f1b5d1fc2567ea6d718d814"
+    },
+    "09": {
+      "archive": "Rio.arc",
+      "entry": 78,
+      "pc": 28,
+      "next_pc": 36,
+      "next_opcode": "07",
+      "length": 45,
+      "raw_sha256": "8085d9aceedd874bcabb35f4b99f54a31cbd64086b26192353f5457dcaf966cd",
+      "decoded_sha256": "d74eafeb2ac8e975b083ed8ab5e6400a541204002f1b5d1fc2567ea6d718d814"
+    },
+    "47": {
+      "archive": "Rio.arc",
+      "entry": 79,
+      "pc": 85,
+      "next_pc": 139,
+      "next_opcode": "01",
+      "length": 1251,
+      "raw_sha256": "64af53f3cae63c59e93230c2273ab8729a8e5368ae17b842eca420632f4a337e",
+      "decoded_sha256": "7ddfa521b4abcf5288c65d8ae1e2215638fa578646168335e641419d98a4fca0"
+    },
+    "45": {
+      "archive": "Rio.arc",
+      "entry": 79,
+      "pc": 381,
+      "next_pc": 411,
+      "next_opcode": "09",
+      "length": 1251,
+      "raw_sha256": "64af53f3cae63c59e93230c2273ab8729a8e5368ae17b842eca420632f4a337e",
+      "decoded_sha256": "7ddfa521b4abcf5288c65d8ae1e2215638fa578646168335e641419d98a4fca0"
+    },
+    "48": {
+      "archive": "Rio.arc",
+      "entry": 79,
+      "pc": 867,
+      "next_pc": 896,
+      "next_opcode": "02",
+      "length": 1251,
+      "raw_sha256": "64af53f3cae63c59e93230c2273ab8729a8e5368ae17b842eca420632f4a337e",
+      "decoded_sha256": "7ddfa521b4abcf5288c65d8ae1e2215638fa578646168335e641419d98a4fca0"
+    },
+    "0D": {
+      "archive": "Rio.arc",
+      "entry": 79,
+      "pc": 1240,
+      "next_pc": 1249,
+      "next_opcode": "13",
+      "length": 1251,
+      "raw_sha256": "64af53f3cae63c59e93230c2273ab8729a8e5368ae17b842eca420632f4a337e",
+      "decoded_sha256": "7ddfa521b4abcf5288c65d8ae1e2215638fa578646168335e641419d98a4fca0"
+    },
+    "0E": {
+      "archive": "Rio.arc",
+      "entry": 80,
+      "pc": 0,
+      "next_pc": 6,
+      "next_opcode": "0D",
+      "length": 17,
+      "raw_sha256": "1bd36742c4f8bae564f0a828b938c51a53ca81e70234ea16145cf23900267f0c",
+      "decoded_sha256": "38abd247a20e70fee8fc1daf1ce21080f95b7ee9e6b1edb4c09dbaef18082140"
+    },
+    "3F": {
+      "archive": "Rio.arc",
+      "entry": 81,
+      "pc": 0,
+      "next_pc": 911,
+      "next_opcode": "05",
+      "length": 913,
+      "raw_sha256": "ecbe770a1fa13cb74cf9cd830e9298c6b5d99c10ef6714414f2094a06b0c8418",
+      "decoded_sha256": "911974e5922eda19880c83571dbcf1b97b876d7131a67deb30ab952d37d9c944"
+    },
+    "0B": {
+      "archive": "Rio.arc",
+      "entry": 84,
+      "pc": 59,
+      "next_pc": 63,
+      "next_opcode": "1C",
+      "length": 127,
+      "raw_sha256": "fcb0953fd49f36cef0562a9e8451e823b475f49832250d180c8375dace2b06d1",
+      "decoded_sha256": "9566c53cb66fcd161cebdb1b5bf47f2fddd1c2c3affb4ed7cbd767d3ed098822"
+    },
+    "37": {
+      "archive": "Rio.arc",
+      "entry": 85,
+      "pc": 16,
+      "next_pc": 19,
+      "next_opcode": "33",
+      "length": 546,
+      "raw_sha256": "709380aaa9c397e9337dba7ac3b29d37841c6e1ea453490db9a2b436f45f5947",
+      "decoded_sha256": "8359772e1b1f8943f95c8da0f58328f611140ea08252243f4e8545a2c1ae2252"
+    },
+    "33": {
+      "archive": "Rio.arc",
+      "entry": 85,
+      "pc": 19,
+      "next_pc": 37,
+      "next_opcode": "FD",
+      "length": 546,
+      "raw_sha256": "709380aaa9c397e9337dba7ac3b29d37841c6e1ea453490db9a2b436f45f5947",
+      "decoded_sha256": "8359772e1b1f8943f95c8da0f58328f611140ea08252243f4e8545a2c1ae2252"
+    },
+    "FD": {
+      "archive": "Rio.arc",
+      "entry": 85,
+      "pc": 37,
+      "next_pc": 38,
+      "next_opcode": "65",
+      "length": 546,
+      "raw_sha256": "709380aaa9c397e9337dba7ac3b29d37841c6e1ea453490db9a2b436f45f5947",
+      "decoded_sha256": "8359772e1b1f8943f95c8da0f58328f611140ea08252243f4e8545a2c1ae2252"
+    },
+    "65": {
+      "archive": "Rio.arc",
+      "entry": 85,
+      "pc": 38,
+      "next_pc": 52,
+      "next_opcode": "37",
+      "length": 546,
+      "raw_sha256": "709380aaa9c397e9337dba7ac3b29d37841c6e1ea453490db9a2b436f45f5947",
+      "decoded_sha256": "8359772e1b1f8943f95c8da0f58328f611140ea08252243f4e8545a2c1ae2252"
+    },
+    "29": {
+      "archive": "Rio.arc",
+      "entry": 85,
+      "pc": 58,
+      "next_pc": 65,
+      "next_opcode": "1F",
+      "length": 546,
+      "raw_sha256": "709380aaa9c397e9337dba7ac3b29d37841c6e1ea453490db9a2b436f45f5947",
+      "decoded_sha256": "8359772e1b1f8943f95c8da0f58328f611140ea08252243f4e8545a2c1ae2252"
+    },
+    "1F": {
+      "archive": "Rio.arc",
+      "entry": 85,
+      "pc": 65,
+      "next_pc": 72,
+      "next_opcode": "01",
+      "length": 546,
+      "raw_sha256": "709380aaa9c397e9337dba7ac3b29d37841c6e1ea453490db9a2b436f45f5947",
+      "decoded_sha256": "8359772e1b1f8943f95c8da0f58328f611140ea08252243f4e8545a2c1ae2252"
+    },
+    "57": {
+      "archive": "Rio.arc",
+      "entry": 116,
+      "pc": 177,
+      "next_pc": 193,
+      "next_opcode": "05",
+      "length": 195,
+      "raw_sha256": "eb7433c502a0fdeffeff49b9bbeae739e1d4a5b7bb647ca39b139e87f875c035",
+      "decoded_sha256": "3470dfb005c6e3c199208375a794fd7939c42b9da33cdc38f8986c7afcde18b6"
+    },
+    "32": {
+      "archive": "Rio.arc",
+      "entry": 118,
+      "pc": 14,
+      "next_pc": 16,
+      "next_opcode": "68",
+      "length": 1623,
+      "raw_sha256": "e8c77b9914d2a4352f13c083485ca82846a7f833ba329b45e175a1eff4cc0945",
+      "decoded_sha256": "311d80fa5c42d0e06a134757f642375431360dd8d0bd2d4d7a12a8a26a809afa"
+    },
+    "68": {
+      "archive": "Rio.arc",
+      "entry": 118,
+      "pc": 16,
+      "next_pc": 18,
+      "next_opcode": "17",
+      "length": 1623,
+      "raw_sha256": "e8c77b9914d2a4352f13c083485ca82846a7f833ba329b45e175a1eff4cc0945",
+      "decoded_sha256": "311d80fa5c42d0e06a134757f642375431360dd8d0bd2d4d7a12a8a26a809afa"
+    },
+    "17": {
+      "archive": "Rio.arc",
+      "entry": 118,
+      "pc": 18,
+      "next_pc": 19,
+      "next_opcode": "71",
+      "length": 1623,
+      "raw_sha256": "e8c77b9914d2a4352f13c083485ca82846a7f833ba329b45e175a1eff4cc0945",
+      "decoded_sha256": "311d80fa5c42d0e06a134757f642375431360dd8d0bd2d4d7a12a8a26a809afa"
+    },
+    "71": {
+      "archive": "Rio.arc",
+      "entry": 118,
+      "pc": 19,
+      "next_pc": 20,
+      "next_opcode": "01",
+      "length": 1623,
+      "raw_sha256": "e8c77b9914d2a4352f13c083485ca82846a7f833ba329b45e175a1eff4cc0945",
+      "decoded_sha256": "311d80fa5c42d0e06a134757f642375431360dd8d0bd2d4d7a12a8a26a809afa"
+    },
+    "1A": {
+      "archive": "Rio.arc",
+      "entry": 118,
+      "pc": 41,
+      "next_pc": 52,
+      "next_opcode": "01",
+      "length": 1623,
+      "raw_sha256": "e8c77b9914d2a4352f13c083485ca82846a7f833ba329b45e175a1eff4cc0945",
+      "decoded_sha256": "311d80fa5c42d0e06a134757f642375431360dd8d0bd2d4d7a12a8a26a809afa"
+    },
+    "1B": {
+      "archive": "Rio.arc",
+      "entry": 118,
+      "pc": 151,
+      "next_pc": 153,
+      "next_opcode": "06",
+      "length": 1623,
+      "raw_sha256": "e8c77b9914d2a4352f13c083485ca82846a7f833ba329b45e175a1eff4cc0945",
+      "decoded_sha256": "311d80fa5c42d0e06a134757f642375431360dd8d0bd2d4d7a12a8a26a809afa"
+    },
+    "08": {
+      "archive": "Rio.arc",
+      "entry": 118,
+      "pc": 254,
+      "next_pc": 256,
+      "next_opcode": "01",
+      "length": 1623,
+      "raw_sha256": "e8c77b9914d2a4352f13c083485ca82846a7f833ba329b45e175a1eff4cc0945",
+      "decoded_sha256": "311d80fa5c42d0e06a134757f642375431360dd8d0bd2d4d7a12a8a26a809afa"
+    },
+    "6E": {
+      "archive": "Rio.arc",
+      "entry": 118,
+      "pc": 850,
+      "next_pc": 861,
+      "next_opcode": "1C",
+      "length": 1623,
+      "raw_sha256": "e8c77b9914d2a4352f13c083485ca82846a7f833ba329b45e175a1eff4cc0945",
+      "decoded_sha256": "311d80fa5c42d0e06a134757f642375431360dd8d0bd2d4d7a12a8a26a809afa"
+    },
+    "FB": {
+      "archive": "Rio.arc",
+      "entry": 119,
+      "pc": 18,
+      "next_pc": 20,
+      "next_opcode": "0E",
+      "length": 210,
+      "raw_sha256": "24950a8e8105d0734e1af1fab56742f89c1443fa6d0c675733e3f3ed66b605ff",
+      "decoded_sha256": "676069ca563ab07c830c63257de81ed751e446c9b5ccdfcc64125d9e1d2e9110"
+    },
+    "64": {
+      "archive": "Rio.arc",
+      "entry": 119,
+      "pc": 38,
+      "next_pc": 40,
+      "next_opcode": "33",
+      "length": 210,
+      "raw_sha256": "24950a8e8105d0734e1af1fab56742f89c1443fa6d0c675733e3f3ed66b605ff",
+      "decoded_sha256": "676069ca563ab07c830c63257de81ed751e446c9b5ccdfcc64125d9e1d2e9110"
+    },
+    "FC": {
+      "archive": "Rio.arc",
+      "entry": 119,
+      "pc": 72,
+      "next_pc": 75,
+      "next_opcode": "11",
+      "length": 210,
+      "raw_sha256": "24950a8e8105d0734e1af1fab56742f89c1443fa6d0c675733e3f3ed66b605ff",
+      "decoded_sha256": "676069ca563ab07c830c63257de81ed751e446c9b5ccdfcc64125d9e1d2e9110"
+    },
+    "11": {
+      "archive": "Rio.arc",
+      "entry": 119,
+      "pc": 75,
+      "next_pc": 88,
+      "next_opcode": "12",
+      "length": 210,
+      "raw_sha256": "24950a8e8105d0734e1af1fab56742f89c1443fa6d0c675733e3f3ed66b605ff",
+      "decoded_sha256": "676069ca563ab07c830c63257de81ed751e446c9b5ccdfcc64125d9e1d2e9110"
+    },
+    "12": {
+      "archive": "Rio.arc",
+      "entry": 119,
+      "pc": 88,
+      "next_pc": 98,
+      "next_opcode": "64",
+      "length": 210,
+      "raw_sha256": "24950a8e8105d0734e1af1fab56742f89c1443fa6d0c675733e3f3ed66b605ff",
+      "decoded_sha256": "676069ca563ab07c830c63257de81ed751e446c9b5ccdfcc64125d9e1d2e9110"
+    },
+    "00": {
+      "archive": "Rio.arc",
+      "entry": 120,
+      "pc": 0,
+      "next_pc": 1,
+      "next_opcode": "16",
+      "length": 41,
+      "raw_sha256": "34671daac2b9934f5be3574762b21d529ce7521e757bf329f660164f317557ab",
+      "decoded_sha256": "e3f736de609f59cebd8e49e6b0c6a723570736f6d95fe6e1a5c91f35e6d6e831"
+    },
+    "16": {
+      "archive": "Rio.arc",
+      "entry": 120,
+      "pc": 1,
+      "next_pc": 4,
+      "next_opcode": "1D",
+      "length": 41,
+      "raw_sha256": "34671daac2b9934f5be3574762b21d529ce7521e757bf329f660164f317557ab",
+      "decoded_sha256": "e3f736de609f59cebd8e49e6b0c6a723570736f6d95fe6e1a5c91f35e6d6e831"
+    },
+    "1D": {
+      "archive": "Rio.arc",
+      "entry": 120,
+      "pc": 4,
+      "next_pc": 7,
+      "next_opcode": "29",
+      "length": 41,
+      "raw_sha256": "34671daac2b9934f5be3574762b21d529ce7521e757bf329f660164f317557ab",
+      "decoded_sha256": "e3f736de609f59cebd8e49e6b0c6a723570736f6d95fe6e1a5c91f35e6d6e831"
+    },
+    "1E": {
+      "archive": "Rio1.arc",
+      "entry": 0,
+      "pc": 0,
+      "next_pc": 34,
+      "next_opcode": "0B",
+      "length": 84294,
+      "raw_sha256": "fde9e0b5fa0e4de4d8b3a9f721d226be1838beaaef3a7dd496c781d6c2b0c74b",
+      "decoded_sha256": "a7e7de9e95ba8d5a5dbde9b3854bb0af4fb444c469136e5fc7103eee76fd2ff6"
+    },
+    "14": {
+      "archive": "Rio1.arc",
+      "entry": 0,
+      "pc": 38,
+      "next_pc": 48,
+      "next_opcode": "15",
+      "length": 84294,
+      "raw_sha256": "fde9e0b5fa0e4de4d8b3a9f721d226be1838beaaef3a7dd496c781d6c2b0c74b",
+      "decoded_sha256": "a7e7de9e95ba8d5a5dbde9b3854bb0af4fb444c469136e5fc7103eee76fd2ff6"
+    },
+    "15": {
+      "archive": "Rio1.arc",
+      "entry": 0,
+      "pc": 48,
+      "next_pc": 51,
+      "next_opcode": "64",
+      "length": 84294,
+      "raw_sha256": "fde9e0b5fa0e4de4d8b3a9f721d226be1838beaaef3a7dd496c781d6c2b0c74b",
+      "decoded_sha256": "a7e7de9e95ba8d5a5dbde9b3854bb0af4fb444c469136e5fc7103eee76fd2ff6"
+    },
+    "46": {
+      "archive": "Rio1.arc",
+      "entry": 0,
+      "pc": 120,
+      "next_pc": 145,
+      "next_opcode": "65",
+      "length": 84294,
+      "raw_sha256": "fde9e0b5fa0e4de4d8b3a9f721d226be1838beaaef3a7dd496c781d6c2b0c74b",
+      "decoded_sha256": "a7e7de9e95ba8d5a5dbde9b3854bb0af4fb444c469136e5fc7103eee76fd2ff6"
+    },
+    "2E": {
+      "archive": "Rio1.arc",
+      "entry": 0,
+      "pc": 175,
+      "next_pc": 176,
+      "next_opcode": "28",
+      "length": 84294,
+      "raw_sha256": "fde9e0b5fa0e4de4d8b3a9f721d226be1838beaaef3a7dd496c781d6c2b0c74b",
+      "decoded_sha256": "a7e7de9e95ba8d5a5dbde9b3854bb0af4fb444c469136e5fc7103eee76fd2ff6"
+    },
+    "28": {
+      "archive": "Rio1.arc",
+      "entry": 0,
+      "pc": 176,
+      "next_pc": 224,
+      "next_opcode": "15",
+      "length": 84294,
+      "raw_sha256": "fde9e0b5fa0e4de4d8b3a9f721d226be1838beaaef3a7dd496c781d6c2b0c74b",
+      "decoded_sha256": "a7e7de9e95ba8d5a5dbde9b3854bb0af4fb444c469136e5fc7103eee76fd2ff6"
+    },
+    "3D": {
+      "archive": "Rio1.arc",
+      "entry": 0,
+      "pc": 394,
+      "next_pc": 397,
+      "next_opcode": "3D",
+      "length": 84294,
+      "raw_sha256": "fde9e0b5fa0e4de4d8b3a9f721d226be1838beaaef3a7dd496c781d6c2b0c74b",
+      "decoded_sha256": "a7e7de9e95ba8d5a5dbde9b3854bb0af4fb444c469136e5fc7103eee76fd2ff6"
+    },
+    "3E": {
+      "archive": "Rio1.arc",
+      "entry": 0,
+      "pc": 503,
+      "next_pc": 504,
+      "next_opcode": "65",
+      "length": 84294,
+      "raw_sha256": "fde9e0b5fa0e4de4d8b3a9f721d226be1838beaaef3a7dd496c781d6c2b0c74b",
+      "decoded_sha256": "a7e7de9e95ba8d5a5dbde9b3854bb0af4fb444c469136e5fc7103eee76fd2ff6"
+    },
+    "34": {
+      "archive": "Rio1.arc",
+      "entry": 0,
+      "pc": 715,
+      "next_pc": 735,
+      "next_opcode": "39",
+      "length": 84294,
+      "raw_sha256": "fde9e0b5fa0e4de4d8b3a9f721d226be1838beaaef3a7dd496c781d6c2b0c74b",
+      "decoded_sha256": "a7e7de9e95ba8d5a5dbde9b3854bb0af4fb444c469136e5fc7103eee76fd2ff6"
+    },
+    "39": {
+      "archive": "Rio1.arc",
+      "entry": 0,
+      "pc": 735,
+      "next_pc": 750,
+      "next_opcode": "04",
+      "length": 84294,
+      "raw_sha256": "fde9e0b5fa0e4de4d8b3a9f721d226be1838beaaef3a7dd496c781d6c2b0c74b",
+      "decoded_sha256": "a7e7de9e95ba8d5a5dbde9b3854bb0af4fb444c469136e5fc7103eee76fd2ff6"
+    },
+    "66": {
+      "archive": "Rio1.arc",
+      "entry": 0,
+      "pc": 3938,
+      "next_pc": 3952,
+      "next_opcode": "65",
+      "length": 84294,
+      "raw_sha256": "fde9e0b5fa0e4de4d8b3a9f721d226be1838beaaef3a7dd496c781d6c2b0c74b",
+      "decoded_sha256": "a7e7de9e95ba8d5a5dbde9b3854bb0af4fb444c469136e5fc7103eee76fd2ff6"
+    },
+    "67": {
+      "archive": "Rio1.arc",
+      "entry": 0,
+      "pc": 4879,
+      "next_pc": 4905,
+      "next_opcode": "15",
+      "length": 84294,
+      "raw_sha256": "fde9e0b5fa0e4de4d8b3a9f721d226be1838beaaef3a7dd496c781d6c2b0c74b",
+      "decoded_sha256": "a7e7de9e95ba8d5a5dbde9b3854bb0af4fb444c469136e5fc7103eee76fd2ff6"
+    },
+    "E6": {
+      "archive": "Rio1.arc",
+      "entry": 0,
+      "pc": 11439,
+      "next_pc": 11448,
+      "next_opcode": "45",
+      "length": 84294,
+      "raw_sha256": "fde9e0b5fa0e4de4d8b3a9f721d226be1838beaaef3a7dd496c781d6c2b0c74b",
+      "decoded_sha256": "a7e7de9e95ba8d5a5dbde9b3854bb0af4fb444c469136e5fc7103eee76fd2ff6"
+    },
+    "42": {
+      "archive": "Rio1.arc",
+      "entry": 0,
+      "pc": 14034,
+      "next_pc": 14042,
+      "next_opcode": "42",
+      "length": 84294,
+      "raw_sha256": "fde9e0b5fa0e4de4d8b3a9f721d226be1838beaaef3a7dd496c781d6c2b0c74b",
+      "decoded_sha256": "a7e7de9e95ba8d5a5dbde9b3854bb0af4fb444c469136e5fc7103eee76fd2ff6"
+    },
+    "40": {
+      "archive": "Rio1.arc",
+      "entry": 0,
+      "pc": 57723,
+      "next_pc": 57749,
+      "next_opcode": "46",
+      "length": 84294,
+      "raw_sha256": "fde9e0b5fa0e4de4d8b3a9f721d226be1838beaaef3a7dd496c781d6c2b0c74b",
+      "decoded_sha256": "a7e7de9e95ba8d5a5dbde9b3854bb0af4fb444c469136e5fc7103eee76fd2ff6"
+    },
+    "43": {
+      "archive": "Rio1.arc",
+      "entry": 3,
+      "pc": 26715,
+      "next_pc": 26721,
+      "next_opcode": "65",
+      "length": 70076,
+      "raw_sha256": "1f741df4d1090421ea19d5e9055bd6f29b361b6ed0e534b0b9c7f1a115896d67",
+      "decoded_sha256": "8ff3b41f38bc0387dbb76b3fa16ab2b6754f3833050b4234f741dc5f5e0c4b90"
+    },
+    "52": {
+      "archive": "Rio1.arc",
+      "entry": 5,
+      "pc": 20784,
+      "next_pc": 20817,
+      "next_opcode": "64",
+      "length": 129579,
+      "raw_sha256": "26d174d3e1a6c58a7a724407b1fd55ba61b8700891043f53d23dab14873c7bae",
+      "decoded_sha256": "bc66f90f1261385f8b339ed66cc5e05e31adb65428ef9c47ae84f10f1a8e4747"
+    },
+    "56": {
+      "archive": "Rio1.arc",
+      "entry": 5,
+      "pc": 98866,
+      "next_pc": 98968,
+      "next_opcode": "65",
+      "length": 129579,
+      "raw_sha256": "26d174d3e1a6c58a7a724407b1fd55ba61b8700891043f53d23dab14873c7bae",
+      "decoded_sha256": "bc66f90f1261385f8b339ed66cc5e05e31adb65428ef9c47ae84f10f1a8e4747"
+    },
+    "5C": {
+      "archive": "Rio1.arc",
+      "entry": 5,
+      "pc": 99560,
+      "next_pc": 99568,
+      "next_opcode": "65",
+      "length": 129579,
+      "raw_sha256": "26d174d3e1a6c58a7a724407b1fd55ba61b8700891043f53d23dab14873c7bae",
+      "decoded_sha256": "bc66f90f1261385f8b339ed66cc5e05e31adb65428ef9c47ae84f10f1a8e4747"
+    },
+    "98": {
+      "archive": "Rio1.arc",
+      "entry": 6,
+      "pc": 11616,
+      "next_pc": 11654,
+      "next_opcode": "99",
+      "length": 130288,
+      "raw_sha256": "e78150f83e8ba6ca2373fbebc842b154e96c7a0423b18f61e02b6596e7470fa2",
+      "decoded_sha256": "a7a2d9be7fbbe8dfb7e7f419012171070af35ec1ff04770b77955561c32d0436"
+    },
+    "99": {
+      "archive": "Rio1.arc",
+      "entry": 6,
+      "pc": 11654,
+      "next_pc": 11667,
+      "next_opcode": "11",
+      "length": 130288,
+      "raw_sha256": "e78150f83e8ba6ca2373fbebc842b154e96c7a0423b18f61e02b6596e7470fa2",
+      "decoded_sha256": "a7a2d9be7fbbe8dfb7e7f419012171070af35ec1ff04770b77955561c32d0436"
+    },
+    "97": {
+      "archive": "Rio1.arc",
+      "entry": 6,
+      "pc": 11923,
+      "next_pc": 11943,
+      "next_opcode": "66",
+      "length": 130288,
+      "raw_sha256": "e78150f83e8ba6ca2373fbebc842b154e96c7a0423b18f61e02b6596e7470fa2",
+      "decoded_sha256": "a7a2d9be7fbbe8dfb7e7f419012171070af35ec1ff04770b77955561c32d0436"
+    },
+    "35": {
+      "archive": "Rio1.arc",
+      "entry": 9,
+      "pc": 99283,
+      "next_pc": 99303,
+      "next_opcode": "0B",
+      "length": 99485,
+      "raw_sha256": "0d140a0d5080caefa38af442f307a99489e4654579299d0b62fcb1422039d2ce",
+      "decoded_sha256": "6090da512d7b06247814805c202c40ce3bfa0d9c30c7ed1a874c6186eeb14c4e"
+    },
+    "3A": {
+      "archive": "Rio1.arc",
+      "entry": 9,
+      "pc": 99346,
+      "next_pc": 99355,
+      "next_opcode": "64",
+      "length": 99485,
+      "raw_sha256": "0d140a0d5080caefa38af442f307a99489e4654579299d0b62fcb1422039d2ce",
+      "decoded_sha256": "6090da512d7b06247814805c202c40ce3bfa0d9c30c7ed1a874c6186eeb14c4e"
+    },
+    "58": {
+      "archive": "Rio1.arc",
+      "entry": 29,
+      "pc": 9514,
+      "next_pc": 9529,
+      "next_opcode": "45",
+      "length": 145204,
+      "raw_sha256": "e92611bc7c9e827f8cdb5d65cdbe5db5aef74ec445c16c4c7640ecff247acd8e",
+      "decoded_sha256": "8d5af21b4fe7464167584a5777ce76282d33304080e3b02e1ab51f7f16ebc7d5"
+    },
+    "6B": {
+      "archive": "Rio1.arc",
+      "entry": 29,
+      "pc": 30260,
+      "next_pc": 30277,
+      "next_opcode": "6E",
+      "length": 145204,
+      "raw_sha256": "e92611bc7c9e827f8cdb5d65cdbe5db5aef74ec445c16c4c7640ecff247acd8e",
+      "decoded_sha256": "8d5af21b4fe7464167584a5777ce76282d33304080e3b02e1ab51f7f16ebc7d5"
+    },
+    "0F": {
+      "archive": "Rio1.arc",
+      "entry": 37,
+      "pc": 169,
+      "next_pc": 301,
+      "next_opcode": "FF",
+      "length": 302,
+      "raw_sha256": "7ffcf62006277fcf652781e3a6b7e1e0dee8d0b72279059a5758de90389b16cd",
+      "decoded_sha256": "8678167202d97921f6707da62d55a822f28d12390cbbe82282f8f8786c4158f9"
+    },
+    "20": {
+      "archive": "Rio1.arc",
+      "entry": 50,
+      "pc": 12889,
+      "next_pc": 12902,
+      "next_opcode": "45",
+      "length": 20967,
+      "raw_sha256": "25f0f042908e95a634442aa64f0c8b19c3abbe6411586480b5d9fdd62e6fde9c",
+      "decoded_sha256": "6ef33df716286227627f0546ab84fdf9387b792227d6dfd21b2197fc587a5910"
+    },
+    "2A": {
+      "archive": "Rio1.arc",
+      "entry": 54,
+      "pc": 66902,
+      "next_pc": 66914,
+      "next_opcode": "15",
+      "length": 78037,
+      "raw_sha256": "36c9de3d821709c3e1e0e02e620d976e1825f3ad4e7d8959288804e29bee6b1f",
+      "decoded_sha256": "b752575693ba4a0bec8ef596dd474ba53f8deb0d81c785c400816a4044ed173f"
+    },
+    "9F": {
+      "archive": "Rio1.arc",
+      "entry": 79,
+      "pc": 12628,
+      "next_pc": 12631,
+      "next_opcode": "97",
+      "length": 129926,
+      "raw_sha256": "1e4c0ff8f3b2fb059d39d2419838d20ceade3199e35561f634e00cca9aa43d9b",
+      "decoded_sha256": "8c9f8215014e37741d2ed5d0a68b8f0244f65484ecde3deb579d0a322e661cab"
+    }
+  }
+}

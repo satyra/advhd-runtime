@@ -185,7 +185,8 @@ fn scan_real_scripts(profile: Profile) {
                 Some(error) => {
                     counts.partial += 1;
                     let kind = match error.kind {
-                        DecodeErrorKind::UnknownOpcode => {
+                        DecodeErrorKind::UnknownOpcode
+                        | DecodeErrorKind::UnknownNestedOpcode { .. } => {
                             counts.unknown += 1;
                             "unknown"
                         }
@@ -203,7 +204,7 @@ fn scan_real_scripts(profile: Profile) {
                         .iter()
                         .map(|byte| format!("{byte:02X}"))
                         .collect::<String>();
-                    writeln!(log, "script archive={archive_name:?} entry={entry_index} profile={profile:?} bytes={byte_len} instructions={instructions} status=partial kind={kind} pc=0x{:X} opcode={} context={context}", error.pc, error.opcode.map_or_else(|| "none".to_owned(), |opcode| format!("0x{opcode:02X}"))).unwrap();
+                    writeln!(log, "script archive={archive_name:?} entry={entry_index} profile={profile:?} bytes={byte_len} instructions={instructions} status=partial kind={kind} pc=0x{:X} opcode={} context={context} detail={error}", error.pc, error.opcode.map_or_else(|| "none".to_owned(), |opcode| format!("0x{opcode:02X}"))).unwrap();
                 }
             }
         }

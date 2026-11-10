@@ -122,9 +122,46 @@ fn raw_command_rejects_missing_footer() {
 
 #[test]
 fn raw_command_reports_unknown_without_profile_fallback() {
-    let mut raw = vec![0x02u8.rotate_left(2)];
+    let mut raw = vec![0x03u8.rotate_left(2)];
     raw.extend([0; 8]);
     let output = inspect_native(&raw);
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("opcode 0x02: unknown opcode"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("opcode 0x03: unknown opcode"));
+}
+
+#[test]
+fn raw_choice_command_consumes_options_without_exposing_text() {
+    let body = b"\x0F\x01\x01\0SECRET\0\0\0\0\x07target\0\xFF";
+    let mut raw: Vec<u8> = body.iter().map(|b| b.rotate_left(2)).collect();
+    raw.extend([0; 8]);
+    let output = inspect_native(&raw);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.starts_with("pc="))
+            .count(),
+        2
+    );
+    assert!(stdout.contains("pc=0x0 next=0x16 opcode=0x0F"));
+    assert!(stdout.contains("pc=0x16 next=0x17 opcode=0xFF"));
+    assert!(!stdout.contains("SECRET"));
+    assert!(!stdout.contains("target"));
+}
+
+#[test]
+fn raw_choice_command_reports_nested_opcode_location() {
+    let body = b"\x0F\x01\x01\0SECRET\0\0\0\0\xE9";
+    let mut raw: Vec<u8> = body.iter().map(|b| b.rotate_left(2)).collect();
+    raw.extend([0; 8]);
+    let output = inspect_native(&raw);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("opcode 0x0F: unknown nested opcode 0xE9 at 0xE"));
+    assert!(!stderr.contains("SECRET"));
 }

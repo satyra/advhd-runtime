@@ -17,7 +17,7 @@ cargo run -p advhd-cli -- inspect-ws2-19910-raw path/to/raw.ws2
 - `inspect-game` 按扩展名列出指定目录直属的 `.arc`、`.pna` 和 `.ws2` 普通文件，扩展名比较忽略 ASCII 大小写。输出仅表示候选资源，未验证文件格式、引擎、版本或兼容性。
 - `inspect-ws2-19-decoded` 只读取已还原的脚本，显式使用 `DarthFly19Candidate` 的十二种结构规则。输出指令边界，不输出字符串，也不执行脚本。它不自动解旋、不探测版本；遇到未知或截断指令返回失败。
 
-- `inspect-ws2-19910-raw` 显式分割原始 8 字节尾部，仅对正文 ROR2，使用原程序候选配置的十九种结构规则。该配置限定于已研究 EXE 的证据，不承诺所有同版本游戏兼容，详见[原程序候选规格](docs/WS2_NATIVE_PROFILE.md)。
+- `inspect-ws2-19910-raw` 显式分割原始 8 字节尾部，仅对正文 ROR2，使用原程序候选配置的 74 种结构规则。该配置限定于已研究 EXE 的证据，不承诺所有同版本游戏兼容，详见[原程序候选规格](docs/WS2_NATIVE_PROFILE.md)。
 
 当前 CLI 对单个普通文件设置 256 MiB 的读取上限，目录扫描最多枚举 10,000 个直属条目。读取上限只适用于命令行工具。命令均只读，结果输出到终端。检查失败时以非零状态退出。
 
@@ -31,9 +31,11 @@ cargo run -p advhd-cli -- inspect-ws2-19910-raw path/to/raw.ws2
 - `decode_embedded_png_rgba8` 同时返回 IEND 后的原始尾随切片，供存在尾随数据的 ARC 图像条目使用；严格单图入口仍拒绝尾随。尾随字节语义未知，不自动丢弃。
 - `advhd-core` 只提供平台无关的资源扩展名分类；本机目录扫描已移至 CLI 的 `host` 模块。
 - `advhd-resource` 提供资源源、随机读取及有界整文件读取接口。CLI 通过本机文件适配调用，核心接口不使用路径或 Android URI。ARC/PNA 的字节切片解析 API 保持不变。
-- `advhd-script` 提供候选 profile 下的 WS2 字节结构解码，返回借用的原始操作数与 PC，保留未知字段，不执行变量/控制流。支持范围见 [WS2 解码规格](docs/WS2_DECODE_SPEC.md)。
+- `advhd-script` 提供候选 profile 下的 WS2 字节结构解码，返回借用的原始操作数与 PC，保留未知字段，不执行变量/控制流。支持范围见 [WS2 解码规格](docs/WS2_DECODE_SPEC.md)与[当前样本布局全集](docs/WS2_NATIVE_LAYOUTS.md)。
 
-本增量的实现范围是资源索引、原始字节访问、静态 PNG 像素解码和分版本候选 WS2 指令的结构读取（旧工具配置十二种、原程序配置十九种）。旧 Will ARC、PSP 解压、PNA 演出/alpha 语义、音频、完整 WS2 解码、WS2/Lua 执行、图形渲染、Android 与存档属于后续阶段。
+本增量的实现范围是资源索引、原始字节访问、静态 PNG 像素解码和分版本候选 WS2 指令的结构读取（旧工具配置十二种、原程序配置 74 种）。旧 Will ARC、PSP 解压、PNA 演出/alpha 语义、音频、完整 WS2 解码、WS2/Lua 执行、图形渲染、Android 与存档属于后续阶段。
+
+当前样本的 203 个 WS2 已全部扫描到正文 EOF，共 348,526 条结构记录，覆盖 74 个 opcode；其中只有 141 个不同正文。逐条边界与独立探针一致。这仅消除了当前样本的已知结构解码阻塞，尚未实现剧情执行。见[集中推进报告](docs/compatibility/otohime-ws2-round9.md)。
 
 ## 验证
 

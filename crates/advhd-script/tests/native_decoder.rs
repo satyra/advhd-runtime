@@ -3,7 +3,7 @@ use advhd_script::{DecodeErrorKind, Decoder, Profile};
 const NATIVE: Profile = Profile::AdvHd19910Candidate;
 
 #[test]
-fn native_registry_and_all_record_boundaries() {
+fn earlier_native_record_boundaries_remain_unchanged() {
     let records: &[&[u8]] = &[
         b"\x01abcdefghijklmno",
         b"\x04a\0",
@@ -25,13 +25,6 @@ fn native_registry_and_all_record_boundaries() {
         b"\x6F@a\0",
         b"\xFF",
     ];
-    assert_eq!(
-        NATIVE.supported_opcodes().collect::<Vec<_>>(),
-        vec![
-            0x01, 0x04, 0x05, 0x06, 0x07, 0x0B, 0x13, 0x16, 0x1E, 0x33, 0x37, 0x38, 0x46, 0x51,
-            0x53, 0x64, 0x65, 0x6F, 0xFF
-        ]
-    );
     let bytes = records.concat();
     let mut decoder = Decoder::new(&bytes, NATIVE);
     let mut pc = 0;
@@ -70,12 +63,12 @@ fn native_ff_is_a_record_not_physical_eof_and_legacy_is_unchanged() {
 
 #[test]
 fn native_33_consumes_flags_before_reporting_next_unknown() {
-    let mut decoder = Decoder::new(b"\x33a\0b\0\x01\x01\xFB", NATIVE);
+    let mut decoder = Decoder::new(b"\x33a\0b\0\x01\x01\x03", NATIVE);
     assert_eq!(decoder.next_instruction().unwrap().unwrap().next_pc, 7);
     let error = decoder.next_instruction().unwrap_err();
     assert_eq!(
         (error.pc, error.opcode, error.kind),
-        (7, Some(0xFB), DecodeErrorKind::UnknownOpcode)
+        (7, Some(0x03), DecodeErrorKind::UnknownOpcode)
     );
     assert_eq!(decoder.next_instruction().unwrap_err(), error);
     assert_eq!(decoder.position(), 7);
@@ -172,7 +165,7 @@ fn prefix_then_string_does_not_treat_fixed_zero_bytes_as_terminators() {
         let mut bytes = vec![0x65];
         bytes.extend([0; 12]);
         bytes.extend(name);
-        bytes.extend([0, 0x02]);
+        bytes.extend([0, 0x03]);
         let mut decoder = Decoder::new(&bytes, NATIVE);
         let instruction = decoder.next_instruction().unwrap().unwrap();
         assert_eq!(instruction.next_pc, 14 + name.len());
