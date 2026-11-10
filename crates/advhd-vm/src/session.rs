@@ -1,3 +1,4 @@
+use crate::message_window::{MessageWindowRequest, PendingWindow};
 use crate::{NativeControlVm, NativeProgram, StepOutcome, VmError};
 
 /// Immutable-program call subset. The host owns name resolution and script versions.
@@ -5,6 +6,8 @@ pub struct NativeScriptVm<'program, 'bytes> {
     pub(crate) control: NativeControlVm<'program, 'bytes>,
     pub(crate) frames: Vec<(&'program NativeProgram<'bytes>, usize)>,
     max_depth: usize,
+    pub(crate) pending_window: Option<PendingWindow>,
+    pub(crate) next_window_id: u64,
 }
 
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
@@ -13,6 +16,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             control,
             frames: Vec::new(),
             max_depth,
+            pending_window: None,
+            next_window_id: 0,
         }
     }
 
@@ -27,6 +32,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         &mut self,
         mut resolve: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
     ) -> Result<ScriptStepOutcome, SessionError> {
+        if let Some(pending) = self.pending_window {
+            return Ok(ScriptStepOutcome::WaitingForMessageWindow(pending.request));
+        }
         let pc = self.control.pc;
         let position = self
             .control
@@ -37,6 +45,13 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             return Ok(ScriptStepOutcome::Control(StepOutcome::AtEndOfBody));
         };
         match instruction.opcode {
+            0x16 => self
+                .begin_message_window(
+                    instruction.operands[0],
+                    instruction.operands[1],
+                    instruction.next_pc,
+                )
+                .map(ScriptStepOutcome::MessageWindowRequested),
             0x04 => {
                 if self.frames.len() == self.max_depth {
                     return Err(SessionError::DepthLimit {
@@ -79,6 +94,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptStepOutcome {
+    MessageWindowRequested(MessageWindowRequest),
+    WaitingForMessageWindow(MessageWindowRequest),
     Control(StepOutcome),
     Called { from: usize, return_pc: usize },
     Returned { from: usize, to: usize },
@@ -86,6 +103,10 @@ pub enum ScriptStepOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionError {
+    NoMessageWindowRequest,
+    MessageWindowTokenMismatch { expected: u64, received: u64 },
+    MessageWindowPhaseMismatch,
+    MessageWindowIdsExhausted,
     Control(VmError),
     MissingTarget { pc: usize },
     DepthLimit { pc: usize, limit: usize },
@@ -95,6 +116,17 @@ pub enum SessionError {
 impl std::fmt::Display for SessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::NoMessageWindowRequest => write!(f, "no pending message window request"),
+            Self::MessageWindowTokenMismatch { expected, received } => write!(
+                f,
+                "message window request mismatch: expected {expected}, received {received}"
+            ),
+            Self::MessageWindowPhaseMismatch => {
+                write!(f, "message window event does not match pending phase")
+            }
+            Self::MessageWindowIdsExhausted => {
+                write!(f, "message window request id space exhausted")
+            }
             Self::Control(error) => error.fmt(f),
             Self::MissingTarget { pc } => write!(f, "VM at 0x{pc:X}: unresolved call target"),
             Self::DepthLimit { pc, limit } => write!(f, "VM at 0x{pc:X}: call depth limit {limit}"),

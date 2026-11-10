@@ -11,6 +11,63 @@ use advhd_archive::{PayloadTransform, WillV2Archive};
 use advhd_script::{DecodeErrorKind, Decoder, Footer8Envelope, Profile};
 
 #[test]
+#[ignore = "requires explicit sample opening archive and entry; host completion events are injected"]
+fn resume_real_opening_message_window() {
+    use advhd_vm::{
+        MessageWindowOperation, MessageWindowProgress, NativeControlVm, NativeProgram,
+        NativeScriptVm, RunStop, SessionError, VmError,
+    };
+    let path = PathBuf::from(env::var_os("ADVHD_ARCHIVE_PATH").expect("set ADVHD_ARCHIVE_PATH"));
+    let name = env::var("ADVHD_REFERENCE_ENTRY").expect("set ADVHD_REFERENCE_ENTRY");
+    let bytes = read_archive(&path).unwrap();
+    let archive = WillV2Archive::parse(&bytes).unwrap();
+    let entries: Vec<_> = archive
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.name().eq_ignore_ascii_case(&name))
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let (index, entry) = entries[0];
+    let envelope = Footer8Envelope::split_raw(entry.raw_payload()).unwrap();
+    let body: Vec<_> = envelope
+        .encoded_body
+        .iter()
+        .map(|b| b.rotate_right(2))
+        .collect();
+    let program = NativeProgram::decode(&body, 1_000_000)
+        .unwrap()
+        .with_origin(format!("{}#{index}", path.display()));
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 8);
+    let result = vm.run(100, |_| None, |_| {});
+    assert_eq!(result.steps, 0);
+    let RunStop::WaitingForMessageWindow(request) = result.stop else {
+        panic!("opening changed: {result:?}")
+    };
+    assert_eq!(request.operation, MessageWindowOperation::Close);
+    assert_eq!(request.raw, [0, 0]);
+    assert_eq!(vm.run(100, |_| None, |_| {}).stop, result.stop);
+    assert_eq!(vm.control().pc(), 0);
+    assert_eq!(
+        vm.message_window_applied(request.id, true).unwrap(),
+        MessageWindowProgress::WaitingForEffect
+    );
+    assert_eq!(
+        vm.message_window_effect_changed(request.id, false).unwrap(),
+        MessageWindowProgress::Completed { from: 0, to: 3 }
+    );
+    let result = vm.run(100, |_| None, |_| {});
+    assert_eq!(
+        result.stop,
+        RunStop::Blocked(SessionError::Control(VmError::UnsupportedOpcode {
+            pc: 3,
+            opcode: 0x64
+        }))
+    );
+    println!("OPENING window_request=close host_events=injected resumed_pc=3 next_blocker=0x64 text_wait_reached=false");
+}
+
+#[test]
 #[ignore = "requires explicit archive path, reference entry name and external captured body"]
 fn verify_explicit_archive_against_runtime_body() {
     use advhd_script::{audit_native_direct_transfers, TargetLocation};

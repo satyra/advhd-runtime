@@ -68,3 +68,5 @@ cargo test --workspace
 最新调查：`AdvHD.cmv` 中的补丁脚本与原游戏运行时正文一致，已通过现有 ARC 解析器及显式外部样本测试验证。不能只按 `.arc` 扩展名确定有效资源来源，详见[第十四轮报告](docs/compatibility/otohime-ws2-round14.md)。
 
 连续执行诊断：`trace-archive-script <archive> <entry-index> <flag-count> <number-count> <steps>` 使用显式零初始化研究状态，记录来源、PC 与阻塞原因；不是自动启动器。`NativeScriptVm::run` 支持预算切片和调用栈跟踪，真实开场目前停在消息窗口相关的 `0x16`，见[第十五轮报告](docs/compatibility/otohime-ws2-round15.md)。
+
+第十六轮增量：`0x16` 已提供宿主窗口请求及应用/效果等待两阶段接口（部分支持）。真实开场在测试注入完成事件后推进至 PC 3 的 `0x64`；尚未到首个文本等待点。未实现窗口动画或自动确认，详见[消息窗口规格](docs/WS2_MESSAGE_WINDOW.md)和[验证报告](docs/compatibility/otohime-ws2-round16.md)。

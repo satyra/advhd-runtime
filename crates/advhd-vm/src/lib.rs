@@ -3,7 +3,11 @@ use advhd_script::{DecodeError, Decoder, Instruction, Profile};
 
 mod session;
 pub use session::{NativeScriptVm, ScriptStepOutcome, SessionError};
+mod message_window;
 mod runner;
+pub use message_window::{
+    MessageWindowOperation, MessageWindowPhase, MessageWindowProgress, MessageWindowRequest,
+};
 pub use runner::{ExecutionLocation, ReturnFrame, RunOutcome, RunStop, StepTrace};
 
 #[derive(Debug)]

@@ -23,6 +23,7 @@ pub struct StepTrace<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStop {
+    WaitingForMessageWindow(crate::MessageWindowRequest),
     BudgetExhausted,
     AtEndOfBody,
     Blocked(SessionError),
@@ -71,6 +72,15 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 result,
             });
             match result {
+                Ok(
+                    ScriptStepOutcome::MessageWindowRequested(request)
+                    | ScriptStepOutcome::WaitingForMessageWindow(request),
+                ) => {
+                    return RunOutcome {
+                        steps,
+                        stop: RunStop::WaitingForMessageWindow(request),
+                    }
+                }
                 Err(error) => {
                     return RunOutcome {
                         steps,
