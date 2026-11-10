@@ -105,14 +105,22 @@ fn resume_real_opening_message_window() {
         MessageWindowProgress::Completed { from: 0, to: 3 }
     );
     let result = vm.run(100, |_| None, |_| {});
+    let RunStop::WaitingForSceneCapture(capture) = result.stop else {
+        panic!("expected opening scene capture: {result:?}")
+    };
+    assert_eq!(vm.control().pc(), 3);
+    assert_eq!(vm.run(100, |_| None, |_| {}).stop, result.stop);
+    let resumed = vm.scene_captured(capture.id).unwrap();
+    assert_eq!((resumed.from, resumed.to), (3, 5));
+    let result = vm.run(100, |_| None, |_| {});
     assert_eq!(
         result.stop,
         RunStop::Blocked(SessionError::Control(VmError::UnsupportedOpcode {
-            pc: 3,
-            opcode: 0x64
+            pc: 5,
+            opcode: 0x37
         }))
     );
-    println!("OPENING window_request=close host_events=injected resumed_pc=3 next_blocker=0x64 text_wait_reached=false");
+    println!("OPENING window_request=close scene_capture=stage1 host_events=injected resumed_pc=5 next_blocker=0x37 text_wait_reached=false rendered=false");
 }
 
 #[test]

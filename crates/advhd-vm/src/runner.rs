@@ -23,6 +23,7 @@ pub struct StepTrace<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStop {
+    WaitingForSceneCapture(crate::SceneCaptureRequest),
     WaitingForMessageWindow(crate::MessageWindowRequest),
     BudgetExhausted,
     AtEndOfBody,
@@ -72,6 +73,15 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 result,
             });
             match result {
+                Ok(
+                    ScriptStepOutcome::SceneCaptureRequested(request)
+                    | ScriptStepOutcome::WaitingForSceneCapture(request),
+                ) => {
+                    return RunOutcome {
+                        steps,
+                        stop: RunStop::WaitingForSceneCapture(request),
+                    };
+                }
                 Ok(
                     ScriptStepOutcome::MessageWindowRequested(request)
                     | ScriptStepOutcome::WaitingForMessageWindow(request),

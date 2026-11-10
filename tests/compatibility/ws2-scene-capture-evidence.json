@@ -1,0 +1,36 @@
+{
+  "exe_sha256": "f3826cfc878aec4fee75b624fd8b04245e5bd26b915f6ca78836dfa8ae9c59b1",
+  "body_sha256": "aa06297ae3b49b316f3b18012abcc0b5f4f8789ae4137cdb61f072549896ad79",
+  "scope": "original game title and opening; no runtime implementation claim",
+  "dispatch_pairs": 24,
+  "opening_64": 9,
+  "opening_65": 8,
+  "all_handler_returns": 1,
+  "opening_64_observed_mode": 0,
+  "opening_64_state_code_after": 1,
+  "opening_64_field_1c_after": 0,
+  "entry_virtual_symbol": "CD3DBase::EvictManagedResources",
+  "symbol_module": "d3d9.dll",
+  "symbol_rva": "0x115B80",
+  "pdb_key": "B7E709D46F4CCE73A7A26BD06D08F76D1",
+  "symbol_displacement": 0,
+  "type_12_rtti": ".?AVEmoteLayer@@",
+  "dispatch_trace_restores": 26,
+  "dispatch_trace_detach": {
+    "event": "detach",
+    "ok": true
+  },
+  "state_watch_access_pcs": [
+    "0x494231",
+    "0x495071",
+    "0x495637",
+    "0x4958b0",
+    "0x4959fd",
+    "0x495ab8"
+  ],
+  "watch_restores": 12,
+  "watch_detach": {
+    "event": "detach",
+    "ok": true
+  }
+}

@@ -7,6 +7,8 @@ pub enum RuntimeRequirement {
     ScriptResolver,
     ReturnFrame,
     MessageWindowHost,
+    SceneCaptureHost,
+    UnsupportedSceneCaptureMode(u8),
     UnsupportedCondition(u8),
     UnsupportedArithmetic(u8),
     Unimplemented,
@@ -37,6 +39,8 @@ impl NativeProgram<'_> {
                 0x04 => ScriptResolver,
                 0x05 => ReturnFrame,
                 0x16 => MessageWindowHost,
+                0x64 if instruction.operands[0] == 0 => SceneCaptureHost,
+                0x64 => UnsupportedSceneCaptureMode(instruction.operands[0]),
                 _ => Unimplemented,
             };
             InstructionRequirement {

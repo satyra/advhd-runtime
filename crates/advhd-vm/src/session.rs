@@ -1,4 +1,5 @@
 use crate::message_window::{MessageWindowRequest, PendingWindow};
+use crate::scene_capture::{PendingCapture, SceneCaptureRequest};
 use crate::{NativeControlVm, NativeProgram, StepOutcome, VmError};
 
 /// Immutable-program call subset. The host owns name resolution and script versions.
@@ -8,6 +9,8 @@ pub struct NativeScriptVm<'program, 'bytes> {
     max_depth: usize,
     pub(crate) pending_window: Option<PendingWindow>,
     pub(crate) next_window_id: u64,
+    pub(crate) pending_capture: Option<PendingCapture>,
+    pub(crate) next_capture_id: u64,
 }
 
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
@@ -18,6 +21,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             max_depth,
             pending_window: None,
             next_window_id: 0,
+            pending_capture: None,
+            next_capture_id: 0,
         }
     }
 
@@ -35,6 +40,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         if let Some(pending) = self.pending_window {
             return Ok(ScriptStepOutcome::WaitingForMessageWindow(pending.request));
         }
+        if let Some(pending) = self.pending_capture {
+            return Ok(ScriptStepOutcome::WaitingForSceneCapture(pending.request));
+        }
         let pc = self.control.pc;
         let position = self
             .control
@@ -45,6 +53,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             return Ok(ScriptStepOutcome::Control(StepOutcome::AtEndOfBody));
         };
         match instruction.opcode {
+            0x64 => self
+                .begin_scene_capture(instruction.operands[0], instruction.next_pc)
+                .map(ScriptStepOutcome::SceneCaptureRequested),
             0x16 => self
                 .begin_message_window(
                     instruction.operands[0],
@@ -94,6 +105,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptStepOutcome {
+    SceneCaptureRequested(SceneCaptureRequest),
+    WaitingForSceneCapture(SceneCaptureRequest),
     MessageWindowRequested(MessageWindowRequest),
     WaitingForMessageWindow(MessageWindowRequest),
     Control(StepOutcome),
@@ -103,6 +116,10 @@ pub enum ScriptStepOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionError {
+    NoSceneCaptureRequest,
+    SceneCaptureTokenMismatch { expected: u64, received: u64 },
+    SceneCaptureIdsExhausted,
+    UnsupportedSceneCaptureMode { pc: usize, mode: u8 },
     NoMessageWindowRequest,
     MessageWindowTokenMismatch { expected: u64, received: u64 },
     MessageWindowPhaseMismatch,
@@ -116,6 +133,16 @@ pub enum SessionError {
 impl std::fmt::Display for SessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::NoSceneCaptureRequest => write!(f, "no pending scene capture request"),
+            Self::SceneCaptureTokenMismatch { expected, received } => write!(
+                f,
+                "scene capture request mismatch: expected {expected}, received {received}"
+            ),
+            Self::SceneCaptureIdsExhausted => write!(f, "scene capture request id space exhausted"),
+            Self::UnsupportedSceneCaptureMode { pc, mode } => write!(
+                f,
+                "VM at 0x{pc:X}: unsupported scene capture mode 0x{mode:02X}"
+            ),
             Self::NoMessageWindowRequest => write!(f, "no pending message window request"),
             Self::MessageWindowTokenMismatch { expected, received } => write!(
                 f,

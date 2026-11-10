@@ -15,7 +15,7 @@ fn inventories_beyond_first_blocker_without_claiming_host_support() {
             .map(|r| r.requirement)
             .collect::<Vec<_>>(),
         [
-            RuntimeRequirement::Unimplemented,
+            RuntimeRequirement::SceneCaptureHost,
             RuntimeRequirement::MessageWindowHost,
             RuntimeRequirement::ScriptResolver,
             RuntimeRequirement::ReturnFrame,
