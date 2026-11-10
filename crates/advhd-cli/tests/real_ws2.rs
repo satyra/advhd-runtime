@@ -396,7 +396,7 @@ fn step_real_ws2_control_subset() {
                     0x09 => {
                         let config = i.operands[0];
                         let index = i16::from_le_bytes(i.operands[1..3].try_into().unwrap());
-                        if config > 4 {
+                        if config & 0x7f > 4 {
                             let mut vm = NativeControlVm::new(&program, vec![], i.pc).unwrap();
                             assert_eq!(
                                 vm.step(),
@@ -406,21 +406,29 @@ fn step_real_ws2_control_subset() {
                             continue;
                         }
                         assert!(index >= 0);
-                        let rhs = f32::from_le_bytes(i.operands[3..7].try_into().unwrap());
-                        let mut vm = NativeControlVm::with_numbers(
-                            &program,
-                            vec![],
-                            vec![2.0; index as usize + 2],
-                            i.pc,
-                        )
-                        .unwrap();
-                        if config == 4 && rhs == 0.0 {
+                        let raw_rhs = f32::from_le_bytes(i.operands[3..7].try_into().unwrap());
+                        let mut count = index as usize + 2;
+                        let rhs = if config & 0x80 != 0 {
+                            assert!(
+                                raw_rhs.is_finite()
+                                    && (0.0..1_000_000.0).contains(&raw_rhs.trunc()),
+                                "sample indirect index outside fixture budget"
+                            );
+                            count = count.max(raw_rhs as usize + 2);
+                            2.0
+                        } else {
+                            raw_rhs
+                        };
+                        let mut vm =
+                            NativeControlVm::with_numbers(&program, vec![], vec![2.0; count], i.pc)
+                                .unwrap();
+                        if config & 0x7f == 4 && rhs == 0.0 {
                             assert_eq!(vm.step(), Err(VmError::DivisionByZero { pc: i.pc }));
                             assert_eq!(vm.pc(), i.pc);
                             assert_eq!(vm.numbers()[index as usize], 2.0);
                             zero_divisions += 1;
                         } else {
-                            let expected = match config {
+                            let expected = match config & 0x7f {
                                 0 => rhs,
                                 1 => rhs + 2.0,
                                 2 => 2.0 - rhs,

@@ -99,7 +99,7 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
             }
             0x09 => {
                 let config = args[0];
-                if config > 4 {
+                if config & 0x7f > 4 {
                     return Err(VmError::UnsupportedArithmetic {
                         pc: self.pc,
                         config,
@@ -107,8 +107,11 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
                 }
                 let index = self.number_index(&args[1..])?;
                 let left = self.numbers[index];
-                let right = f32::from_le_bytes(args[3..7].try_into().unwrap());
-                let value = match config {
+                let mut right = f32::from_le_bytes(args[3..7].try_into().unwrap());
+                if config & 0x80 != 0 {
+                    right = self.indirect_number(right)?;
+                }
+                let value = match config & 0x7f {
                     0 => right,
                     1 => right + left,
                     2 => left - right,
@@ -121,15 +124,21 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
             }
             0x01 => {
                 let config = args[0];
-                if config > 5 && !(0x80..=0x85).contains(&config) {
+                if config > 5
+                    && !(0x80..=0x85).contains(&config)
+                    && !(0xc0..=0xc5).contains(&config)
+                {
                     return Err(VmError::UnsupportedCondition {
                         pc: self.pc,
                         config,
                     });
                 }
-                let right = f32::from_le_bytes(args[3..7].try_into().unwrap());
+                let mut right = f32::from_le_bytes(args[3..7].try_into().unwrap());
                 let condition = if config & 0x80 != 0 {
                     let left = self.numbers[self.number_index(&args[1..])?];
+                    if config & 0x40 != 0 {
+                        right = self.indirect_number(right)?;
+                    }
                     match config & 0x3f {
                         0 => left >= right,
                         1 => left <= right,
@@ -181,6 +190,25 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
         })
     }
 
+    fn indirect_number(&self, value: f32) -> Result<f32, VmError> {
+        // CVTTSS2SI is not Rust's saturating float-to-int cast.
+        if !(-2147483648.0..2147483648.0).contains(&value) {
+            return Err(VmError::InvalidIndirectNumberIndex {
+                pc: self.pc,
+                bits: value.to_bits(),
+            });
+        }
+        let index = value as i32;
+        if index < 0 || index as usize >= self.numbers.len() {
+            return Err(VmError::IndirectNumberIndexOutOfBounds {
+                pc: self.pc,
+                index,
+                count: self.numbers.len(),
+            });
+        }
+        Ok(self.numbers[index as usize])
+    }
+
     fn number_index(&self, bytes: &[u8]) -> Result<usize, VmError> {
         let index = i16::from_le_bytes(bytes[..2].try_into().unwrap());
         if index < 0 || index as usize >= self.numbers.len() {
@@ -221,6 +249,8 @@ pub enum VmError {
     UnsupportedCondition { pc: usize, config: u8 },
     UnsupportedArithmetic { pc: usize, config: u8 },
     DivisionByZero { pc: usize },
+    InvalidIndirectNumberIndex { pc: usize, bits: u32 },
+    IndirectNumberIndexOutOfBounds { pc: usize, index: i32, count: usize },
     NumberIndexOutOfBounds { pc: usize, index: i16, count: usize },
     FlagIndexOutOfBounds { pc: usize, index: i16, count: usize },
 }
@@ -249,6 +279,14 @@ impl std::fmt::Display for VmError {
                 write!(f, "VM at 0x{pc:X}: unsupported arithmetic 0x{config:02X}")
             }
             Self::DivisionByZero { pc } => write!(f, "VM at 0x{pc:X}: division by zero"),
+            Self::InvalidIndirectNumberIndex { pc, bits } => write!(
+                f,
+                "VM at 0x{pc:X}: invalid indirect index bits 0x{bits:08X}"
+            ),
+            Self::IndirectNumberIndexOutOfBounds { pc, index, count } => write!(
+                f,
+                "VM at 0x{pc:X}: indirect number index {index} outside count {count}"
+            ),
             Self::NumberIndexOutOfBounds { pc, index, count } => write!(
                 f,
                 "VM at 0x{pc:X}: number index {index} outside count {count}"

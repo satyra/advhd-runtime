@@ -688,9 +688,9 @@ fn numeric_comparisons_and_failures() {
             },
         ),
         (
-            128,
+            133,
             0,
-            VmError::UnsupportedArithmetic { pc: 0, config: 128 },
+            VmError::UnsupportedArithmetic { pc: 0, config: 133 },
         ),
     ] {
         let mut body = vec![9, op];
