@@ -1,5 +1,5 @@
 use advhd_vm::{
-    consume_matched_transition, consume_unmatched_transition, TransitionCompletionHost,
+    consume_selected_transition, consume_transition_notification, TransitionCompletionHost,
 };
 
 struct Host {
@@ -34,13 +34,13 @@ fn completion_consumption_matches_original_dispatch_branches() {
         };
         let mut active = true;
         if values[0] == "1" {
-            consume_matched_transition(
+            consume_selected_transition(
                 (values[1] == "1").then_some(&mut host),
                 values[2] == "1",
                 &mut active,
             );
         } else {
-            consume_unmatched_transition(&mut host, values[2] == "1", &mut active);
+            consume_transition_notification(&mut host, values[2] == "1", &mut active);
         }
         assert_eq!(active, values[4] == "1", "{row}");
         let expected = if values[5] == "-" { "" } else { values[5] };

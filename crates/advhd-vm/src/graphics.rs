@@ -75,7 +75,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         state: GraphicsHostState,
         resolve_script: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
-        if self.pending_window.is_some() || self.pending_capture.is_some() {
+        if self.pending_window.is_some()
+            || self.pending_capture.is_some()
+            || self.transition.waiting
+        {
             return self
                 .step_with_scene(scene, resolve_script)
                 .map_err(GraphicsStepError::Session);

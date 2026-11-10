@@ -14,10 +14,11 @@ pub trait TransitionCompletionHost {
     fn reset_special_layers(&mut self);
 }
 
-/// The caller removes a matched registration before entering this function,
-/// as the native queue dispatcher does. Unmatched events do not clear capture.
-/// `scene == None` is the verified matched-event early-exit path only.
-pub fn consume_matched_transition(
+/// The dispatcher selected a registration by index (e.g. incoming type 0 with
+/// node +64 != 0), then removed it. This is NOT ordinary type-6 completion:
+/// matching type 6 removes its registration inside 520600 and returns -1.
+/// `scene == None` is the verified selected-registration early-exit path.
+pub fn consume_selected_transition(
     scene: Option<&mut impl TransitionCompletionHost>,
     notifications: bool,
     transition_active: &mut bool,
@@ -32,8 +33,9 @@ pub fn consume_matched_transition(
     *transition_active = false;
 }
 
-/// Native 472F0D: asynchronous completion with no matching registration.
-pub fn consume_unmatched_transition(
+/// Native 472F0D: ordinary completion after matcher returns -1, including a
+/// type-6 match that already removed its empty-callback wait registration.
+pub fn consume_transition_notification(
     scene: &mut impl TransitionCompletionHost,
     notifications: bool,
     transition_active: &mut bool,

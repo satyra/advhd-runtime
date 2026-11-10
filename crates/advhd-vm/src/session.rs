@@ -4,6 +4,7 @@ use crate::{NativeControlVm, NativeProgram, StepOutcome, VmError};
 
 /// Immutable-program call subset. The host owns name resolution and script versions.
 pub struct NativeScriptVm<'program, 'bytes> {
+    pub(crate) transition: crate::transition_session::TransitionSession,
     pub(crate) control: NativeControlVm<'program, 'bytes>,
     pub(crate) frames: Vec<(&'program NativeProgram<'bytes>, usize)>,
     max_depth: usize,
@@ -16,6 +17,7 @@ pub struct NativeScriptVm<'program, 'bytes> {
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     pub fn new(control: NativeControlVm<'program, 'bytes>, max_depth: usize) -> Self {
         Self {
+            transition: Default::default(),
             control,
             frames: Vec::new(),
             max_depth,
@@ -37,6 +39,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         &mut self,
         mut resolve: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
     ) -> Result<ScriptStepOutcome, SessionError> {
+        if self.transition.waiting {
+            return Ok(ScriptStepOutcome::WaitingForTransition);
+        }
         if let Some(pending) = self.pending_window {
             return Ok(ScriptStepOutcome::WaitingForMessageWindow(pending.request));
         }
@@ -105,13 +110,26 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptStepOutcome {
+    WaitingForTransition,
+    TransitionDispatched {
+        from: usize,
+        to: usize,
+        started: bool,
+        batch_end: bool,
+    },
     SceneCaptureRequested(SceneCaptureRequest),
     WaitingForSceneCapture(SceneCaptureRequest),
     MessageWindowRequested(MessageWindowRequest),
     WaitingForMessageWindow(MessageWindowRequest),
     Control(StepOutcome),
-    Called { from: usize, return_pc: usize },
-    Returned { from: usize, to: usize },
+    Called {
+        from: usize,
+        return_pc: usize,
+    },
+    Returned {
+        from: usize,
+        to: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,0 +1,151 @@
+use advhd_script::native_effects::{EffectDiagnosticError, TimingPlan, TransitionParameters};
+
+use crate::{
+    consume_transition_notification, NativeScriptVm, OneShotTransitionDriver, ScriptStepOutcome,
+    SessionError, TransitionClock, TransitionCompletionHost, TransitionTick,
+};
+
+/// One script execution context, empty callback-string subset of opcode 65.
+#[derive(Default)]
+pub(crate) struct TransitionSession {
+    driver: OneShotTransitionDriver,
+    pub(crate) waiting: bool,
+    active: bool,
+    completions_pending: usize,
+}
+
+/// Backend work which opcode 65 actually needs. No implicit success backend.
+/// Preparation includes the resource-cache/prefetch boundary (4421E0/484E20);
+/// it must preserve execution state. All methods operate on the same scene.
+pub trait TransitionHost: TransitionCompletionHost {
+    type Error;
+    fn prepare_transition_resources(&mut self) -> Result<(), Self::Error>;
+    fn capture_present(&self) -> bool;
+    fn effect_available(&self, index: u16) -> bool;
+    /// Initialize/select the effect before its clock becomes active.
+    fn select_transition(&mut self, index: u16, style: u8) -> Result<(), Self::Error>;
+    /// Zero-duration 65 clears captured-layer state, but does not invoke 515A90
+    /// or cancel an already running controller clock.
+    fn clear_captured_layer(&mut self);
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TransitionSettings {
+    pub speed: i32,
+    pub first_tick_cap: u32,
+}
+
+#[derive(Debug)]
+pub enum TransitionError<E> {
+    Session(SessionError),
+    NotTransition { pc: usize },
+    CallbackUnsupported { pc: usize },
+    Timing(EffectDiagnosticError),
+    Host(E),
+}
+
+impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
+    /// Explicit 65 dispatch. Other instruction families retain their own hosts.
+    /// A successful dispatch with capture present ends the current native batch,
+    /// even in asynchronous mode 0; the caller must yield at that boundary.
+    pub fn step_transition<H: TransitionHost>(
+        &mut self,
+        host: &mut H,
+        settings: TransitionSettings,
+    ) -> Result<ScriptStepOutcome, TransitionError<H::Error>> {
+        if self.pending_window.is_some()
+            || self.pending_capture.is_some()
+            || self.transition.waiting
+        {
+            return self.step(|_| None).map_err(TransitionError::Session);
+        }
+        let from = self.control.pc;
+        if self.location().opcode != Some(0x65) {
+            return Err(TransitionError::NotTransition { pc: from });
+        }
+        let instruction = self.control.program.instructions[self
+            .control
+            .program
+            .index(from)
+            .map_err(|e| TransitionError::Session(SessionError::Control(e)))?];
+        let parameters = TransitionParameters::parse(instruction.operands)
+            .expect("profile decoder validated 65 operands");
+        if !parameters.resource.is_empty() {
+            return Err(TransitionError::CallbackUnsupported { pc: from });
+        }
+        // Validate supported numeric input before touching host state.
+        let timing = parameters
+            .timing_plan(settings.speed)
+            .map_err(TransitionError::Timing)?;
+        host.prepare_transition_resources()
+            .map_err(TransitionError::Host)?;
+        let capture = host.capture_present();
+        let mut started = false;
+        if capture {
+            match timing {
+                TimingPlan::Clear => host.clear_captured_layer(),
+                TimingPlan::Start {
+                    primary_ticks,
+                    secondary_ticks,
+                } => {
+                    // 4990A0 rejects occupied clocks before checking the effect.
+                    if self.transition.driver.clock().is_none()
+                        && host.effect_available(parameters.effective_index())
+                    {
+                        host.select_transition(parameters.effective_index(), parameters.style)
+                            .map_err(TransitionError::Host)?;
+                        started = self.transition.driver.try_start(
+                            TransitionClock::new(
+                                primary_ticks,
+                                secondary_ticks,
+                                settings.first_tick_cap,
+                            ),
+                            true,
+                        );
+                    }
+                    // Original handler ignores the start result: a missing effect
+                    // can leave a registered wait unresolved. Never auto-complete it.
+                    self.transition.active = true;
+                    self.transition.waiting = parameters.mode != 0;
+                }
+            }
+        }
+        self.control.pc = instruction.next_pc;
+        Ok(ScriptStepOutcome::TransitionDispatched {
+            from,
+            to: instruction.next_pc,
+            started,
+            batch_end: capture,
+        })
+    }
+
+    /// Controller ticks generate an event, not a script acknowledgement.
+    pub fn advance_transition(&mut self, delta: u32) -> TransitionTick {
+        let tick = self.transition.driver.advance(delta);
+        self.transition.completions_pending += usize::from(tick.completion_event);
+        tick
+    }
+
+    /// Consume only an event actually emitted by the owned controller. The
+    /// single-context empty-callback subset has at most one blocking registration.
+    /// Returns false without host side effects when no completion was produced.
+    pub fn consume_transition_completion(
+        &mut self,
+        host: &mut impl TransitionCompletionHost,
+        notifications: bool,
+    ) -> bool {
+        if self.transition.completions_pending == 0 {
+            return false;
+        }
+        self.transition.completions_pending -= 1;
+        // 520600 removes the matching empty-callback registration and returns
+        // -1. The outer dispatcher therefore takes 472F0D, even for a wait.
+        self.transition.waiting = false;
+        consume_transition_notification(host, notifications, &mut self.transition.active);
+        true
+    }
+
+    pub fn transition_active(&self) -> bool {
+        self.transition.active
+    }
+}

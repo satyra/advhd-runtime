@@ -8,6 +8,8 @@ pub enum RuntimeRequirement {
     ReturnFrame,
     MessageWindowHost,
     SceneCaptureHost,
+    TransitionHost,
+    UnsupportedTransitionCallback,
     SceneStateHost,
     StandardGraphicsHost,
     SingleLayerOrderScene,
@@ -62,6 +64,8 @@ impl NativeProgram<'_> {
                 0x37 => UnsupportedLayerSelector,
                 0x64 if instruction.operands[0] == 0 => SceneCaptureHost,
                 0x64 => UnsupportedSceneCaptureMode(instruction.operands[0]),
+                0x65 if instruction.operands[12..] == [0] => TransitionHost,
+                0x65 => UnsupportedTransitionCallback,
                 _ => Unimplemented,
             };
             InstructionRequirement {

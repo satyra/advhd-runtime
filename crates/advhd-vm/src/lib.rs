@@ -14,11 +14,13 @@ pub use clear_layer::clear_layer_cancels_event;
 mod transition_clock;
 mod transition_completion;
 mod transition_driver;
+mod transition_session;
 pub use transition_clock::{TransitionClock, TransitionClockPhase};
 pub use transition_completion::{
-    consume_matched_transition, consume_unmatched_transition, TransitionCompletionHost,
+    consume_selected_transition, consume_transition_notification, TransitionCompletionHost,
 };
 pub use transition_driver::{OneShotTransitionDriver, TransitionTick};
+pub use transition_session::{TransitionError, TransitionHost, TransitionSettings};
 mod scene_capture;
 mod session;
 pub use coverage::{InstructionRequirement, RuntimeRequirement};
