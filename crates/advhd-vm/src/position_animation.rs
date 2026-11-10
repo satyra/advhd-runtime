@@ -1,0 +1,117 @@
+use crate::{AnimationCurve, OneShotAnimationScalar, TransitionClockPhase};
+use std::collections::{BTreeMap, VecDeque};
+
+#[derive(Debug, Clone, Copy)]
+pub struct PositionAnimationSegment {
+    pub displacement: [f32; 2],
+    pub curve: AnimationCurve,
+    pub duration: u32,
+    pub delay: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionAnimationError {
+    AlreadyRunning,
+    MissingName,
+}
+
+#[derive(Default)]
+struct NamedPositionAnimation {
+    segments: Vec<PositionAnimationSegment>,
+    queue: VecDeque<PositionAnimationSegment>,
+    active: Option<[OneShotAnimationScalar; 2]>,
+    running: bool,
+    remaining_replays: u16,
+}
+
+/// Group-1 paired XY channels and finite whole-sequence replay subset.
+/// Register/start while running is not modeled. No hidden script wait release.
+#[derive(Default)]
+pub struct PositionAnimationBank {
+    named: BTreeMap<Vec<u16>, NamedPositionAnimation>,
+}
+
+impl PositionAnimationBank {
+    pub fn register(
+        &mut self,
+        name: Vec<u16>,
+        segment: PositionAnimationSegment,
+    ) -> Result<(), PositionAnimationError> {
+        let animation = self.named.entry(name).or_default();
+        if animation.running {
+            return Err(PositionAnimationError::AlreadyRunning);
+        }
+        animation.segments.push(segment);
+        Ok(())
+    }
+    /// Nonzero override counts additional complete sequence replays.
+    pub fn start(&mut self, name: &[u16], replays: u16) -> Result<(), PositionAnimationError> {
+        let animation = self
+            .named
+            .get_mut(name)
+            .ok_or(PositionAnimationError::MissingName)?;
+        if animation.running {
+            return Err(PositionAnimationError::AlreadyRunning);
+        }
+        animation.queue = animation.segments.iter().copied().collect();
+        animation.remaining_replays = replays;
+        animation.running = true;
+        Ok(())
+    }
+    pub fn contains(&self, name: &[u16]) -> bool {
+        self.named.contains_key(name)
+    }
+    /// Apply increments in name/channel order, retaining f32 rounding per write.
+    /// Return completed names for the caller's event queue, not wait release.
+    pub fn advance(
+        &mut self,
+        position: &mut [f32; 3],
+        delta: u32,
+        first_tick_cap: u32,
+    ) -> Vec<Vec<u16>> {
+        let mut completed = vec![];
+        for (name, animation) in &mut self.named {
+            if !animation.running {
+                continue;
+            }
+            if animation.active.is_none() {
+                let segment = animation
+                    .queue
+                    .pop_front()
+                    .expect("running animation has a queued segment");
+                animation.active = Some(segment.displacement.map(|value| {
+                    OneShotAnimationScalar::new(
+                        segment.curve,
+                        value,
+                        segment.duration,
+                        segment.delay,
+                        first_tick_cap,
+                    )
+                }));
+            }
+            let tracks = animation.active.as_mut().unwrap();
+            for (position, track) in position[..2].iter_mut().zip(tracks.iter_mut()) {
+                *position += track.advance(delta);
+            }
+            if tracks
+                .iter()
+                .all(|track| track.phase() == TransitionClockPhase::Finished)
+            {
+                animation.active = None;
+                // Next segment starts without consuming this frame's overshoot.
+                if animation.queue.is_empty() {
+                    if animation.remaining_replays != 0 {
+                        animation.remaining_replays -= 1;
+                        animation.queue = animation.segments.iter().copied().collect();
+                    } else {
+                        completed.push(name.clone());
+                    }
+                }
+            }
+        }
+        for name in &completed {
+            self.named.remove(name);
+        }
+        completed
+    }
+}

@@ -992,6 +992,34 @@ fn opening_state_trace(include_transition: bool, include_next_layer: bool) {
         }
     };
     let mut scan = Decoder::new(&body, Profile::AdvHd19910Candidate);
+    if include_next_layer {
+        use advhd_script::native_animation::{AnimationParameters, AnimationWaitParameters};
+        let mut animation_scan = Decoder::new(&body, Profile::AdvHd19910Candidate);
+        let mut counts = [0; 2];
+        while let Some(i) = animation_scan.next_instruction().unwrap() {
+            match i.opcode {
+                0x14 => break,
+                0x47 => {
+                    let p = AnimationParameters::parse(i.operands).unwrap();
+                    assert_eq!(p.group, 1);
+                    assert!(matches!(p.curve, 1 | 2));
+                    assert_eq!(p.repeat, 0);
+                    counts[0] += 1;
+                }
+                0x48 => {
+                    let p = AnimationWaitParameters::parse(i.operands).unwrap();
+                    assert!(matches!(p.repeat_override, 0 | 1));
+                    assert!(matches!(p.wait_mode, 0 | 2));
+                    assert_eq!(p.flag, 0);
+                    assert!(p.callback.is_empty());
+                    counts[1] += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(counts, [9, 4]);
+        eprintln!("OPENING_ANIMATION_PARAMETERS create=9 start=4 parsed=true executed=false");
+    }
     let mut graphics_names = Vec::new();
     while let Some(i) = scan.next_instruction().unwrap() {
         if i.opcode == 0x33 {

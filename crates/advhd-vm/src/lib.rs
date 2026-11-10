@@ -1,8 +1,14 @@
 //! Experimental native-profile control subset. Unsupported effects always stop.
 use advhd_script::{DecodeError, Decoder, Instruction, Profile};
 
+mod animation_scalar;
 mod clear_layer;
+pub use animation_scalar::{AnimationCurve, OneShotAnimationScalar};
 mod graphics;
+mod position_animation;
+pub use position_animation::{
+    PositionAnimationBank, PositionAnimationError, PositionAnimationSegment,
+};
 mod scene;
 pub use graphics::{
     GraphicIdentity, GraphicsHost, GraphicsHostState, GraphicsStepError, ResolvedGraphic,
