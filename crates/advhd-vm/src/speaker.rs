@@ -31,7 +31,8 @@ impl NativeScriptVm<'_, '_> {
         &mut self,
         host: &mut H,
     ) -> Result<ScriptStepOutcome, SpeakerError<H::Error>> {
-        if self.pending_window.is_some()
+        if self.pending_text.is_some()
+            || self.pending_window.is_some()
             || self.pending_capture.is_some()
             || self.transition.waiting
             || self.timers.waiting.is_some()

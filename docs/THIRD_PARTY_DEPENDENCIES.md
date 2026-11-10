@@ -43,3 +43,13 @@ Windows GNU 与 Android ARM64 解析到相同的正常和构建依赖图。`flat
 均为纯 Rust，无 Android/Windows 设备 API。以 Cargo.lock 和发布包许可证为准；
 分发二进制仍须携带对应版权/许可证。Python soundfile/libsndfile 只用于外部独立对照和自有夹具生成，
 不是 Runtime 依赖。自有合成 OGG/PCM 的来源见 tests/fixtures/audio/README.md。
+
+
+## 真实文本测试的编码依赖（2026-11-10）
+
+`advhd-cli` 的 dev-dependency `encoding_rs` 0.8.35 用于真实样本 GBK 解码，
+使用无替换字符的严格接口。已核对本地锁定发布包 manifest：
+许可证表达式 `(Apache-2.0 OR MIT) AND BSD-3-Clause`；许可证随发布包提供。
+Cargo.lock 记录版本和校验值。该依赖是纯 Rust，目前只参与测试，
+未放入 VM 或 Android 宿主；其他游戏编码必须由宿主显式选择，不能默认全部 GBK。
+分发包含该依赖的产物时仍须携带发布包要求的版权与许可证文本。

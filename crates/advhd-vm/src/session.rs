@@ -9,6 +9,7 @@ use crate::{NativeControlVm, NativeProgram, StepOutcome, VmError};
 /// queues at the same boundary, and retire notifications from the old timeline.
 #[derive(Clone)]
 pub struct NativeScriptVm<'program, 'bytes> {
+    pub(crate) pending_text: Option<crate::TextWait>,
     pub(crate) speaker_name: Vec<u16>,
     pub(crate) scene_shake: Option<crate::SceneShake>,
     pub(crate) pna_session: crate::pna_session::PnaSession,
@@ -28,6 +29,7 @@ pub struct NativeScriptVm<'program, 'bytes> {
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     pub fn new(control: NativeControlVm<'program, 'bytes>, max_depth: usize) -> Self {
         Self {
+            pending_text: None,
             speaker_name: Vec::new(),
             scene_shake: None,
             pna_session: Default::default(),
@@ -56,6 +58,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         &mut self,
         mut resolve: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
     ) -> Result<ScriptStepOutcome, SessionError> {
+        if let Some(wait) = self.pending_text {
+            return Ok(ScriptStepOutcome::WaitingForText(wait));
+        }
         if self.pna_session.waiting.is_some() {
             return Ok(ScriptStepOutcome::WaitingForPnaAnimation);
         }
@@ -136,6 +141,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptStepOutcome {
+    TextDispatched(crate::TextWait),
+    WaitingForText(crate::TextWait),
     WaitingForAnimation,
     WaitingForPnaAnimation,
     AnimationDispatched {

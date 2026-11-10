@@ -10,22 +10,31 @@ pub struct TextHistoryEntry {
     pub raw_text: Vec<u16>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TextHistoryRecord {
+pub struct TextHistoryRecord<C = Vec<u8>> {
     /// Native scalar +0; interpretation belongs to the message configuration.
     pub mode: u32,
     pub speaker: Vec<u16>,
-    pub checkpoint: Vec<u8>,
+    pub checkpoint: C,
     /// Count of the native 24-byte metadata records, not a script PC.
     pub metadata_index: u32,
     pub entries: Vec<TextHistoryEntry>,
 }
-#[derive(Debug, Default)]
-pub struct UnvoicedTextHistory {
+#[derive(Debug, Clone)]
+pub struct UnvoicedTextHistory<C = Vec<u8>> {
     pending: Vec<TextHistoryEntry>,
-    records: VecDeque<TextHistoryRecord>,
-    previous: Option<TextHistoryRecord>,
+    records: VecDeque<TextHistoryRecord<C>>,
+    previous: Option<TextHistoryRecord<C>>,
 }
-impl UnvoicedTextHistory {
+impl<C> Default for UnvoicedTextHistory<C> {
+    fn default() -> Self {
+        Self {
+            pending: vec![],
+            records: VecDeque::new(),
+            previous: None,
+        }
+    }
+}
+impl<C: Clone> UnvoicedTextHistory<C> {
     /// Caller must reject translation, text overrides and voice metadata before
     /// entering this subset. Such data cannot be silently discarded here.
     pub fn append(&mut self, entry: TextHistoryEntry) {
@@ -34,17 +43,17 @@ impl UnvoicedTextHistory {
     pub fn pending(&self) -> &[TextHistoryEntry] {
         &self.pending
     }
-    pub fn records(&self) -> &VecDeque<TextHistoryRecord> {
+    pub fn records(&self) -> &VecDeque<TextHistoryRecord<C>> {
         &self.records
     }
-    pub fn previous(&self) -> Option<&TextHistoryRecord> {
+    pub fn previous(&self) -> Option<&TextHistoryRecord<C>> {
         self.previous.as_ref()
     }
 
     /// Native normal 14 uses keep_speaker=true and clear_speaker=false.
     /// Returns true iff a nonempty pending batch was archived. The caller must
     /// reset its override state only on true (native allocates a fresh object).
-    pub fn finalize(&mut self, state: HistoryFinalize<'_>, speaker: &mut Vec<u16>) -> bool {
+    pub fn finalize(&mut self, state: HistoryFinalize<C>, speaker: &mut Vec<u16>) -> bool {
         if self.pending.is_empty() {
             return false;
         }
@@ -54,7 +63,7 @@ impl UnvoicedTextHistory {
         let mut record = TextHistoryRecord {
             mode: state.mode,
             speaker: speaker.clone(),
-            checkpoint: state.source_checkpoint.to_vec(),
+            checkpoint: state.source_checkpoint,
             metadata_index: state.metadata_index,
             entries: std::mem::take(&mut self.pending),
         };
@@ -63,7 +72,7 @@ impl UnvoicedTextHistory {
         } else {
             record.speaker.clear();
         }
-        record.checkpoint = state.archive_checkpoint.to_vec();
+        record.checkpoint = state.archive_checkpoint;
         self.records.push_back(record);
         if state.clear_speaker {
             speaker.clear();
@@ -72,10 +81,10 @@ impl UnvoicedTextHistory {
     }
 }
 #[derive(Debug, Clone, Copy)]
-pub struct HistoryFinalize<'a> {
+pub struct HistoryFinalize<C = Vec<u8>> {
     pub mode: u32,
-    pub source_checkpoint: &'a [u8],
-    pub archive_checkpoint: &'a [u8],
+    pub source_checkpoint: C,
+    pub archive_checkpoint: C,
     pub metadata_index: u32,
     pub keep_speaker: bool,
     pub clear_speaker: bool,
@@ -135,8 +144,8 @@ mod tests {
                 u32::from(h.finalize(
                     HistoryFinalize {
                         mode: 7,
-                        source_checkpoint: b"initial",
-                        archive_checkpoint: b"commit",
+                        source_checkpoint: b"initial".to_vec(),
+                        archive_checkpoint: b"commit".to_vec(),
                         metadata_index: 3,
                         keep_speaker: keep != 0,
                         clear_speaker: clear != 0

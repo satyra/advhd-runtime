@@ -112,7 +112,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         state: GraphicsHostState,
         resolve_script: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
-        if self.pending_window.is_some()
+        if self.pending_text.is_some()
+            || self.pending_window.is_some()
             || self.pending_capture.is_some()
             || self.transition.waiting
             || self.timers.waiting.is_some()
@@ -167,7 +168,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         state: GraphicsHostState,
         limits: crate::StringLimits,
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
-        if self.pending_window.is_some()
+        if self.pending_text.is_some()
+            || self.pending_window.is_some()
             || self.pending_capture.is_some()
             || self.transition.waiting
             || self.timers.waiting.is_some()

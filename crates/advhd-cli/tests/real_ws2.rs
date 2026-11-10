@@ -855,6 +855,12 @@ fn real_opening_clears_speaker_before_first_text() {
     opening_state_trace(true, true, true, true, true, true, 2220);
 }
 
+#[test]
+#[ignore = "requires original archives; CPU text/config and injected window/capture events, no rendering"]
+fn real_opening_reaches_first_text_wait() {
+    opening_state_trace(true, true, true, true, true, true, 2278);
+}
+
 fn opening_state_trace(
     include_transition: bool,
     include_next_layer: bool,
@@ -1147,7 +1153,15 @@ fn opening_state_trace(
         .iter()
         .map(|b| b.rotate_right(2))
         .collect();
-    let program = NativeProgram::decode(&body, 1_000_000).unwrap();
+    let script_identity = Path::new(entries[0].name())
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_ascii_uppercase();
+    let program = NativeProgram::decode(&body, 1_000_000)
+        .unwrap()
+        .with_origin(script_identity.clone());
     let mut decoder = Decoder::new(&body, Profile::AdvHd19910Candidate);
     let call_name = loop {
         let i = decoder.next_instruction().unwrap().unwrap();
@@ -1286,6 +1300,7 @@ fn opening_state_trace(
     while let Some(i) = opening_decoder.next_instruction().unwrap() {
         opening_instructions.insert(i.pc, i);
     }
+    #[derive(Clone)]
     struct NameFixture {
         text: Vec<u16>,
         visible: bool,
@@ -1310,6 +1325,135 @@ fn opening_state_trace(
         visible: true,
         calls: vec![],
     };
+    // CPU message adapter, with explicit observed normal-mode configuration.
+    // It retains real state; it does not call Lua or create GPU glyphs.
+    #[derive(Clone)]
+    struct MessageComponent {
+        text: Vec<u16>,
+        active: bool,
+        read_color: bool,
+    }
+    #[derive(Clone)]
+    struct OpeningCheckpoint<'p, 'b> {
+        vm: NativeScriptVm<'p, 'b>,
+        scene: SceneState<StandardGraphic<ImagePayload>, ()>,
+        audio: OpeningAudioFixture,
+        read: BTreeMap<Vec<u16>, ReadLines>,
+        pending: Vec<TextHistoryEntry>,
+        current: TextSubmission,
+        name: NameFixture,
+        message: MessageComponent,
+        captured_scene: Vec<GraphicIdentity>,
+        capture_present: bool,
+        selected_effect: Option<(u16, u8)>,
+        special_resets: usize,
+    }
+    struct MessageHost<'a> {
+        script: &'a str,
+        scene: &'a SceneState<StandardGraphic<ImagePayload>, ()>,
+        audio: &'a OpeningAudioFixture,
+        name: &'a NameFixture,
+        graphics: &'a Host<'a>,
+        component: &'a mut MessageComponent,
+        calls: &'a mut Vec<&'static str>,
+    }
+    impl<'p, 'b: 'p> TextHost<'p, 'b> for MessageHost<'_> {
+        type Error = &'static str;
+        type Checkpoint = Option<Rc<OpeningCheckpoint<'p, 'b>>>;
+        fn decode_text(&self, bytes: &[u8]) -> Result<Vec<u16>, Self::Error> {
+            encoding_rs::GBK
+                .decode_without_bom_handling_and_without_replacement(bytes)
+                .ok_or("invalid GBK text")
+                .map(|s| s.encode_utf16().collect())
+        }
+        fn prepare_unvoiced_text(
+            &self,
+            text: &TextSubmission,
+        ) -> Result<TextHistoryContext<Self::Checkpoint>, Self::Error> {
+            if text.script != self.script.encode_utf16().collect::<Vec<_>>()
+                || self.audio.skip
+                || self.audio.mute
+                || self.audio.associated_scene_objects != 0
+                || self.audio.stored_sound_associations != 0
+                || self
+                    .audio
+                    .sounds
+                    .keys()
+                    .any(|n| n == &text.voice_slot || n == &self.audio.other_voice_key)
+            {
+                return Err("unsupported message configuration or voice association");
+            }
+            // This fixture represents the live normal branch: translation/auto/
+            // overrides absent, message configuration exists, engine E0=0.
+            // No previous source checkpoint before this first message.
+            Ok(TextHistoryContext {
+                mode: 0,
+                source_checkpoint: None,
+                metadata_index: 0,
+            })
+        }
+        fn submit_and_capture(
+            &mut self,
+            vm: &NativeScriptVm<'p, 'b>,
+            text: &TextState<Self::Checkpoint>,
+        ) -> Result<Self::Checkpoint, Self::Error> {
+            if vm.location().origin != Some(self.script) {
+                return Err("script identity mismatch");
+            }
+            let current = text.current.clone().unwrap();
+            let message = MessageComponent {
+                text: current.markup.text.clone(),
+                active: true,
+                read_color: current.was_read,
+            };
+            let saved = OpeningCheckpoint {
+                vm: vm.clone(),
+                scene: self.scene.clone(),
+                audio: self.audio.clone(),
+                read: text.read_lines.clone(),
+                pending: text.history.pending().to_vec(),
+                current,
+                name: self.name.clone(),
+                message: message.clone(),
+                captured_scene: self.graphics.scene_snapshot.clone(),
+                capture_present: self.graphics.injected_capture,
+                selected_effect: self.graphics.selected_effect,
+                special_resets: self.graphics.special_resets,
+            };
+            *self.component = message;
+            self.calls.extend([
+                "setMessageColor(previous_read)",
+                "submit_text",
+                "activate_text",
+                "capture_checkpoint",
+            ]);
+            Ok(Some(Rc::new(saved)))
+        }
+    }
+    let mut text_state = TextState::default();
+    let script_units: Vec<u16> = script_identity.encode_utf16().collect();
+    // Derive addressable IDs from the actual decoded script, not a story constant.
+    let line_count = opening_instructions
+        .values()
+        .filter(|i| i.opcode == 0x14)
+        .map(|i| {
+            advhd_script::native_text::TextParameters::parse(i.operands)
+                .unwrap()
+                .line_id
+        })
+        .max()
+        .unwrap()
+        .checked_add(1)
+        .unwrap();
+    text_state
+        .read_lines
+        .insert(script_units.clone(), ReadLines::new(line_count));
+    let mut message = MessageComponent {
+        text: vec![],
+        active: false,
+        read_color: false,
+    };
+    let mut message_calls = vec![];
     let mut executed = vec![];
     let mut shake_draws = Vec::new();
     let mut shake_completions = 0;
@@ -1332,6 +1476,23 @@ fn opening_state_trace(
                 }
         {
             break;
+        }
+        if location.opcode == Some(0x14) {
+            let mut text_host = MessageHost {
+                script: &script_identity,
+                scene: &scene,
+                audio: audio.as_ref().unwrap(),
+                name: &name_host,
+                graphics: &host,
+                component: &mut message,
+                calls: &mut message_calls,
+            };
+            let result = vm
+                .step_text(&mut text_state, &mut text_host, &script_units)
+                .unwrap();
+            assert!(matches!(result, ScriptStepOutcome::TextDispatched(_)));
+            executed.push(0x14);
+            continue;
         }
         if location.opcode == Some(0x15) {
             vm.step_speaker(&mut name_host).unwrap();
@@ -1867,6 +2028,9 @@ fn opening_state_trace(
         );
         assert!(vm.speaker_name().is_empty());
     }
+    if extended_stop > 2220 {
+        expected.push(0x14);
+    }
     assert_eq!(executed, expected);
     assert_eq!(
         vm.control().pc(),
@@ -1891,6 +2055,65 @@ fn opening_state_trace(
         }
     );
     assert_eq!(vm.depth(), 0);
+    if extended_stop == 2278 {
+        let wait = TextWait {
+            from: 2220,
+            next_pc: 2278,
+        };
+        assert_eq!(vm.pending_text(), Some(wait));
+        assert_eq!(
+            message_calls,
+            [
+                "setMessageColor(previous_read)",
+                "submit_text",
+                "activate_text",
+                "capture_checkpoint"
+            ]
+        );
+        assert!(message.active && !message.read_color);
+        assert!(message.text.contains(&10));
+        assert!(message.text.iter().any(|&c| c > 0x7f));
+        let current = text_state.current.as_ref().unwrap();
+        assert_eq!(current.line_id, 0);
+        assert!(!current.was_read && !current.had_history);
+        assert!(current.markup.input_wait && current.markup.page_marker);
+        assert_eq!(text_state.history.records().len(), 1);
+        assert!(text_state.history.pending().is_empty());
+        assert!(text_state.history.previous().unwrap().checkpoint.is_none());
+        let saved = text_state.history.records()[0].checkpoint.as_ref().unwrap();
+        assert_eq!(saved.vm.location(), vm.location());
+        assert_eq!(saved.vm.pending_text(), Some(wait));
+        assert_eq!(saved.pending, text_state.history.records()[0].entries);
+        assert_eq!(saved.current, *current);
+        assert!(saved.read[&script_units].was_read(0).unwrap());
+        assert_eq!(saved.scene.layer_order(), scene.layer_order());
+        assert_eq!(saved.message.text, message.text);
+        assert!(saved.message.active && !saved.name.visible && saved.name.text.is_empty());
+        assert_eq!(saved.captured_scene, host.scene_snapshot);
+        assert_eq!(saved.capture_present, host.injected_capture);
+        assert_eq!(saved.selected_effect, host.selected_effect);
+        assert_eq!(saved.special_resets, host.special_resets);
+        assert_eq!(saved.audio.detached_sounds.len(), 3);
+        let mut restored = saved.vm.clone();
+        assert_eq!(
+            restored.step(|_| None).unwrap(),
+            ScriptStepOutcome::WaitingForText(wait)
+        );
+        assert_eq!(
+            vm.step_with_scene(&mut scene, |_| None).unwrap(),
+            ScriptStepOutcome::WaitingForText(wait)
+        );
+        assert_eq!(
+            vm.step_speaker(&mut name_host).unwrap(),
+            ScriptStepOutcome::WaitingForText(wait)
+        );
+        assert_eq!(
+            vm.run(100, |_| None, |_| {}).stop,
+            RunStop::WaitingForText(wait)
+        );
+        assert_eq!(vm.control().pc(), 2278);
+        println!("OPENING_TEXT_WAIT from_pc=0 text_pc=2220 waiting_pc=2278 read_id=0 history_records=1 checkpoint=retained_cpu_state restored_wait=true input_completion=false rendered=false device_output=false");
+    }
     if extended_stop == 2220 {
         // Synchronous in-memory component snapshots. This is not yet a full
         // text checkpoint: message objects and history are not dispatched here.
@@ -2047,7 +2270,7 @@ fn opening_state_trace(
             assert_eq!(&vm.control().numbers()[10..14], &[1.0; 4]);
         }
     }
-    println!("OPENING_STATE_TRACE from_pc=0 resumed_pc={} transition_fixture={} host_events=injected resource=original rendered=false native_prefetch=false text_wait_reached=false", vm.control().pc(), include_transition);
+    println!("OPENING_STATE_TRACE from_pc=0 resumed_pc={} transition_fixture={} host_events=injected resource=original rendered=false native_prefetch=false text_wait_reached={}", vm.control().pc(), include_transition, vm.pending_text().is_some());
 }
 
 #[test]

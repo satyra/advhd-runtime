@@ -129,7 +129,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         scene: &mut SceneState<L, E>,
         resolve: impl FnMut(&[u8]) -> Option<&'program crate::NativeProgram<'bytes>>,
     ) -> Result<ScriptStepOutcome, SessionError> {
-        if self.pending_window.is_some()
+        if self.pending_text.is_some()
+            || self.pending_window.is_some()
             || self.pending_capture.is_some()
             || self.transition.waiting
             || self.timers.waiting.is_some()
