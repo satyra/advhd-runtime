@@ -663,6 +663,7 @@ pub fn run_opening_scene_probe_with_bgm(
         associated_scene_objects: 0,
         stored_sound_associations: 0,
         detached_sounds: Vec::new(),
+        detached_bgm: Vec::new(),
     });
     let mut opening_instructions = BTreeMap::new();
     let mut opening_decoder = Decoder::new(&body, Profile::AdvHd19910Candidate);
@@ -2015,6 +2016,7 @@ struct OpeningAudioFixture {
     associated_scene_objects: usize,
     stored_sound_associations: usize,
     detached_sounds: Vec<(FixtureSound, Option<advhd_audio::FadeOut>)>,
+    detached_bgm: Vec<(advhd_audio::PcmVoice, Option<advhd_audio::FadeOut>)>,
 }
 impl advhd_vm::BgmHost for OpeningAudioFixture {
     type Error = String;
@@ -2178,19 +2180,35 @@ impl advhd_vm::AudioStopHost for OpeningAudioFixture {
     fn decode_stop_pattern(&mut self, b: &[u8]) -> Result<Vec<u16>, String> {
         <Self as advhd_vm::BgmHost>::decode_slot(self, b)
     }
+    fn fade_exact_slot(&mut self, slot: &[u16], ticks: u32) -> Result<(), String> {
+        let fade = std::num::NonZeroU32::new(ticks)
+            .map(|duration| advhd_audio::FadeOut::new(0, duration, 1000).unwrap());
+        if self.voice.as_ref().is_some_and(|(name, _, _)| name == slot) {
+            let (_, _, voice) = self.voice.take().unwrap();
+            self.detached_bgm.push((voice, fade));
+        } else if let Some(sound) = self.sounds.remove(slot) {
+            self.detached_sounds.push((sound, fade));
+        }
+        Ok(())
+    }
+
     fn stop_literal_matches(
         &mut self,
         p: &[u16],
         request: advhd_vm::AudioStop,
     ) -> Result<(), String> {
         let matches = |n: &[u16]| p.is_empty() || n.windows(p.len()).any(|s| s == p);
-        // This fixture implements SE only. Reject a BGM match before mutation.
+        // Only exact-slot BGM fades are verified. Immediate pattern stops
+        // may remove the BGM along with matched SE slots.
         if self
             .voice
             .as_ref()
             .is_some_and(|(slot, _, _)| matches(slot))
         {
-            return Err("BGM fade ownership is not implemented by this fixture".into());
+            if request != advhd_vm::AudioStop::Immediate {
+                return Err("BGM pattern fade is not implemented by this fixture".into());
+            }
+            self.voice = None;
         }
         let names: Vec<_> = self.sounds.keys().filter(|n| matches(n)).cloned().collect();
         for name in names {

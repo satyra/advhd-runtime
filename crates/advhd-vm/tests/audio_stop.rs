@@ -3,12 +3,21 @@ use advhd_vm::*;
 struct Host {
     calls: Vec<(Vec<u16>, AudioStop)>,
     fail: bool,
+    exact: Vec<(Vec<u16>, u32)>,
 }
 impl AudioStopHost for Host {
     type Error = ();
     fn decode_stop_pattern(&mut self, b: &[u8]) -> Result<Vec<u16>, ()> {
         Ok(b.iter().map(|&b| b as u16).collect())
     }
+    fn fade_exact_slot(&mut self, slot: &[u16], ticks: u32) -> Result<(), ()> {
+        if self.fail {
+            return Err(());
+        }
+        self.exact.push((slot.to_vec(), ticks));
+        Ok(())
+    }
+
     fn stop_literal_matches(&mut self, p: &[u16], r: AudioStop) -> Result<(), ()> {
         if self.fail {
             return Err(());
@@ -80,5 +89,45 @@ fn unknown_patterns_and_nonfinite_time_do_not_dispatch() {
             .is_err());
         assert!(host.calls.is_empty());
         assert_eq!(vm.control().pc(), 0);
+    }
+}
+
+#[test]
+fn bgm_stop_uses_pattern_at_zero_and_exact_slot_for_fade() {
+    for seconds in [0.0_f32, -0.0, 0.0001, 0.5, -1.0] {
+        let mut code = b"\x1fbgm01\0".to_vec();
+        code.extend(seconds.to_le_bytes());
+        let program = NativeProgram::decode(&code, 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let mut host = Host::default();
+        let result = vm.step_audio_stop(
+            &mut host,
+            StringLimits {
+                max_expansions: 1,
+                max_units: 32,
+            },
+        );
+        let slot: Vec<_> = "bgm01".encode_utf16().collect();
+        if seconds < 0.0 {
+            assert!(matches!(
+                result,
+                Err(AudioStopError::UnsupportedTime { .. })
+            ));
+            assert_eq!(vm.control().pc(), 0);
+            assert!(host.exact.is_empty() && host.calls.is_empty());
+        } else {
+            assert!(matches!(
+                result.unwrap(),
+                ScriptStepOutcome::Control(StepOutcome::Advanced { opcode: 0x1f, .. })
+            ));
+            assert_eq!(vm.control().pc(), code.len());
+            if seconds == 0.0 {
+                assert_eq!(host.calls, [(slot, AudioStop::Immediate)]);
+                assert!(host.exact.is_empty());
+            } else {
+                assert_eq!(host.exact, [(slot, if seconds == 0.5 { 500 } else { 0 })]);
+                assert!(host.calls.is_empty());
+            }
+        }
     }
 }

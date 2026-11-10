@@ -15,6 +15,9 @@ pub enum AudioStop {
 pub trait AudioStopHost {
     type Error;
     fn decode_stop_pattern(&mut self, bytes: &[u8]) -> Result<Vec<u16>, Self::Error>;
+    /// Detach one exact slot, retaining its voice through the requested fade.
+    fn fade_exact_slot(&mut self, slot: &[u16], ticks: u32) -> Result<(), Self::Error>;
+
     fn stop_literal_matches(
         &mut self,
         pattern: &[u16],
@@ -47,7 +50,7 @@ impl NativeScriptVm<'_, '_> {
             return self.step(|_| None).map_err(AudioStopError::Session);
         }
         let pc = self.control.pc;
-        if self.location().opcode != Some(0x29) {
+        if !matches!(self.location().opcode, Some(0x1f | 0x29)) {
             return Err(AudioStopError::NotAudioStop { pc });
         }
         let index = self
@@ -56,21 +59,24 @@ impl NativeScriptVm<'_, '_> {
             .index(pc)
             .map_err(|e| AudioStopError::Session(SessionError::Control(e)))?;
         let i = self.control.program.instructions[index];
-        let p = AudioStopParameters::parse(i.operands).expect("validated 29 layout");
+        let p = AudioStopParameters::parse(i.operands).expect("validated audio stop layout");
         let decoded = host
             .decode_stop_pattern(p.pattern)
             .map_err(AudioStopError::Host)?;
-        let pattern = self
-            .named_strings
-            .resolve(&decoded, StringMode::Expanded, limits)
-            .map_err(AudioStopError::Name)?;
+        let pattern = if i.opcode == 0x29 {
+            self.named_strings
+                .resolve(&decoded, StringMode::Expanded, limits)
+                .map_err(AudioStopError::Name)?
+        } else {
+            decoded
+        };
         if pattern
             .iter()
             .any(|&c| c > 127 || b".\\^$*+?()[]{}|".contains(&(c as u8)))
         {
             return Err(AudioStopError::UnsupportedPattern { pc });
         }
-        if !p.seconds.is_finite() {
+        if !p.seconds.is_finite() || (i.opcode == 0x1f && p.seconds < 0.0) {
             return Err(AudioStopError::UnsupportedTime {
                 pc,
                 bits: p.seconds.to_bits(),
@@ -90,13 +96,16 @@ impl NativeScriptVm<'_, '_> {
         } else {
             AudioStop::Immediate
         };
-        host.stop_literal_matches(&pattern, request)
-            .map_err(AudioStopError::Host)?;
+        match (i.opcode, request) {
+            (0x1f, AudioStop::Fade { ticks }) => host.fade_exact_slot(&pattern, ticks),
+            _ => host.stop_literal_matches(&pattern, request),
+        }
+        .map_err(AudioStopError::Host)?;
         self.control.pc = i.next_pc;
         Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
             from: pc,
             to: i.next_pc,
-            opcode: 0x29,
+            opcode: i.opcode,
         }))
     }
 }
