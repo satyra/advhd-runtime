@@ -720,3 +720,59 @@ fn step_real_ws2_control_subset() {
     println!("NUMERIC condition_steps={numeric_conditions} writes={numeric_writes} unsupported_arithmetic={unsupported_arithmetic} zero_divisions={zero_divisions}");
     println!("CONTROL scripts={scripts} flag_writes={writes} direct_jumps={jumps} flag_condition_steps={conditions} unsupported_condition_records={unsupported_conditions}");
 }
+
+#[test]
+#[ignore = "requires explicit opening archive and Lua-resolved graphics archive; does not execute opcode 33"]
+fn decode_real_opening_graphics_resource() {
+    use advhd_script::native_graphics::GraphicsLoadParameters;
+    let script_path =
+        PathBuf::from(env::var_os("ADVHD_ARCHIVE_PATH").expect("set ADVHD_ARCHIVE_PATH"));
+    let graphic_path = PathBuf::from(
+        env::var_os("ADVHD_GRAPHICS_ARCHIVE_PATH")
+            .expect("set ADVHD_GRAPHICS_ARCHIVE_PATH from the game's Lua mapping"),
+    );
+    let name = env::var("ADVHD_REFERENCE_ENTRY").expect("set ADVHD_REFERENCE_ENTRY");
+    let script_bytes = read_archive(&script_path).unwrap();
+    let archive = WillV2Archive::parse(&script_bytes).unwrap();
+    let matching: Vec<_> = archive
+        .entries()
+        .iter()
+        .filter(|e| e.name().eq_ignore_ascii_case(&name))
+        .collect();
+    assert_eq!(matching.len(), 1);
+    let envelope = Footer8Envelope::split_raw(matching[0].raw_payload()).unwrap();
+    let body: Vec<_> = envelope
+        .encoded_body
+        .iter()
+        .map(|b| b.rotate_right(2))
+        .collect();
+    let mut decoder = Decoder::new(&body, Profile::AdvHd19910Candidate);
+    let instruction = loop {
+        let i = decoder
+            .next_instruction()
+            .unwrap()
+            .expect("opening graphics instruction");
+        if i.opcode == 0x33 {
+            break i;
+        }
+    };
+    assert_eq!(instruction.pc, 8);
+    let parameters = GraphicsLoadParameters::parse(instruction.operands).unwrap();
+    // This sample's resource identifier is ASCII. This is not a production
+    // text decoder for other profiles or non-ASCII resource identifiers.
+    assert!(parameters.resource_name.is_ascii());
+    let resource_name = std::str::from_utf8(parameters.resource_name).unwrap();
+    let graphics_bytes = read_archive(&graphic_path).unwrap();
+    let graphics = WillV2Archive::parse(&graphics_bytes).unwrap();
+    let matching: Vec<_> = graphics
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.name().eq_ignore_ascii_case(resource_name))
+        .collect();
+    assert_eq!(matching.len(), 1);
+    let (index, entry) = matching[0];
+    let image = advhd_image::decode_png_rgba8(entry.raw_payload(), Default::default()).unwrap();
+    assert_eq!((image.width(), image.height()), (1280, 720));
+    println!("OPENING_GRAPHIC pc={} entry={} flags=({}, {}) width={} height={} rgba_bytes={} lua_mapping=external source=original rendered=false opcode_executed=false",instruction.pc,index,parameters.option_flag,parameters.option_value,image.width(),image.height(),image.rgba().len());
+}

@@ -1,0 +1,24 @@
+{
+  "profile": "AdvHd19910Candidate",
+  "executable_sha256": "f3826cfc878aec4fee75b624fd8b04245e5bd26b915f6ca78836dfa8ae9c59b1",
+  "opcode": "33",
+  "pc": 8,
+  "callback": "getGraphicsArcFileName",
+  "lua_source_sha256": "7f1e26c613eadd432ccfe6c9a56befbb0c32ebd6e8b673add814362cfccc94d1",
+  "lua_execution": "external Python lupa.lua53; original source; not Rust runtime",
+  "archive": "Chip2.arc",
+  "entry_index": 146,
+  "raw_image_bytes": 8021,
+  "raw_image_sha256": "96d636e0a9d7ca374ff4f9f278c605346422f73a73025248503adf5be950d962",
+  "width": 1280,
+  "height": 720,
+  "rgba_bytes": 3686400,
+  "raw_options": [
+    1,
+    1
+  ],
+  "native_layer_type": 4,
+  "native_rtti": "CStandardLayer",
+  "executed_in_vm": false,
+  "rendered": false
+}
