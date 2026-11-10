@@ -58,7 +58,17 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 
     pub fn step(
         &mut self,
+        resolve: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
+    ) -> Result<ScriptStepOutcome, SessionError> {
+        self.step_with_message_skip(resolve, None)
+    }
+
+    /// Executes the verified GetMsgSkip callback using the host's current
+    /// message-skip state. Other Lua callbacks remain unsupported.
+    pub fn step_with_message_skip(
+        &mut self,
         mut resolve: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
+        message_skip: Option<bool>,
     ) -> Result<ScriptStepOutcome, SessionError> {
         if let Some(wait) = self.pending_text {
             return Ok(ScriptStepOutcome::WaitingForText(wait));
@@ -91,6 +101,29 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             return Ok(ScriptStepOutcome::Control(StepOutcome::AtEndOfBody));
         };
         match instruction.opcode {
+            0x1c => {
+                if let (Some(skip), Some([lo, hi, 1])) = (
+                    message_skip,
+                    instruction.operands.strip_prefix(b"GetMsgSkip\0\0"),
+                ) {
+                    let index = self
+                        .control
+                        .flag_index(&[*lo, *hi])
+                        .map_err(SessionError::Control)?;
+                    self.control.flags[index] = skip;
+                    self.control.pc = instruction.next_pc;
+                    Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+                        from: pc,
+                        to: instruction.next_pc,
+                        opcode: 0x1c,
+                    }))
+                } else {
+                    Err(SessionError::Control(VmError::UnsupportedOpcode {
+                        pc,
+                        opcode: 0x1c,
+                    }))
+                }
+            }
             0x64 => self
                 .begin_scene_capture(instruction.operands[0], instruction.next_pc)
                 .map(ScriptStepOutcome::SceneCaptureRequested),
@@ -242,6 +275,28 @@ impl std::error::Error for SessionError {
         match self {
             Self::Control(error) => Some(error),
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod message_skip_tests {
+    use super::*;
+
+    #[test]
+    fn verified_callback_writes_the_flag_consumed_by_the_following_branch() {
+        let bytes = b"\x1cGetMsgSkip\0\0\xe7\x03\x01\x01\x02\xe7\x03\0\0\x80\x3f\x21\0\0\0\x22\0\0\0\xff\xff\xff";
+        let program = NativeProgram::decode(bytes, 8).unwrap();
+        for skip in [false, true] {
+            let mut flags = vec![false; 1000];
+            flags[999] = !skip;
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, flags, 0).unwrap(), 1);
+            assert!(vm.step(|_| None).is_err());
+            assert_eq!(vm.control().pc(), 0);
+            vm.step_with_message_skip(|_| None, Some(skip)).unwrap();
+            assert_eq!(vm.control().flags()[999], skip);
+            vm.step(|_| None).unwrap();
+            assert_eq!(vm.control().pc(), if skip { 32 } else { 33 });
         }
     }
 }
