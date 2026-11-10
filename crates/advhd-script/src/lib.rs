@@ -59,6 +59,8 @@ const ADVHD_19910_CANDIDATE: &[(u8, &[Field])] = &[
     (0x01, &[Field::Fixed(15)]),
     (0x04, &[Field::NulTerminated]),
     (0x05, &[]),
+    (0x06, &[Field::Fixed(4)]),
+    (0x07, &[Field::NulTerminated]),
     (0x0B, &[Field::Fixed(3)]),
     (0x13, &[]),
     (0x16, &[Field::Fixed(2)]),
@@ -79,6 +81,7 @@ const ADVHD_19910_CANDIDATE: &[(u8, &[Field])] = &[
     ),
     (0x53, &[Field::NulTerminated, Field::NulTerminated]),
     (0x64, &[Field::Fixed(1)]),
+    (0x65, &[Field::Fixed(12), Field::NulTerminated]),
     (0x6F, &[Field::NulTerminated]),
     (0xFF, &[]),
 ];
