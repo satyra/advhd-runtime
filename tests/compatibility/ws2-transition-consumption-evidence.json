@@ -1,0 +1,188 @@
+[
+  {
+    "matched": false,
+    "scene_present": false,
+    "enabled": false,
+    "mos": false,
+    "trace": [
+      "reset0",
+      "reset1",
+      "query"
+    ],
+    "active": false
+  },
+  {
+    "matched": false,
+    "scene_present": false,
+    "enabled": false,
+    "mos": true,
+    "trace": [
+      "reset0",
+      "reset1",
+      "query"
+    ],
+    "active": false
+  },
+  {
+    "matched": false,
+    "scene_present": false,
+    "enabled": true,
+    "mos": false,
+    "trace": [
+      "reset0",
+      "reset1",
+      "query",
+      "notify0"
+    ],
+    "active": false
+  },
+  {
+    "matched": false,
+    "scene_present": false,
+    "enabled": true,
+    "mos": true,
+    "trace": [
+      "reset0",
+      "reset1",
+      "query",
+      "notify1"
+    ],
+    "active": false
+  },
+  {
+    "matched": false,
+    "scene_present": true,
+    "enabled": false,
+    "mos": false,
+    "trace": [
+      "reset0",
+      "reset1",
+      "query"
+    ],
+    "active": false
+  },
+  {
+    "matched": false,
+    "scene_present": true,
+    "enabled": false,
+    "mos": true,
+    "trace": [
+      "reset0",
+      "reset1",
+      "query"
+    ],
+    "active": false
+  },
+  {
+    "matched": false,
+    "scene_present": true,
+    "enabled": true,
+    "mos": false,
+    "trace": [
+      "reset0",
+      "reset1",
+      "query",
+      "notify0"
+    ],
+    "active": false
+  },
+  {
+    "matched": false,
+    "scene_present": true,
+    "enabled": true,
+    "mos": true,
+    "trace": [
+      "reset0",
+      "reset1",
+      "query",
+      "notify1"
+    ],
+    "active": false
+  },
+  {
+    "matched": true,
+    "scene_present": false,
+    "enabled": false,
+    "mos": false,
+    "trace": [],
+    "active": true
+  },
+  {
+    "matched": true,
+    "scene_present": false,
+    "enabled": false,
+    "mos": true,
+    "trace": [],
+    "active": true
+  },
+  {
+    "matched": true,
+    "scene_present": false,
+    "enabled": true,
+    "mos": false,
+    "trace": [],
+    "active": true
+  },
+  {
+    "matched": true,
+    "scene_present": false,
+    "enabled": true,
+    "mos": true,
+    "trace": [],
+    "active": true
+  },
+  {
+    "matched": true,
+    "scene_present": true,
+    "enabled": false,
+    "mos": false,
+    "trace": [
+      "cleanup",
+      "query",
+      "reset0",
+      "reset1"
+    ],
+    "active": false
+  },
+  {
+    "matched": true,
+    "scene_present": true,
+    "enabled": false,
+    "mos": true,
+    "trace": [
+      "cleanup",
+      "query",
+      "reset0",
+      "reset1"
+    ],
+    "active": false
+  },
+  {
+    "matched": true,
+    "scene_present": true,
+    "enabled": true,
+    "mos": false,
+    "trace": [
+      "cleanup",
+      "query",
+      "notify0",
+      "reset0",
+      "reset1"
+    ],
+    "active": false
+  },
+  {
+    "matched": true,
+    "scene_present": true,
+    "enabled": true,
+    "mos": true,
+    "trace": [
+      "cleanup",
+      "query",
+      "notify1",
+      "reset0",
+      "reset1"
+    ],
+    "active": false
+  }
+]

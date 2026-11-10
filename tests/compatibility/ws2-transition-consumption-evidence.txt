@@ -1,0 +1,16 @@
+0 0 0 0 0 reset0,reset1,query
+0 0 0 1 0 reset0,reset1,query
+0 0 1 0 0 reset0,reset1,query,notify0
+0 0 1 1 0 reset0,reset1,query,notify1
+0 1 0 0 0 reset0,reset1,query
+0 1 0 1 0 reset0,reset1,query
+0 1 1 0 0 reset0,reset1,query,notify0
+0 1 1 1 0 reset0,reset1,query,notify1
+1 0 0 0 1 -
+1 0 0 1 1 -
+1 0 1 0 1 -
+1 0 1 1 1 -
+1 1 0 0 0 cleanup,query,reset0,reset1
+1 1 0 1 0 cleanup,query,reset0,reset1
+1 1 1 0 0 cleanup,query,notify0,reset0,reset1
+1 1 1 1 0 cleanup,query,notify1,reset0,reset1

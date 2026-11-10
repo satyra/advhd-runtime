@@ -12,8 +12,12 @@ pub use scene::{NamedSceneEvent, SceneLayer, SceneState};
 mod coverage;
 pub use clear_layer::clear_layer_cancels_event;
 mod transition_clock;
+mod transition_completion;
 mod transition_driver;
 pub use transition_clock::{TransitionClock, TransitionClockPhase};
+pub use transition_completion::{
+    consume_matched_transition, consume_unmatched_transition, TransitionCompletionHost,
+};
 pub use transition_driver::{OneShotTransitionDriver, TransitionTick};
 mod scene_capture;
 mod session;
