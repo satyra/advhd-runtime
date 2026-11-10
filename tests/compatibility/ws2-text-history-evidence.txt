@@ -1,0 +1,20 @@
+# Native 4C6720 + 4C6AD0 observations; untranslated/unvoiced/no override.
+# keep clear existing append count speaker_empty previous_changed first_mode_or_u32max override_created
+0 0 0 0 0 0 0 4294967295 0
+0 0 0 2 1 0 0 7 1
+0 0 249 0 249 0 0 0 0
+0 0 249 2 250 0 0 0 1
+0 0 250 0 250 0 0 0 0
+0 0 250 2 250 0 0 1 1
+1 0 0 0 0 0 0 4294967295 0
+1 0 0 2 1 0 1 7 1
+1 0 249 0 249 0 0 0 0
+1 0 249 2 250 0 1 0 1
+1 0 250 0 250 0 0 0 0
+1 0 250 2 250 0 1 1 1
+1 1 0 0 0 0 0 4294967295 0
+1 1 0 2 1 1 1 7 1
+1 1 249 0 249 0 0 0 0
+1 1 249 2 250 1 1 0 1
+1 1 250 0 250 0 0 0 0
+1 1 250 2 250 1 1 1 1

@@ -59,6 +59,8 @@ mod speaker;
 pub use speaker::{SpeakerError, SpeakerHost};
 mod read_lines;
 pub use read_lines::{InvalidReadLine, ReadLines};
+mod text_history;
+pub use text_history::{HistoryFinalize, TextHistoryEntry, TextHistoryRecord, UnvoicedTextHistory};
 mod runner;
 pub use message_window::{
     MessageWindowOperation, MessageWindowPhase, MessageWindowProgress, MessageWindowRequest,
