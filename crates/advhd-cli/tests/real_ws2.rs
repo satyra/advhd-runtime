@@ -831,6 +831,12 @@ fn real_opening_layer_quake_and_timer() {
     opening_state_trace(true, true, true, true, true, true, 1187);
 }
 
+#[test]
+#[ignore = "requires original archives; explicit offline fade-state fixture"]
+fn real_opening_audio_stop_detaches_and_retains_fade() {
+    opening_state_trace(true, true, true, true, true, true, 1207);
+}
+
 fn opening_state_trace(
     include_transition: bool,
     include_next_layer: bool,
@@ -1254,6 +1260,7 @@ fn opening_state_trace(
         mute: false,
         associated_scene_objects: 0,
         stored_sound_associations: 0,
+        detached_sounds: Vec::new(),
     });
     let mut executed = vec![];
     for _ in 0..100 {
@@ -1275,6 +1282,18 @@ fn opening_state_trace(
                 }
         {
             break;
+        }
+        if location.opcode == Some(0x29) {
+            vm.step_audio_stop(
+                audio.as_mut().unwrap(),
+                StringLimits {
+                    max_expansions: 128,
+                    max_units: 32768,
+                },
+            )
+            .unwrap();
+            executed.push(0x29);
+            continue;
         }
         if location.opcode == Some(0x3f) {
             vm.step_layer_order(
@@ -1633,7 +1652,7 @@ fn opening_state_trace(
     if include_sound {
         expected.extend([0x28, 0x64, 0x37, 0x6e, 0x6e]);
         let audio = audio.as_mut().unwrap();
-        assert_eq!(audio.sounds.len(), 1);
+        assert_eq!(audio.sounds.len(), if extended_stop > 1187 { 0 } else { 1 });
         assert_eq!(
             vm.named_strings()
                 .get(&"@ANIMATION_SETKEY".encode_utf16().collect::<Vec<_>>())
@@ -1646,7 +1665,19 @@ fn opening_state_trace(
                 .unwrap(),
             "st02_ANIME".encode_utf16().collect::<Vec<_>>()
         );
-        let sound = audio.sounds.values_mut().next().unwrap();
+        let sound = if extended_stop > 1187 {
+            assert!(audio.sounds.is_empty());
+            assert_eq!(audio.detached_sounds.len(), 1);
+            let (sound, fade) = &mut audio.detached_sounds[0];
+            let fade = fade.as_ref().expect("positive native fade");
+            assert_eq!(fade.tick(0).gain, 1.0);
+            assert_eq!(fade.tick(250).gain, 0.5);
+            assert!(!fade.tick(499).finished);
+            assert!(fade.tick(500).finished);
+            sound
+        } else {
+            audio.sounds.values_mut().next().unwrap()
+        };
         let sound_frames = sound.voice.clip().frames();
         assert_eq!(
             sound_frames,
@@ -1682,6 +1713,9 @@ fn opening_state_trace(
         expected.extend([
             0x65, 0x28, 0x45, 0x47, 0x47, 0x47, 0x47, 0x47, 0x47, 0x48, 0x11, 0x12,
         ]);
+    }
+    if extended_stop > 1187 {
+        expected.extend([0x29, 0x29]);
     }
     assert_eq!(executed, expected);
     assert_eq!(
@@ -1935,6 +1969,7 @@ struct OpeningAudioFixture {
     mute: bool,
     associated_scene_objects: usize,
     stored_sound_associations: usize,
+    detached_sounds: Vec<(FixtureSound, Option<advhd_audio::FadeOut>)>,
 }
 impl advhd_vm::BgmHost for OpeningAudioFixture {
     type Error = String;
@@ -2082,6 +2117,40 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
                 associated_value: 0.0,
             },
         );
+        Ok(())
+    }
+}
+
+impl advhd_vm::AudioStopHost for OpeningAudioFixture {
+    type Error = String;
+    fn decode_stop_pattern(&mut self, b: &[u8]) -> Result<Vec<u16>, String> {
+        <Self as advhd_vm::BgmHost>::decode_slot(self, b)
+    }
+    fn stop_literal_matches(
+        &mut self,
+        p: &[u16],
+        request: advhd_vm::AudioStop,
+    ) -> Result<(), String> {
+        let matches = |n: &[u16]| p.is_empty() || n.windows(p.len()).any(|s| s == p);
+        // This fixture implements SE only. Reject a BGM match before mutation.
+        if self
+            .voice
+            .as_ref()
+            .is_some_and(|(slot, _, _)| matches(slot))
+        {
+            return Err("BGM fade ownership is not implemented by this fixture".into());
+        }
+        let names: Vec<_> = self.sounds.keys().filter(|n| matches(n)).cloned().collect();
+        for name in names {
+            let sound = self.sounds.remove(&name).unwrap();
+            if let advhd_vm::AudioStop::Fade { ticks } = request {
+                // Explicit relative tick origin and unity-volume CPU fixture.
+                // No device acknowledgement or completed fade is invented.
+                let fade = std::num::NonZeroU32::new(ticks)
+                    .map(|d| advhd_audio::FadeOut::new(0, d, 1000).unwrap());
+                self.detached_sounds.push((sound, fade));
+            }
+        }
         Ok(())
     }
 }

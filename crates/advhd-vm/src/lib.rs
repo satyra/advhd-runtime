@@ -405,3 +405,6 @@ pub use pna_session::{PnaAnimationHost, PnaPlaybackError};
 
 mod layer_order;
 pub use layer_order::LayerOrderError;
+
+mod audio_stop;
+pub use audio_stop::{AudioStop, AudioStopError, AudioStopHost};

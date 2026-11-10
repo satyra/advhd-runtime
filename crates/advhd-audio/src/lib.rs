@@ -1,7 +1,9 @@
 //! Platform-independent audio decoding. No device, filesystem or WS2 execution.
 use lewton::{inside_ogg::OggStreamReader, VorbisError};
 use std::io::Cursor;
+mod fade;
 mod voice;
+pub use fade::{FadeError, FadeOut, FadeTick};
 pub use voice::{PcmVoice, VoiceError};
 
 #[derive(Debug)]

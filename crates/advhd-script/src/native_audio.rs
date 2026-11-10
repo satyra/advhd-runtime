@@ -84,3 +84,22 @@ impl<'a> SoundParameters<'a> {
         })
     }
 }
+
+/// 29: one encoded slot pattern and one f32 duration in seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioStopParameters<'a> {
+    pub pattern: &'a [u8],
+    pub seconds: f32,
+}
+impl<'a> AudioStopParameters<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, AudioParameterError> {
+        let (pattern, tail) = string(bytes)?;
+        if tail.len() != 4 {
+            return Err(AudioParameterError::InvalidTailLength);
+        }
+        Ok(Self {
+            pattern,
+            seconds: f32::from_le_bytes(tail.try_into().unwrap()),
+        })
+    }
+}

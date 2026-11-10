@@ -45,3 +45,22 @@ fn decode_observed_audio_tails_and_reject_every_truncation() {
     sound.push(0);
     assert!(SoundParameters::parse(&sound).is_err());
 }
+
+#[test]
+fn stop_exact_tail_and_terminator() {
+    use advhd_script::native_audio::{AudioParameterError, AudioStopParameters};
+    let mut b = b"se01\0".to_vec();
+    b.extend(0.5f32.to_le_bytes());
+    let p = AudioStopParameters::parse(&b).unwrap();
+    assert_eq!(p.pattern, b"se01");
+    assert_eq!(p.seconds, 0.5);
+    assert_eq!(
+        AudioStopParameters::parse(b"se01"),
+        Err(AudioParameterError::MissingTerminator)
+    );
+    b.push(0);
+    assert_eq!(
+        AudioStopParameters::parse(&b),
+        Err(AudioParameterError::InvalidTailLength)
+    );
+}
