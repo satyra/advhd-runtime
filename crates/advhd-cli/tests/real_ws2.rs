@@ -1070,3 +1070,25 @@ fn real_opening_fifteen_pages_with_scene() {
     assert_eq!(pages.len(), 15);
     assert_eq!(pages[12..], [(12, 7478), (13, 7864), (14, 7931)]);
 }
+
+#[test]
+#[ignore = "requires legally supplied original game archives"]
+fn real_opening_sixteen_pages_with_scene() {
+    let mut pages = Vec::new();
+    let mut last_frame = None;
+    assert!(advhd_probe::run_opening_scene_probe(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::first_sixteen_pages(),
+        |text, wait, can_continue, frame| {
+            if wait.next_pc == 8334 {
+                assert_ne!(last_frame.as_ref(), Some(&frame.argb));
+                assert!(frame.argb.iter().any(|p| *p as u32 != 0xff000000));
+            }
+            last_frame = Some(frame.argb);
+            pages.push((text.line_id, wait.next_pc));
+            can_continue
+        },
+    ));
+    assert_eq!(pages.len(), 16);
+    assert_eq!(pages[14..], [(14, 7931), (15, 8334)]);
+}

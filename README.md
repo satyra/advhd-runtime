@@ -1,6 +1,6 @@
 # AdvHD Runtime
 
-当前进展（round47）：AdvHD 独立 Android 模拟器已通过十四次点击，推进至第十五句 PC7931。
+当前进展（round48）：AdvHD 独立 Android 模拟器已通过十五次点击，推进至第十六句 PC8334。
 这是受限开发probe，转场逐帧呈现、设备音频、完整存档与后续剧情尚未完成。
 见[Android入口](platforms/android/README.md)及[十三句基线证据](docs/compatibility/otohime-ws2-round46.md)。
 

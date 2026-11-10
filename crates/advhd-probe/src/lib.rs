@@ -56,6 +56,12 @@ pub struct ProbeScope {
     pub extended_stop: usize,
 }
 impl ProbeScope {
+    pub fn first_sixteen_pages() -> Self {
+        Self {
+            extended_stop: 8334,
+            ..Self::first_fifteen_pages()
+        }
+    }
     pub fn first_fifteen_pages() -> Self {
         Self {
             extended_stop: 7931,
@@ -1398,8 +1404,12 @@ pub fn run_opening_scene_probe(
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
     }
-    if matches!(extended_stop, 7478 | 7931) {
-        let pages = if extended_stop == 7478 { 13 } else { 15 };
+    if matches!(extended_stop, 7478 | 7931 | 8334) {
+        let pages = match extended_stop {
+            7478 => 13,
+            7931 => 15,
+            _ => 16,
+        };
         assert_eq!(vm.location().pc, extended_stop);
         assert_eq!(text_state.current.as_ref().unwrap().line_id, pages - 1);
         assert_eq!(text_state.history.records().len(), pages as usize);
