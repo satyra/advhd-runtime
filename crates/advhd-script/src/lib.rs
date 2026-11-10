@@ -464,3 +464,5 @@ impl fmt::Display for DecodeError {
 }
 
 impl Error for DecodeError {}
+
+pub mod native_shake;

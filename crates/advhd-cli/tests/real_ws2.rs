@@ -837,6 +837,18 @@ fn real_opening_audio_stop_detaches_and_retains_fade() {
     opening_state_trace(true, true, true, true, true, true, 1207);
 }
 
+#[test]
+#[ignore = "requires original graphics and audio archives; CPU state only"]
+fn real_opening_before_scene_shake() {
+    opening_state_trace(true, true, true, true, true, true, 1770);
+}
+
+#[test]
+#[ignore = "requires original archives; state trace through scene shake before text setup"]
+fn real_opening_through_scene_shake() {
+    opening_state_trace(true, true, true, true, true, true, 2217);
+}
+
 fn opening_state_trace(
     include_transition: bool,
     include_next_layer: bool,
@@ -1262,8 +1274,15 @@ fn opening_state_trace(
         stored_sound_associations: 0,
         detached_sounds: Vec::new(),
     });
+    let mut opening_instructions = BTreeMap::new();
+    let mut opening_decoder = Decoder::new(&body, Profile::AdvHd19910Candidate);
+    while let Some(i) = opening_decoder.next_instruction().unwrap() {
+        opening_instructions.insert(i.pc, i);
+    }
     let mut executed = vec![];
-    for _ in 0..100 {
+    let mut shake_draws = Vec::new();
+    let mut shake_completions = 0;
+    for _ in 0..1000 {
         let location = vm.location();
         if include_next_layer
             && location.pc
@@ -1282,6 +1301,15 @@ fn opening_state_trace(
                 }
         {
             break;
+        }
+        if location.opcode == Some(0x67) {
+            vm.step_scene_shake(TransitionSettings {
+                speed: 0,
+                first_tick_cap: 16,
+            })
+            .unwrap();
+            executed.push(0x67);
+            continue;
         }
         if location.opcode == Some(0x29) {
             vm.step_audio_stop(
@@ -1510,10 +1538,20 @@ fn opening_state_trace(
                     ..
                 }
             ));
-            if location.pc == 237 {
+            let transition_parameters = advhd_script::native_effects::TransitionParameters::parse(
+                opening_instructions[&location.pc].operands,
+            )
+            .unwrap();
+            if transition_parameters.mode == 0 {
                 // Mode zero starts the controller and ends this batch, but
                 // does not register a wait. No completion event is invented.
-                assert_eq!(host.selected_effect, Some((38, 0)));
+                assert_eq!(
+                    host.selected_effect,
+                    Some((
+                        transition_parameters.effect_index as u16,
+                        transition_parameters.style
+                    ))
+                );
                 assert!(!vm.consume_transition_completion(&mut host, true));
                 executed.push(0x65);
                 continue;
@@ -1539,7 +1577,10 @@ fn opening_state_trace(
             assert!(vm.consume_transition_completion(&mut host, true));
             assert_eq!(
                 host.selected_effect,
-                Some((if location.pc == 67 { 0 } else { 22 }, 0))
+                Some((
+                    transition_parameters.effect_index as u16,
+                    transition_parameters.style
+                ))
             );
             assert!(host.injected_capture); // normal completion does not clear capture
             assert_eq!(host.special_resets, previous_resets + 1);
@@ -1560,19 +1601,50 @@ fn opening_state_trace(
                     vm.step(|_| None).unwrap(),
                     ScriptStepOutcome::WaitingForTimer
                 );
-                for _ in 0..31 {
-                    vm.advance_animations(&mut scene, 16, 16, -1);
+                if extended_stop > 1207 {
+                    let mut completed = false;
+                    for _ in 0..1000 {
+                        if vm.advance_scene_shake(16) {
+                            shake_completions += 1;
+                        }
+                        if let Some(shake) = vm.scene_shake() {
+                            assert!(shake
+                                .draw_offset(1, || panic!("wrong stage consumed RNG"))
+                                .is_none());
+                            let mut random = [0, 19].into_iter();
+                            if let Some(offset) = shake.draw_offset(2, || random.next().unwrap()) {
+                                shake_draws.push(offset);
+                            }
+                        }
+                        vm.advance_animations(&mut scene, 16, 16, -1);
+                        vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                            .unwrap();
+                        if vm.advance_transition(16).completion_event {
+                            assert!(vm.consume_transition_completion(&mut host, true));
+                        }
+                        if vm.advance_timers(16) != 0 {
+                            assert_eq!(vm.consume_timer_events(), 1);
+                            completed = true;
+                            break;
+                        }
+                        assert_eq!(vm.consume_timer_events(), 0);
+                    }
+                    assert!(completed, "timer exceeded frame budget");
+                } else {
+                    for _ in 0..31 {
+                        vm.advance_animations(&mut scene, 16, 16, -1);
+                    }
+                    vm.advance_animations(&mut scene, 3, 16, -1);
+                    assert_eq!(vm.advance_timers(499), 0);
+                    assert_eq!(vm.consume_timer_events(), 0);
+                    vm.advance_animations(&mut scene, 1, 16, -1);
+                    assert_eq!(vm.advance_timers(1), 1);
+                    assert_eq!(
+                        vm.step(|_| None).unwrap(),
+                        ScriptStepOutcome::WaitingForTimer
+                    );
+                    assert_eq!(vm.consume_timer_events(), 1);
                 }
-                vm.advance_animations(&mut scene, 3, 16, -1);
-                assert_eq!(vm.advance_timers(499), 0);
-                assert_eq!(vm.consume_timer_events(), 0);
-                vm.advance_animations(&mut scene, 1, 16, -1);
-                assert_eq!(vm.advance_timers(1), 1);
-                assert_eq!(
-                    vm.step(|_| None).unwrap(),
-                    ScriptStepOutcome::WaitingForTimer
-                );
-                assert_eq!(vm.consume_timer_events(), 1);
             }
             executed.push(location.opcode.unwrap());
             continue;
@@ -1613,6 +1685,8 @@ fn opening_state_trace(
                         || (include_next_layer && location.pc == 106)
                         || (include_sound && location.pc == 485)
                         || (include_layer_order && location.pc == 668)
+                        || (extended_stop > 1207
+                            && matches!(location.pc, 1207 | 1548 | 1650 | 1821 | 1919))
                 );
                 host.injected_capture = true;
                 vm.scene_captured(request.id).unwrap(); // test-only injected completion
@@ -1652,7 +1726,18 @@ fn opening_state_trace(
     if include_sound {
         expected.extend([0x28, 0x64, 0x37, 0x6e, 0x6e]);
         let audio = audio.as_mut().unwrap();
-        assert_eq!(audio.sounds.len(), if extended_stop > 1187 { 0 } else { 1 });
+        assert_eq!(
+            audio.sounds.len(),
+            if extended_stop > 1770 {
+                0
+            } else if extended_stop > 1207 {
+                2
+            } else if extended_stop > 1187 {
+                0
+            } else {
+                1
+            }
+        );
         assert_eq!(
             vm.named_strings()
                 .get(&"@ANIMATION_SETKEY".encode_utf16().collect::<Vec<_>>())
@@ -1666,8 +1751,13 @@ fn opening_state_trace(
             "st02_ANIME".encode_utf16().collect::<Vec<_>>()
         );
         let sound = if extended_stop > 1187 {
-            assert!(audio.sounds.is_empty());
-            assert_eq!(audio.detached_sounds.len(), 1);
+            if extended_stop <= 1207 {
+                assert!(audio.sounds.is_empty());
+            }
+            assert_eq!(
+                audio.detached_sounds.len(),
+                if extended_stop > 1770 { 3 } else { 1 }
+            );
             let (sound, fade) = &mut audio.detached_sounds[0];
             let fade = fade.as_ref().expect("positive native fade");
             assert_eq!(fade.tick(0).gain, 1.0);
@@ -1717,6 +1807,20 @@ fn opening_state_trace(
     if extended_stop > 1187 {
         expected.extend([0x29, 0x29]);
     }
+    if extended_stop > 1207 {
+        expected.extend([
+            0x64, 0x37, 0x33, 0xb, 0xb, 0x4, 0x3f, 0x5, 0x9, 0x9, 0x9, 0x9, 0x46, 0x46, 0x65, 0x45,
+            0x9, 0x9, 0x45, 0x9, 0x9, 0x47, 0x48, 0x57, 0x28, 0x64, 0x33, 0x4, 0x3f, 0x5, 0x46,
+            0x65, 0x11, 0x12, 0x64, 0x33, 0x4, 0x3f, 0x5, 0x46, 0x65, 0x28,
+        ]);
+    }
+    if extended_stop > 1770 {
+        expected.extend([
+            0x67, 0x11, 0x12, 0x64, 0x37, 0x33, 0x4, 0x3f, 0x5, 0x46, 0x65, 0x29, 0x29, 0x64, 0x37,
+            0x33, 0xb, 0xb, 0x4, 0x3f, 0x5, 0x9, 0x9, 0x9, 0x9, 0x46, 0x46, 0x65, 0x45, 0x9, 0x9,
+            0x45, 0x9, 0x9, 0x47, 0x48, 0x57,
+        ]);
+    }
     assert_eq!(executed, expected);
     assert_eq!(
         vm.control().pc(),
@@ -1741,7 +1845,43 @@ fn opening_state_trace(
         }
     );
     assert_eq!(vm.depth(), 0);
-    if include_layer_order {
+    if extended_stop > 1770 {
+        assert_eq!(
+            scene.layer_order(),
+            ["st01".encode_utf16().collect::<Vec<_>>()]
+        );
+        let graphic = &scene.layer(&scene.layer_order()[0]).unwrap().payload;
+        for (actual, expected) in graphic.vectors[0].iter().zip([-260.0, -40.0, 0.0]) {
+            assert!((*actual - expected).abs() < 0.001);
+        }
+        assert_eq!(graphic.vectors[2], [1.2, 1.2, 0.0]);
+        assert_eq!(shake_completions, 1);
+        assert!(!shake_draws.is_empty());
+        assert!(shake_draws.iter().all(|v| v == &[-10.0, 9.0]));
+        assert!(!vm.scene_shake().unwrap().active());
+        println!("OPENING_SHAKE frames={} normal_clock=true completion_injected=false rng=test_samples renderer=false",shake_draws.len());
+    } else if extended_stop > 1207 {
+        assert_eq!(
+            scene.layer_order(),
+            ["st01", "st02", "st03"].map(|n| n.encode_utf16().collect::<Vec<_>>())
+        );
+        let layer = &scene
+            .layer(&"st01".encode_utf16().collect::<Vec<_>>())
+            .unwrap()
+            .payload;
+        for (actual, expected) in layer.vectors[0].iter().zip([100.0, -740.0, 0.0]) {
+            assert!((*actual - expected).abs() < 0.001);
+        }
+        assert_eq!(layer.vectors[2], [1.2, 1.2, 0.0]);
+        assert_eq!(
+            scene
+                .layer(&"st03".encode_utf16().collect::<Vec<_>>())
+                .unwrap()
+                .payload
+                .option,
+            6
+        );
+    } else if include_layer_order {
         assert_eq!(
             scene.layer_order(),
             [
@@ -1998,7 +2138,7 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
         let slot = String::from_utf16(slot).map_err(|e| e.to_string())?;
         let path = match slot.as_str() {
             "bgm01" => &self.archive,
-            "se01" => self.se_archive.as_ref().ok_or("Se route not provided")?,
+            "se01" | "se02" => self.se_archive.as_ref().ok_or("Se route not provided")?,
             _ => return Err("fixture has no Lua route for this slot".into()),
         };
         Ok(path
