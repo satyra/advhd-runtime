@@ -1,6 +1,6 @@
 # WS2 结构扫描复现
 
-本文件的工具 profile 扫描不等于原程序布局验证。另有同文件 ignored test `inspect_real_ws2_raw_footer_boundaries`：使用未变换的 payload 分割末尾 8 字节，统计正文长度、正文末字节 ROR2 后为 FF 的数量和非零原始尾部数量，不执行脚本。另有 `decode_real_ws2_native_body` 使用 `AdvHd19910Candidate`，仅还原去掉尾部后的正文。下列命令会运行这三项测试；历史输出应按各自 profile 与日期区分。
+本文件的工具 profile 扫描不等于原程序布局验证。另有同文件 ignored test `inspect_real_ws2_raw_footer_boundaries`：使用未变换的 payload 分割末尾 8 字节，统计正文长度、正文末字节 ROR2 后为 FF 的数量和非零原始尾部数量，不执行脚本。另有 `decode_real_ws2_native_body` 使用 `AdvHd19910Candidate`，仅还原去掉尾部后的正文。另有直接转移审计测试 `audit_real_ws2_direct_transfers`。下列命令现在会运行这四项测试；历史输出应按各自 profile 与日期区分。
 
 CLI 命令 `inspect-ws2-19-decoded` 只扫描调用方已经还原的 WS2 字节，不做 ROR2 解旋，也不判断脚本是否可运行。
 
@@ -45,3 +45,10 @@ cargo test -p advhd-cli --test real_ws2 -- --ignored --nocapture *> 'D:\path\to\
 当前样本原程序候选配置：203/203 个脚本扫描到正文 EOF，348,526 条顶层记录，未知/截断/未终止均为 0。独立 Python 与 CLI 逐条比较全部记录的 `(pc,next_pc,opcode)`，全部相同；不是仅对齐每个脚本最终长度。原始正文有 141 个不同 SHA-256。
 
 [证据元数据](ws2-native-layout-evidence.json)只记录 EXE 身份、ARC/entry 序号、首个布局区间与文件哈希，不包含游戏字节。可复现元数据报告见[第九轮](../../docs/compatibility/otohime-ws2-round9.md)。通用真实样本测试仍允许明确报告未知 opcode，以支持调查不同版本；本样本的完整结果不能泛化为其他游戏保证。
+
+
+## 第十轮直接转移审计
+
+`audit_real_ws2_direct_transfers` 完整解码样本后检查顶层 `01/02/06` 的候选目标均处于记录起点；这是当前样本的严格回归条件，不是所有格式的普遍有效性规则。当前样本 203 个脚本、3,474 个目标全部通过。其余三个真实扫描测试结果保持不变。
+
+当前普通测试 81 项通过、6 项默认忽略。CLI `inspect-ws2-19910-flow-raw` 对位置异常仍正常输出分类，遇到格式错误或索引预算超限才失败；没有执行循环，回跳到 0 不会挂起检查。详见[第十轮报告](../../docs/compatibility/otohime-ws2-round10.md)。

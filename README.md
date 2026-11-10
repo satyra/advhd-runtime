@@ -10,6 +10,7 @@ cargo run -p advhd-cli -- inspect-pna path/to/file.pna
 cargo run -p advhd-cli -- inspect-game path/to/game
 cargo run -p advhd-cli -- inspect-ws2-19-decoded path/to/already-restored.ws2
 cargo run -p advhd-cli -- inspect-ws2-19910-raw path/to/raw.ws2
+cargo run -p advhd-cli -- inspect-ws2-19910-flow-raw path/to/raw.ws2
 ```
 
 - `inspect-arc` 按 WillV2 / Pulltop 布局校验非空索引，列出 UTF-16LE 名称和原始 payload 范围。该布局无固定魔数，结构匹配仅是格式线索。
@@ -18,6 +19,8 @@ cargo run -p advhd-cli -- inspect-ws2-19910-raw path/to/raw.ws2
 - `inspect-ws2-19-decoded` 只读取已还原的脚本，显式使用 `DarthFly19Candidate` 的十二种结构规则。输出指令边界，不输出字符串，也不执行脚本。它不自动解旋、不探测版本；遇到未知或截断指令返回失败。
 
 - `inspect-ws2-19910-raw` 显式分割原始 8 字节尾部，仅对正文 ROR2，使用原程序候选配置的 74 种结构规则。该配置限定于已研究 EXE 的证据，不承诺所有同版本游戏兼容，详见[原程序候选规格](docs/WS2_NATIVE_PROFILE.md)。
+
+- `inspect-ws2-19910-flow-raw` 只读检查顶层 `01/02/06` 的直接转移目标，区分记录起点、正文末尾、记录内部及越界。不执行条件或脚本；默认限制 1,000,000 条索引记录，见[审计规格](docs/WS2_CONTROL_FLOW_AUDIT.md)。
 
 当前 CLI 对单个普通文件设置 256 MiB 的读取上限，目录扫描最多枚举 10,000 个直属条目。读取上限只适用于命令行工具。命令均只读，结果输出到终端。检查失败时以非零状态退出。
 

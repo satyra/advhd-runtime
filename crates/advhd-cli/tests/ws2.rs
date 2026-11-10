@@ -165,3 +165,35 @@ fn raw_choice_command_reports_nested_opcode_location() {
     assert!(stderr.contains("opcode 0x0F: unknown nested opcode 0xE9 at 0xE"));
     assert!(!stderr.contains("SECRET"));
 }
+
+#[test]
+fn flow_command_reports_targets_without_executing_them() {
+    let scratch = Scratch::new();
+    let body = [0x02u8, 0, 0, 0, 0, 0x06, 1, 0, 0, 0];
+    let mut raw: Vec<u8> = body.iter().map(|b| b.rotate_left(2)).collect();
+    raw.extend([0; 8]);
+    let output = Command::new(env!("CARGO_BIN_EXE_advhd-cli"))
+        .arg("inspect-ws2-19910-flow-raw")
+        .arg(scratch.file(&raw))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("instructions=2 transfers=2"));
+    assert!(stdout.contains("source=0x0 opcode=0x02 target=0x0 location=InstructionStart"));
+    assert!(stdout.contains("source=0x5 opcode=0x06 target=0x1 location=InsideInstruction"));
+}
+
+#[test]
+fn flow_command_rejects_incomplete_scripts() {
+    let scratch = Scratch::new();
+    let mut raw = vec![0x02u8.rotate_left(2)];
+    raw.extend([0; 8]);
+    let output = Command::new(env!("CARGO_BIN_EXE_advhd-cli"))
+        .arg("inspect-ws2-19910-flow-raw")
+        .arg(scratch.file(&raw))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("truncated field"));
+}

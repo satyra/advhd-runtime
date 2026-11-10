@@ -234,3 +234,41 @@ fn scan_real_scripts(profile: Profile) {
     );
     let _ = io::stdout().flush();
 }
+
+#[test]
+#[ignore = "requires game archives in ADVHD_SAMPLE_DIR with native layouts and aligned direct targets"]
+fn audit_real_ws2_direct_transfers() {
+    use advhd_script::{audit_native_direct_transfers, TargetLocation};
+    let directory = PathBuf::from(env::var_os("ADVHD_SAMPLE_DIR").expect("set ADVHD_SAMPLE_DIR"));
+    let mut scripts = 0;
+    let mut transfers = 0;
+    for path in archive_paths(&directory).unwrap() {
+        let bytes = read_archive(&path).unwrap();
+        let archive = WillV2Archive::parse(&bytes).unwrap();
+        for (index, entry) in archive.entries().iter().enumerate() {
+            if !is_ws2(entry.name()) {
+                continue;
+            }
+            let envelope = Footer8Envelope::split_raw(entry.raw_payload()).unwrap();
+            let body: Vec<u8> = envelope
+                .encoded_body
+                .iter()
+                .map(|b| b.rotate_right(2))
+                .collect();
+            let audit = audit_native_direct_transfers(&body, 1_000_000)
+                .unwrap_or_else(|error| panic!("{path:?} entry={index}: {error}"));
+            for transfer in &audit.transfers {
+                assert_eq!(
+                    transfer.location,
+                    TargetLocation::InstructionStart,
+                    "{path:?} entry={index} {transfer:?}"
+                );
+            }
+            scripts += 1;
+            transfers += audit.transfers.len();
+        }
+    }
+    assert!(scripts > 0);
+    assert!(transfers > 0);
+    println!("FLOW scripts={scripts} transfers={transfers} all_targets_at_instruction_starts=true");
+}

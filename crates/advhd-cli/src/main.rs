@@ -12,7 +12,7 @@ use std::{
 use advhd_archive::WillV2Archive;
 use advhd_core::CandidateKind;
 use advhd_image::Pna;
-use advhd_script::{Decoder, Footer8Envelope, Profile};
+use advhd_script::{audit_native_direct_transfers, Decoder, Footer8Envelope, Profile};
 
 use host::{read_input, scan_game_directory, MAX_DIRECTORY_ENTRIES, MAX_INPUT_BYTES};
 
@@ -33,6 +33,9 @@ fn main() -> ExitCode {
         (Some("inspect-game"), Some(path), None) => (inspect_game, path),
         (Some("inspect-ws2-19-decoded"), Some(path), None) => (inspect_ws2_19_decoded, path),
         (Some("inspect-ws2-19910-raw"), Some(path), None) => (inspect_ws2_19910_raw, path),
+        (Some("inspect-ws2-19910-flow-raw"), Some(path), None) => {
+            (inspect_ws2_19910_flow_raw, path)
+        }
         _ => {
             let _ = usage(&mut io::stderr().lock());
             return ExitCode::from(2);
@@ -46,6 +49,8 @@ fn main() -> ExitCode {
     });
     report(result, Some(path))
 }
+
+const MAX_FLOW_INSTRUCTIONS: usize = 1_000_000;
 
 type Inspector = fn(&Path, &mut dyn Write) -> Result<(), Box<dyn Error>>;
 
@@ -65,12 +70,13 @@ fn report<E: std::fmt::Display>(result: Result<(), E>, path: Option<&Path>) -> E
 fn usage(output: &mut dyn Write) -> io::Result<()> {
     writeln!(
         output,
-        "Usage: advhd-cli <inspect-arc|inspect-pna|inspect-game|inspect-ws2-19-decoded|inspect-ws2-19910-raw> <path>\n\
+        "Usage: advhd-cli <inspect-arc|inspect-pna|inspect-game|inspect-ws2-19-decoded|inspect-ws2-19910-raw|inspect-ws2-19910-flow-raw> <path>\n\
          inspect-arc   WillV2 ARC index and raw payload ranges\n\
          inspect-pna   PNAP records and raw payload ranges\n\
          inspect-game  Resource extension candidates in the immediate directory\n\
          inspect-ws2-19-decoded  Structural scan of already restored WS2 bytes (DarthFly 1.9 candidate)\n\
          inspect-ws2-19910-raw  Split raw footer and restore body (observed EXE candidate)\n\
+         inspect-ws2-19910-flow-raw  Audit native candidate direct transfer targets without execution (max {MAX_FLOW_INSTRUCTIONS} instructions)\n\
          File size limit: {MAX_INPUT_BYTES} bytes. Directory entry limit: {MAX_DIRECTORY_ENTRIES}."
     )
 }
@@ -97,14 +103,8 @@ fn inspect_ws2_19_decoded(path: &Path, output: &mut dyn Write) -> Result<(), Box
 }
 
 fn inspect_ws2_19910_raw(path: &Path, output: &mut dyn Write) -> Result<(), Box<dyn Error>> {
-    let mut bytes = read_input(path)?;
-    let envelope = Footer8Envelope::split_raw(&bytes)?;
-    let body_len = envelope.encoded_body.len();
-    let footer = envelope.footer_words_le();
-    bytes.truncate(body_len);
-    for byte in &mut bytes {
-        *byte = byte.rotate_right(2);
-    }
+    let (bytes, footer) = read_native_body(path)?;
+    let body_len = bytes.len();
     writeln!(output, "WS2 structural scan profile=AdvHd19910Candidate body_bytes={body_len} raw_footer_words={footer:?}")?;
     let mut decoder = Decoder::new(&bytes, Profile::AdvHd19910Candidate);
     while let Some(instruction) = decoder.next_instruction()? {
@@ -115,6 +115,32 @@ fn inspect_ws2_19910_raw(path: &Path, output: &mut dyn Write) -> Result<(), Box<
             instruction.next_pc,
             instruction.opcode,
             instruction.operands.len()
+        )?;
+    }
+    Ok(())
+}
+
+fn read_native_body(path: &Path) -> Result<(Vec<u8>, [u32; 2]), Box<dyn Error>> {
+    let mut bytes = read_input(path)?;
+    let envelope = Footer8Envelope::split_raw(&bytes)?;
+    let body_len = envelope.encoded_body.len();
+    let footer = envelope.footer_words_le();
+    bytes.truncate(body_len);
+    for byte in &mut bytes {
+        *byte = byte.rotate_right(2);
+    }
+    Ok((bytes, footer))
+}
+
+fn inspect_ws2_19910_flow_raw(path: &Path, output: &mut dyn Write) -> Result<(), Box<dyn Error>> {
+    let (body, footer) = read_native_body(path)?;
+    let audit = audit_native_direct_transfers(&body, MAX_FLOW_INSTRUCTIONS)?;
+    writeln!(output, "WS2 direct transfer audit profile=AdvHd19910Candidate body_bytes={} instructions={} transfers={} raw_footer_words={footer:?}", body.len(), audit.instruction_count, audit.transfers.len())?;
+    for transfer in audit.transfers {
+        writeln!(
+            output,
+            "source=0x{:X} opcode=0x{:02X} target=0x{:X} location={:?}",
+            transfer.source_pc, transfer.opcode, transfer.target, transfer.location
         )?;
     }
     Ok(())

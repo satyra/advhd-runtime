@@ -3,7 +3,11 @@
 use std::{error::Error, fmt};
 
 mod envelope;
+mod flow;
 pub use envelope::{Footer8Envelope, MissingFooter};
+pub use flow::{
+    audit_native_direct_transfers, DirectTransfer, FlowAuditError, NativeFlowAudit, TargetLocation,
+};
 
 /// An explicitly selected set of WS2 record layouts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
