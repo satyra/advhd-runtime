@@ -600,8 +600,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 | ImagePayload::PnaCharacter {
                     composite: Some(image),
                     ..
-                } => ([image.width(), image.height()], image.rgba(), [0, 0]),
-                ImagePayload::Movie { rgba: Some(rgba) } => ([1280, 720], rgba.as_ref(), [0, 0]),
+                } => ([image.width(), image.height()], image.rgba(), [0.0; 2]),
+                ImagePayload::Movie { rgba: Some(rgba) } => ([1280, 720], rgba.as_ref(), [0.0; 2]),
                 ImagePayload::Movie { rgba: None } => continue,
                 ImagePayload::PnaCharacter {
                     composite: None, ..
@@ -614,26 +614,26 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     let image = selected
                         .image()
                         .unwrap_or_else(|error| panic!("PNA frame {index} at PC {pc}: {error}"));
-                    if selected.origin != [0, 0] || (image.width(), image.height()) != *canvas {
+                    let size = [image.width(), image.height()];
+                    let mut offset = selected.origin.map(|value| value as f32);
+                    if selected.origin != [0, 0] || (size[0], size[1]) != *canvas {
                         // Native 489A7E reads signed offsets from the image record,
                         // and 489AA4/489AD7 write them to the child position.
                         assert_eq!(
-                            [
-                                g.vectors[2][0],
-                                g.vectors[2][1],
-                                camera_x,
-                                camera_y,
-                                g.vectors[1][2]
-                            ],
-                            [1.0, 1.0, 1.0, 1.0, 0.0],
+                            [g.vectors[2][0], g.vectors[2][1], g.vectors[1][2]],
+                            [1.0, 1.0, 0.0],
                             "transformed cropped PNA frame at PC {pc}"
                         );
+                        // 4D36DF builds the parent canvas transform, then
+                        // 4D3766 supplies it to the child's drawing path.
+                        offset = crate::frame::child_offset(
+                            [canvas.0, canvas.1],
+                            size,
+                            offset,
+                            [camera_x, camera_y],
+                        );
                     }
-                    (
-                        [image.width(), image.height()],
-                        image.rgba(),
-                        selected.origin,
-                    )
+                    (size, image.rgba(), offset)
                 }
             };
             let mask = g.secondary_mask.as_ref().map(|mask| {
@@ -646,10 +646,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 size,
                 rgba,
                 crate::frame::LayerTransform {
-                    position: [
-                        g.vectors[0][0] + origin[0] as f32,
-                        g.vectors[0][1] + origin[1] as f32,
-                    ],
+                    position: [g.vectors[0][0] + origin[0], g.vectors[0][1] + origin[1]],
                     scale: [g.vectors[2][0] * camera_x, g.vectors[2][1] * camera_y],
                     z_degrees: g.vectors[1][2],
                 },

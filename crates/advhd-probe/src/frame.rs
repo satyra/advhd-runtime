@@ -1184,6 +1184,18 @@ fn unpack_rgb(pixel: i32) -> [f32; 3] {
     [red, green, blue].map(f32::from)
 }
 
+pub(crate) fn child_offset(
+    canvas: [u32; 2],
+    part: [u32; 2],
+    origin: [f32; 2],
+    scale: [f32; 2],
+) -> [f32; 2] {
+    std::array::from_fn(|axis| {
+        origin[axis] * scale[axis]
+            + (canvas[axis] as f32 - part[axis] as f32) * 0.5 * (1.0 - scale[axis])
+    })
+}
+
 fn pack_rgb(rgb: [f32; 3]) -> i32 {
     let [red, green, blue] = rgb.map(|v| v.round() as u8);
     i32::from_be_bytes([255, red, green, blue])
@@ -1211,6 +1223,26 @@ fn sample_mask_red(mask: &advhd_image::DecodedImage, u: f32, v: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cropped_child_follows_parent_camera_pivot() {
+        let canvas = [1280, 720];
+        let scale = [1.05; 2];
+        let top_left = |part: [u32; 2], origin| {
+            let offset = child_offset(canvas, part, origin, scale);
+            std::array::from_fn::<_, 2, _>(|axis| {
+                offset[axis] + part[axis] as f32 * 0.5 * (1.0 - scale[axis])
+            })
+        };
+        for (actual, original) in [
+            (top_left([1306, 734], [-13.0, -7.0]), [-45.65, -25.35]),
+            (top_left([400, 180], [100.0, 40.0]), [73.0, 24.0]),
+        ] {
+            for axis in 0..2 {
+                assert!((actual[axis] - original[axis]).abs() < 0.001);
+            }
+        }
+    }
 
     #[test]
     fn rain_draws_near_the_original_projected_streak() {
