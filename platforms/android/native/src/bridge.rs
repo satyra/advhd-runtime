@@ -54,7 +54,7 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
     std::thread::spawn(move || {
         // Assertions belong to the shared regression probe. Catch only at this
         // development worker boundary, and expose failures to the UI explicitly.
-        let scope = advhd_probe::ProbeScope::through_memory_scene();
+        let scope = advhd_probe::ProbeScope::through_courtyard_exchange();
         let end_pc = scope.extended_stop;
         let foreground = Cell::new(initially_foreground);
         let replaying = Cell::new(restore_to > 0);

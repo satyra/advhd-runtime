@@ -11,17 +11,23 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.TypedValue
+import android.util.Base64
 import android.graphics.Color
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.drawable.BitmapDrawable
 import android.widget.ImageView
 import android.widget.FrameLayout
 import android.view.Gravity
 import android.view.animation.LinearInterpolator
 import android.widget.Button
+import android.widget.ArrayAdapter
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.io.File
 import java.io.FileInputStream
+import java.io.ByteArrayOutputStream
+import java.util.Date
 import kotlin.math.roundToInt
 
 /** Development still-frame/text adapter, not the production scene renderer.
@@ -167,9 +173,22 @@ class MainActivity : Activity() {
 
     private fun saveCheckpoint(slot: Int) {
         val pc = currentPc ?: return
+        val frame = (background.drawable as BitmapDrawable).bitmap
+        val thumbnail = Bitmap.createScaledBitmap(frame, 160, 90, true)
+        val jpeg = ByteArrayOutputStream()
+        if (!thumbnail.compress(Bitmap.CompressFormat.JPEG, 80, jpeg)) {
+            status.text = "无法生成存档缩略图"
+            playSystemCue("error")
+            return
+        }
+        val name = speaker.text.toString()
+        val preview = if (name.isEmpty()) subtitle.text.toString() else "$name　${subtitle.text}"
         val saved = saves.edit()
             .putInt(checkpointKey(slot, "pc"), pc)
             .putString(checkpointKey(slot, "sample"), sampleIdentity(pc))
+            .putLong(checkpointKey(slot, "date"), System.currentTimeMillis())
+            .putString(checkpointKey(slot, "preview"), preview)
+            .putString(checkpointKey(slot, "thumbnail"), Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP))
             .commit()
         loadButton.isEnabled = checkpointPc(1) != null
         status.text = if (saved) "已存档 · PC $pc" else "写入存档失败"
@@ -199,10 +218,40 @@ class MainActivity : Activity() {
         val labels = slots.map { slot ->
             val detail = checkpointPc(slot)?.let { "PC $it" } ?: "空"
             "存档 $slot · $detail"
-        }.toTypedArray()
+        }
+        val dateFormat = android.text.format.DateFormat.getMediumDateFormat(this)
+        val timeFormat = android.text.format.DateFormat.getTimeFormat(this)
+        val rows = slots.map { slot ->
+            val date = saves.getLong(checkpointKey(slot, "date"), 0L)
+            val preview = saves.getString(checkpointKey(slot, "preview"), null)
+            val image = saves.getString(checkpointKey(slot, "thumbnail"), null)?.let {
+                val jpeg = Base64.decode(it, Base64.NO_WRAP)
+                BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+            }
+            val description = if (date == 0L) "" else {
+                val instant = Date(date)
+                "${dateFormat.format(instant)} ${timeFormat.format(instant)}\n${preview.orEmpty()}"
+            }
+            description to image
+        }
+        val adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_2, android.R.id.text1, labels) {
+            override fun getView(position: Int, convertView: android.view.View?, parent: android.view.ViewGroup): android.view.View {
+                val view = super.getView(position, convertView, parent)
+                val (description, image) = rows[position]
+                view.findViewById<TextView>(android.R.id.text2).text = description
+                val title = view.findViewById<TextView>(android.R.id.text1)
+                val icon = image?.let { BitmapDrawable(resources, it).apply {
+                    val width = (96 * resources.displayMetrics.density).roundToInt()
+                    setBounds(0, 0, width, width * 9 / 16)
+                } }
+                title.compoundDrawablePadding = (8 * resources.displayMetrics.density).roundToInt()
+                title.setCompoundDrawablesRelative(icon, null, null, null)
+                return view
+            }
+        }
         AlertDialog.Builder(this@MainActivity)
             .setTitle(if (save) "选择存档位置" else "选择要读取的存档")
-            .setItems(labels) { _, index ->
+            .setAdapter(adapter) { _, index ->
                 val slot = slots[index]
                 if (save && checkpointPc(slot) != null) {
                     AlertDialog.Builder(this@MainActivity)

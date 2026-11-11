@@ -1491,3 +1491,21 @@ fn real_opening_loads_original_system_artwork() {
     assert!(title.argb.iter().all(|&pixel| (pixel as u32 >> 24) == 255));
     assert!(title.argb.iter().any(|&pixel| pixel as u32 != 0xff000000));
 }
+
+#[test]
+#[ignore = "requires legally supplied original archives"]
+fn real_opening_continues_through_courtyard_exchange() {
+    let mut pages = Vec::new();
+    assert!(advhd_probe::run_opening_probe(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::through_courtyard_exchange(),
+        |_, wait, can_continue| {
+            pages.push(wait.next_pc);
+            can_continue
+        },
+    ));
+    assert_eq!(
+        &pages[90..],
+        &[0x66c9, 0x679e, 0x67f3, 0x68e0, 0x6945, 0x6ae6, 0x6b33, 0x6c16, 0x6d11, 0x6d78]
+    );
+}

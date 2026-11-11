@@ -57,6 +57,13 @@ pub struct ProbeScope {
     pub extended_stop: usize,
 }
 impl ProbeScope {
+    pub fn through_courtyard_exchange() -> Self {
+        Self {
+            extended_stop: 0x6d78,
+            ..Self::through_memory_scene()
+        }
+    }
+
     pub fn through_memory_scene() -> Self {
         Self {
             extended_stop: 26200,
@@ -2020,6 +2027,11 @@ pub fn run_opening_scene_probe_with_updates(
             ))) => break,
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
+    }
+    if extended_stop == 0x6d78 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert_eq!(text_state.history.records().len(), 101);
+        return true;
     }
     if extended_stop == 26200 {
         assert_eq!(vm.location().pc, extended_stop);
