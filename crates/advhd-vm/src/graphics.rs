@@ -53,6 +53,8 @@ pub struct StandardGraphic<P> {
     pub vectors: [[f32; 3]; 3],
     /// Native RGBA at +38, exposed as property 6.
     pub color: [f32; 4],
+    /// Native source rectangle at +48, in source pixels.
+    pub source_rect: Option<[f32; 4]>,
     pub effects: Vec<LayerEffect>,
     pub payload: P,
     pub secondary_mask: Option<P>,
@@ -81,6 +83,7 @@ impl<P> StandardGraphic<P> {
             payload,
             secondary_mask: None,
             secondary_mask_offset: [0.0; 2],
+            source_rect: None,
             animations: Default::default(),
         }
     }
@@ -737,6 +740,13 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             match property {
                 0..=2 => layer.payload.vectors[usize::from(property)].copy_from_slice(&values[..3]),
                 6 => layer.payload.color = values,
+                7 if values[2] == 0.0 || values[3] == 0.0 => layer.payload.source_rect = None,
+                7 if values.iter().all(|value| value.is_finite())
+                    && values[2] > 0.0
+                    && values[3] > 0.0 =>
+                {
+                    layer.payload.source_rect = Some(values);
+                }
                 10 => layer.payload.secondary_mask_offset = [values[0], values[1]],
                 11 => {
                     let option = values[0].trunc();

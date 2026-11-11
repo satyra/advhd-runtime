@@ -22,3 +22,7 @@ FFmpeg 试验使用仅启用 ASF 解封装、WMV3/WMA Pro 解码和本地文件�
 ## 本地 Android 调试构建
 
 在 Git Bash 中运行 `platforms/android/movie/configure-ffmpeg.sh <FFmpeg-8.0.1 源码目录> <NDK r27d 目录>`，路径使用该 shell 可识别的格式。随后给现有 `Build-Probe.ps1` 增加 `-FfmpegSource <同一源码目录>`。调试包只在提供该构建时包含影片解码库及其 LGPL 文本。游戏目录使用原版 OP.cmv，构建过程无需游戏素材。当前只验收原影片尺寸和声道、自然播放至结束，原播放器的跳过和寻址分支仍待验证。
+
+## 安娜路线片尾
+
+ANNA_1_10@0x16FAA 的 0x35 操作数为 movie、ED_01.cmv、01 01 01，三个控制字节与开场影片一致。0x3A@0x16FE9 的操作数为 movie、00、02。原文件 ASF 头记录 WMV3、1280×720、WMA Pro 48 kHz 双声道，去除预卷后时长 132.498 秒。片尾随后由 0x07@0x17068 切入 ANNA_1_11。共享加载路径接受该媒体，自然播放与终章衔接仍待实机验收。

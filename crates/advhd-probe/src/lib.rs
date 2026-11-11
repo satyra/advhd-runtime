@@ -649,6 +649,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 },
                 crate::frame::LayerPaint {
                     color: g.color,
+                    source_rect: g.source_rect,
                     additive: g.kind == GraphicKind::Standard && g.option == 6,
                 },
                 &g.effects,
@@ -1018,7 +1019,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             // 37 -> 51CC20 and 39 -> 51CF40. Controller state only, no pixels.
             matches!(
                 index,
-                0 | 5..=7 | 9..=11 | 15 | 17 | 22 | 23 | 25 | 28 | 30 | 32 | 36 | 37 | 38 | 39 | 100
+                0 | 5..=7 | 9..=11 | 15..=17 | 22 | 23 | 25 | 28 | 30..=32 | 36 | 37 | 38 | 39 | 100
                     ..=102
             ) || index == 13
         }
@@ -1028,14 +1029,12 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 (
                     0 | 5..=7
                         | 9..=11
-                        | 15
-                        | 17
+                        | 15..=17
                         | 22
                         | 23
                         | 25
                         | 28
-                        | 30
-                        | 32
+                        | 30..=32
                         | 36
                         | 37
                         | 38
@@ -1333,6 +1332,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         mute: false,
         associated_scene_objects: 0,
         stored_sound_associations: 0,
+        retain_detached_pcm: retain_history_checkpoints,
         detached_sounds: Vec::new(),
         detached_bgm: Vec::new(),
     });
@@ -1662,6 +1662,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     return false;
                 }
                 if pacing_scene
+                    && async_scene_transition.is_none()
                     && (finished != 0
                         || (parallel_ticks.is_multiple_of(4)
                             && scene.layer_order().iter().any(|name| {
@@ -1694,11 +1695,12 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             continue;
         }
         if unsealed_animation_batch {
-            // The verified mode-3 interval contains only these same-batch
-            // operations and ends at mode 2. Other batch boundaries need an
-            // explicit host integration; never run past them silently.
+            // The verified mode-3 intervals end with mode 2 or a timer wait.
             assert!(
-                matches!(location.opcode, Some(0x09 | 0x45 | 0x47 | 0x48 | 0x57)),
+                matches!(
+                    location.opcode,
+                    Some(0x09 | 0x11 | 0x12 | 0x45 | 0x47 | 0x48 | 0x57)
+                ),
                 "unverified animation batch boundary at {location:?}"
             );
         }
@@ -1959,13 +1961,13 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             executed.push(0x15);
             continue;
         }
-        if location.opcode == Some(0x67) {
+        if matches!(location.opcode, Some(0x67 | 0x68)) {
             vm.step_scene_shake(TransitionSettings {
                 speed: 0,
                 first_tick_cap: 16,
             })
             .unwrap();
-            executed.push(0x67);
+            executed.push(location.opcode.unwrap());
             if vm.has_pending_shake_wait() {
                 assert_eq!(
                     vm.step(|_| None).unwrap(),
@@ -2072,7 +2074,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 |resource, _| {
                     let resource =
                         String::from_utf16(resource).map_err(|error| error.to_string())?;
-                    if resource != "OP.cmv" {
+                    if !matches!(resource.as_str(), "OP.cmv" | "ED_01.cmv") {
                         return Err(format!("unverified movie resource {resource:?}"));
                     }
                     if !update(SceneUpdate::MoviePrepare {
@@ -2476,13 +2478,18 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 10 => Some(CapturedTransition::ReverseStaggeredVerticalWipe),
                 11 => Some(CapturedTransition::VerticalSlide),
                 13 => Some(CapturedTransition::HorizontalSlide),
+                16 => Some(CapturedTransition::ZoomInTarget),
                 17 => Some(CapturedTransition::ZoomOutCapture),
                 23 => Some(CapturedTransition::TileReveal),
                 25 => Some(CapturedTransition::Mosaic),
                 28 => Some(CapturedTransition::RadialBlur),
                 30 => Some(CapturedTransition::RotationTrail),
+                31 => Some(CapturedTransition::ReverseRotationTrail),
                 32 => Some(CapturedTransition::RolledWave),
                 36 => Some(CapturedTransition::VerticalCrop),
+                38 if pacing_scene && !vm.parallel_active() => {
+                    Some(CapturedTransition::HorizontalCrop)
+                }
                 _ => None,
             };
             if zoom || captured_effect.is_some() {
@@ -2496,6 +2503,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                                     Some(
                                         CapturedTransition::RadialBlur
                                             | CapturedTransition::VerticalCrop
+                                            | CapturedTransition::HorizontalCrop
+                                            | CapturedTransition::ReverseRotationTrail
                                             | CapturedTransition::ZoomOutCapture
                                     )
                                 )))
@@ -2768,16 +2777,20 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 },
             )
             .unwrap();
+            if vm.has_pending_timer_wait() && unsealed_animation_batch {
+                vm.end_animation_dispatch_batch();
+                unsealed_animation_batch = false;
+            }
             if vm.has_pending_timer_wait() && vm.parallel_active() {
                 executed.push(0x12);
                 parallel_boundary = true;
                 continue;
             }
             if vm.has_pending_timer_wait() {
-                assert_eq!(
+                assert!(matches!(
                     vm.step(|_| None).unwrap(),
-                    ScriptStepOutcome::WaitingForTimer
-                );
+                    ScriptStepOutcome::WaitingForTimer | ScriptStepOutcome::WaitingForAnimation
+                ));
                 if extended_stop > 1207 {
                     let mut completed = false;
                     for tick in 0..1000 {
@@ -2811,10 +2824,12 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         }
                         vm.advance_timers(16);
                         vm.consume_timer_events();
-                        let timer_ready = !vm.has_pending_timer_wait();
+                        let batch_ready =
+                            !vm.has_pending_timer_wait() && !vm.has_pending_animation_wait();
                         if pacing_scene
+                            && async_scene_transition.is_none()
                             && (finished != 0
-                                || ((tick % 4 == 3 || timer_ready)
+                                || ((tick % 4 == 3 || batch_ready)
                                     && scene.layer_order().iter().any(|name| {
                                         scene.layer(name).unwrap().payload.animations.is_running()
                                     })))
@@ -2834,7 +2849,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                                 return false;
                             }
                         }
-                        if timer_ready {
+                        if batch_ready {
                             completed = true;
                             break;
                         }
@@ -3690,6 +3705,9 @@ struct OpeningAudioFixture {
     mute: bool,
     associated_scene_objects: usize,
     stored_sound_associations: usize,
+    // The host owns device playback and fades. Only the CPU history fixture
+    // needs to retain a detached decoded clip for inspection.
+    retain_detached_pcm: bool,
     detached_sounds: Vec<(FixtureSound, Option<advhd_audio::FadeOut>)>,
     detached_bgm: Vec<(advhd_audio::PcmVoice, Option<advhd_audio::FadeOut>)>,
 }
@@ -3901,7 +3919,9 @@ impl advhd_vm::AudioStopHost for OpeningAudioFixture {
             .map(|duration| advhd_audio::FadeOut::new(0, duration, 1000).unwrap());
         if self.voice.as_ref().is_some_and(|(name, _, _)| name == slot) {
             let (_, _, voice) = self.voice.take().unwrap();
-            self.detached_bgm.push((voice, fade));
+            if self.retain_detached_pcm {
+                self.detached_bgm.push((voice, fade));
+            }
             if ticks != 0 {
                 self.playback.push(AudioEvent::Stop {
                     slot: "bgm01".into(),
@@ -3909,7 +3929,9 @@ impl advhd_vm::AudioStopHost for OpeningAudioFixture {
                 });
             }
         } else if let Some(sound) = self.sounds.remove(slot) {
-            self.detached_sounds.push((sound, fade));
+            if self.retain_detached_pcm {
+                self.detached_sounds.push((sound, fade));
+            }
             if ticks != 0 {
                 self.playback.push(AudioEvent::Stop {
                     slot: String::from_utf16(slot).expect("ASCII fixture slot"),
@@ -3956,7 +3978,8 @@ impl advhd_vm::AudioStopHost for OpeningAudioFixture {
                     fade_ticks,
                 });
             }
-            if let advhd_vm::AudioStop::Fade { ticks } = request {
+            if let (true, advhd_vm::AudioStop::Fade { ticks }) = (self.retain_detached_pcm, request)
+            {
                 // Explicit relative tick origin and unity-volume CPU fixture.
                 // No device acknowledgement or completed fade is invented.
                 let fade = std::num::NonZeroU32::new(ticks)

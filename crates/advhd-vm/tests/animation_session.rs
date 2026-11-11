@@ -44,6 +44,7 @@ fn scene() -> SceneState<StandardGraphic<()>, ()> {
                 payload: StandardGraphic {
                     secondary_mask: None,
                     secondary_mask_offset: [0.0; 2],
+                    source_rect: None,
                     kind: GraphicKind::Standard,
                     pna: None,
                     identity: GraphicIdentity {
@@ -507,6 +508,45 @@ fn modes_three_and_two_share_a_batch_and_both_completions_are_required() {
         Ok(1)
     );
     assert!(!vm.has_pending_animation_wait());
+}
+
+#[test]
+fn timer_closes_mode_three_batch_without_releasing_longer_animation() {
+    let mut bytes = register(b"effect", 1, 0, [35.0, 20.0, 0.0, 0.0], 0.3, 0.0);
+    bytes.extend(start(b"effect", 0, 3));
+    bytes.extend(b"\x11t\0\0");
+    bytes.extend(0.2f32.to_le_bytes());
+    bytes.extend(b"\x12t\0\x01\0");
+    let program = NativeProgram::decode(&bytes, 4).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+    let mut scene = scene();
+    for _ in 0..2 {
+        vm.step_animation(&mut scene, wide, || Ok(())).unwrap();
+    }
+    let settings = TimerSettings {
+        speed: 0,
+        fast: false,
+    };
+    for _ in 0..2 {
+        vm.step_timer(wide, settings).unwrap();
+    }
+    vm.end_animation_dispatch_batch();
+    vm.advance_animations(&mut scene, 16, 16, -1);
+    vm.advance_animations(&mut scene, 184, 16, -1);
+    vm.advance_timers(200);
+    assert_eq!(vm.consume_timer_events(), 1);
+    assert!(!vm.has_pending_timer_wait());
+    assert_eq!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::WaitingForAnimation
+    );
+    assert_eq!(vm.advance_animations(&mut scene, 100, 16, -1), 1);
+    vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+        .unwrap();
+    assert_eq!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::Control(StepOutcome::AtEndOfBody)
+    );
 }
 
 #[test]

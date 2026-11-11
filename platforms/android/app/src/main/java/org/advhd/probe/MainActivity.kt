@@ -563,7 +563,7 @@ class MainActivity : Activity() {
                             val fields = event.split('\t', limit = 7)
                             val pc = fields[2].toInt()
                             val name = speaker.text.toString()
-                            dialogueHistory.add(if (name.isEmpty()) fields[4] else "$name\n${fields[4]}")
+                            dialogueHistory.add(if (name.isEmpty()) fields[6] else "$name\n${fields[6]}")
                             val script = fields[4]
                             val target = restorePc
                             if (target != null && (pc != target || script != restoreScript)) {
@@ -624,7 +624,7 @@ class MainActivity : Activity() {
                             showMessageBackground(false)
                             saveButton.isEnabled = false
                             loadButton.isEnabled = false
-                            if (presentMovie) status.text = "开场影片 · PC ${fields[1]}"
+                            if (presentMovie) status.text = "影片播放 · PC ${fields[1]}"
                             checkNotNull(movie).start(presentMovie,
                                 { bitmap -> background.setImageBitmap(bitmap) },
                                 { pixels, error ->

@@ -82,7 +82,7 @@ fn start(
         let has_movie = Path::new(&root).join("OP.cmv").is_file();
         let scope = advhd_probe::ProbeScope {
             retain_history_checkpoints: false,
-            transferred_text_limit: has_movie.then_some(1525),
+            transferred_text_limit: has_movie.then_some(2305),
             extended_stop: if has_movie { 0x35b36 } else { 0x359d1 },
             ..advhd_probe::ProbeScope::through_composited_transitions()
         };
@@ -165,6 +165,7 @@ fn start(
                             advhd_probe::SceneUpdate::MoviePrepare { .. }
                                 | advhd_probe::SceneUpdate::MoviePlay { .. }
                                 | advhd_probe::SceneUpdate::Choice { .. }
+                                | advhd_probe::SceneUpdate::ShortcutRestrictions { .. }
                                 | advhd_probe::SceneUpdate::ParallelTextVisible { .. }
                                 | advhd_probe::SceneUpdate::PollParallelText { .. }
                         )

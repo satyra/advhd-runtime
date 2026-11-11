@@ -83,6 +83,7 @@ fn scene_with_frames(enabled: bool, count: i16) -> SceneState<StandardGraphic<Ve
                 payload: StandardGraphic {
                     secondary_mask: None,
                     secondary_mask_offset: [0.0; 2],
+                    source_rect: None,
                     kind: GraphicKind::Pna,
                     pna: Some(bank),
                     identity: GraphicIdentity {

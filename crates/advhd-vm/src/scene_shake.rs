@@ -120,7 +120,7 @@ impl NativeScriptVm<'_, '_> {
             return self.step(|_| None).map_err(ShakeError::Session);
         }
         let pc = self.control.pc;
-        if self.location().opcode != Some(0x67) {
+        if !matches!(self.location().opcode, Some(0x67 | 0x68)) {
             return Err(ShakeError::NotShake { pc });
         }
         let index = self
@@ -129,6 +129,21 @@ impl NativeScriptVm<'_, '_> {
             .index(pc)
             .map_err(|e| ShakeError::Session(SessionError::Control(e)))?;
         let i = self.control.program.instructions[index];
+        if i.opcode == 0x68 {
+            if let Some(shake) = self.scene_shake.as_mut().filter(|shake| shake.active) {
+                if i.operands[0] == 0 {
+                    shake.remaining_repeats = 0;
+                } else {
+                    shake.active = false;
+                }
+            }
+            self.control.pc = i.next_pc;
+            return Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+                from: pc,
+                to: i.next_pc,
+                opcode: i.opcode,
+            }));
+        }
         let p = ShakeParameters::parse(i.operands).expect("validated 67 layout");
         let duration = p.seconds * 1000.0;
         if settings.speed != 0

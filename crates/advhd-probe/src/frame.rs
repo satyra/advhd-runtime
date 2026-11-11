@@ -14,7 +14,9 @@ pub enum CapturedTransition {
     Mosaic,
     RadialBlur,
     RotationTrail,
+    ReverseRotationTrail,
     VerticalCrop,
+    HorizontalCrop,
     HorizontalSlide,
     VerticalSlide,
     DiagonalStripeWipe,
@@ -24,6 +26,7 @@ pub enum CapturedTransition {
     RolledWave,
     TileReveal,
     ZoomOutCapture,
+    ZoomInTarget,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -42,6 +45,7 @@ pub(crate) struct LayerTransform {
 pub(crate) struct LayerPaint {
     pub color: [f32; 4],
     pub additive: bool,
+    pub source_rect: Option<[f32; 4]>,
 }
 
 impl Frame {
@@ -93,8 +97,14 @@ impl Frame {
         match effect {
             CapturedTransition::Mosaic => self.mosaic_transition(next, progress),
             CapturedTransition::RadialBlur => self.radial_blur_transition(next, progress),
-            CapturedTransition::RotationTrail => self.rotation_trail_transition(next, progress),
+            CapturedTransition::RotationTrail => {
+                self.rotation_trail_transition(next, progress, false)
+            }
+            CapturedTransition::ReverseRotationTrail => {
+                self.rotation_trail_transition(next, progress, true)
+            }
             CapturedTransition::VerticalCrop => self.vertical_crop_transition(next, progress),
+            CapturedTransition::HorizontalCrop => self.horizontal_crop_transition(next, progress),
             CapturedTransition::HorizontalSlide => self.slide_transition(next, progress, false),
             CapturedTransition::VerticalSlide => self.slide_transition(next, progress, true),
             CapturedTransition::DiagonalStripeWipe => {
@@ -116,6 +126,14 @@ impl Frame {
                 let mut frame = next.clone();
                 for (pixel, old) in frame.argb.iter_mut().zip(capture.argb) {
                     *pixel = pack_rgb(blend_rgb(unpack_rgb(old), unpack_rgb(*pixel), progress));
+                }
+                frame
+            }
+            CapturedTransition::ZoomInTarget => {
+                let target = next.zoomed(1.0 + 9.0 * (1.0 - progress));
+                let mut frame = self.clone();
+                for (pixel, new) in frame.argb.iter_mut().zip(target.argb) {
+                    *pixel = pack_rgb(blend_rgb(unpack_rgb(*pixel), unpack_rgb(new), progress));
                 }
                 frame
             }
@@ -291,6 +309,44 @@ impl Frame {
         frame
     }
 
+    /// Effect 38 draws a full-screen quad with a changing horizontal UV range.
+    fn horizontal_crop_transition(&self, next: &Self, progress: f32) -> Self {
+        let q = progress * 2.0;
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let (source, left, right) = if q <= 1.0 {
+            (self, (f64::from(q) * half_pi).sin() as f32, 1.0)
+        } else {
+            (
+                next,
+                0.0,
+                (1.0 + (f64::from(q - 2.0) * half_pi).sin()) as f32,
+            )
+        };
+        let mut frame = Self::black(self.width, self.height);
+        let width = self.width as usize;
+        let samples: Vec<_> = (0..width)
+            .map(|x| {
+                (left * width as f32 + (x as f32 + 0.5) * (right - left) - 0.5)
+                    .clamp(0.0, width as f32 - 1.0)
+            })
+            .collect();
+        for (row, source_row) in frame
+            .argb
+            .chunks_exact_mut(width)
+            .zip(source.argb.chunks_exact(width))
+        {
+            for (pixel, &sample) in row.iter_mut().zip(&samples) {
+                let first = sample as usize;
+                *pixel = pack_rgb(blend_rgb(
+                    unpack_rgb(source_row[first]),
+                    unpack_rgb(source_row[(first + 1).min(width - 1)]),
+                    sample.fract(),
+                ));
+            }
+        }
+        frame
+    }
+
     /// Effect 25 blends the captured old scene before applying bltBasic P12.
     fn mosaic_transition(&self, next: &Self, progress: f32) -> Self {
         let p = f64::from(progress);
@@ -370,8 +426,8 @@ impl Frame {
         frame
     }
 
-    /// Effect 30 overlays the same target at -15 through 0 degrees.
-    fn rotation_trail_transition(&self, next: &Self, progress: f32) -> Self {
+    /// Effects 30 and 31 overlay the same target from opposite angles.
+    fn rotation_trail_transition(&self, next: &Self, progress: f32, reverse: bool) -> Self {
         if progress == 0.0 {
             return self.clone();
         }
@@ -394,11 +450,12 @@ impl Frame {
                 LayerTransform {
                     position: [0.0; 2],
                     scale: [1.0; 2],
-                    z_degrees: angle as f32,
+                    z_degrees: (if reverse { -angle } else { angle }) as f32,
                 },
                 LayerPaint {
                     color: [1.0, 1.0, 1.0, progress],
                     additive: false,
+                    source_rect: None,
                 },
                 &[],
                 None,
@@ -546,6 +603,7 @@ impl Frame {
             LayerPaint {
                 color,
                 additive: false,
+                source_rect: None,
             },
             effects,
             None,
@@ -561,7 +619,11 @@ impl Frame {
         effects: &[advhd_vm::LayerEffect],
         mask: Option<(&advhd_image::DecodedImage, [f32; 2])>,
     ) {
-        let LayerPaint { color, additive } = paint;
+        let LayerPaint {
+            color,
+            additive,
+            source_rect,
+        } = paint;
         let LayerTransform {
             position,
             scale,
@@ -630,6 +692,13 @@ impl Frame {
                 };
                 if !(0.0..w as f32).contains(&sx) || !(0.0..h as f32).contains(&sy) {
                     continue;
+                }
+                if let Some([left, top, width, height]) = source_rect {
+                    if !(left..left + width).contains(&(sx + 0.5))
+                        || !(top..top + height).contains(&(sy + 0.5))
+                    {
+                        continue;
+                    }
                 }
                 let src = &rgba[((sy as usize * w as usize + sx as usize) * 4)..][..4];
                 if postprocess {
@@ -875,6 +944,7 @@ mod tests {
             LayerPaint {
                 color: [1.0; 4],
                 additive: false,
+                source_rect: None,
             },
             &[],
             Some((&mask, [0.0; 2])),
@@ -916,6 +986,7 @@ mod tests {
             LayerPaint {
                 color: [1.0; 4],
                 additive: true,
+                source_rect: None,
             },
             &[],
             None,
@@ -978,6 +1049,34 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_crop_switches_from_old_right_to_new_left_after_midpoint() {
+        let mut old = Frame::black(3, 1);
+        let mut next = Frame::black(3, 1);
+        old.argb = vec![
+            0xff000010u32 as i32,
+            0xff000020u32 as i32,
+            0xff000030u32 as i32,
+        ];
+        next.argb = vec![
+            0xff000040u32 as i32,
+            0xff000050u32 as i32,
+            0xff000060u32 as i32,
+        ];
+        let effect = super::CapturedTransition::HorizontalCrop;
+        for (progress, expected) in [
+            (0.0, old.argb.clone()),
+            (0.5, vec![old.argb[2]; 3]),
+            (0.501, vec![next.argb[0]; 3]),
+            (1.0, next.argb.clone()),
+        ] {
+            assert_eq!(
+                old.compose_transition(&next, effect, progress).argb,
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn vertical_crop_switches_from_old_top_to_new_bottom_after_midpoint() {
         let mut old = Frame::black(1, 3);
         old.argb = vec![
@@ -1029,6 +1128,7 @@ mod tests {
             LayerPaint {
                 color: [1.0; 4],
                 additive: false,
+                source_rect: None,
             },
             &[],
             None,

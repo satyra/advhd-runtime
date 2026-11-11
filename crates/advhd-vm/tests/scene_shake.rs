@@ -11,6 +11,29 @@ fn shake_code(repeats: i16, duration: f32, mode: u8) -> Vec<u8> {
 }
 
 #[test]
+fn stop_shake_distinguishes_finishing_current_cycle_from_stopping_immediately() {
+    for operand in [0, 1, 255] {
+        let mut code = shake_code(3, 0.3, 0);
+        code.extend([0x68, operand]);
+        let program = NativeProgram::decode(&code, 2).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 8);
+        let settings = TransitionSettings {
+            speed: 0,
+            first_tick_cap: 16,
+        };
+        vm.step_scene_shake(settings).unwrap();
+        assert!(!vm.advance_scene_shake(16));
+        vm.step_scene_shake(settings).unwrap();
+        assert_eq!(vm.control().pc(), code.len());
+        assert_eq!(vm.scene_shake().unwrap().active(), operand == 0);
+        assert_eq!(vm.scene_shake().unwrap().elapsed(), 16);
+        assert_eq!(vm.advance_scene_shake(284), operand == 0);
+        assert!(!vm.scene_shake().unwrap().active());
+        assert!(!vm.advance_scene_shake(300));
+    }
+}
+
+#[test]
 fn native_clock_and_single_completion() {
     let mut shake = None;
     let mut key = None;
