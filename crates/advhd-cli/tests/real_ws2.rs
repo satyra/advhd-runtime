@@ -887,6 +887,7 @@ fn opening_state_trace(
             include_pna_play,
             extended_stop,
             retain_history_checkpoints: true,
+            transferred_text_limit: None,
         },
         |_, _, can_continue| can_continue
     ));

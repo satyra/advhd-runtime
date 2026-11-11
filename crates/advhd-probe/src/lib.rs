@@ -56,6 +56,7 @@ pub struct ProbeScope {
     pub include_pna_play: bool,
     pub extended_stop: usize,
     pub retain_history_checkpoints: bool,
+    pub transferred_text_limit: Option<usize>,
 }
 impl ProbeScope {
     pub fn through_composited_transitions() -> Self {
@@ -266,6 +267,7 @@ impl ProbeScope {
             include_pna_play: true,
             extended_stop: 2323,
             retain_history_checkpoints: true,
+            transferred_text_limit: None,
         }
     }
 }
@@ -451,6 +453,25 @@ pub enum SceneUpdate<'a> {
         complete: bool,
         target: Option<&'a dyn Fn() -> Frame>,
     },
+    ParallelTextVisible {
+        id: u64,
+    },
+    PollParallelText {
+        id: u64,
+        advance: &'a mut bool,
+    },
+    ShortcutRestrictions {
+        gestures_disabled: bool,
+        data_disabled: bool,
+    },
+    MoviePrepare {
+        resource: &'a str,
+    },
+    MoviePlay {
+        pc: usize,
+        mode: u8,
+        last: &'a mut Option<Frame>,
+    },
     Tick(u32),
 }
 
@@ -498,6 +519,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         include_pna_play,
         extended_stop,
         retain_history_checkpoints,
+        transferred_text_limit,
     } = scope;
     let include_layer_order = extended_stop != 0;
     use advhd_script::native_graphics::GraphicsLoadParameters;
@@ -522,6 +544,9 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     #[derive(Clone)]
     enum ImagePayload {
         Standard(Rc<advhd_image::DecodedImage>),
+        Movie {
+            rgba: Option<Rc<[u8]>>,
+        },
         PnaCharacter {
             canvas: (u32, u32),
             source: Rc<[u8]>,
@@ -537,6 +562,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         fn size(&self) -> (u32, u32) {
             match self {
                 Self::Standard(p) => (p.width(), p.height()),
+                Self::Movie { .. } => (1280, 720),
                 Self::Pna { canvas, .. } | Self::PnaCharacter { canvas, .. } => *canvas,
             }
         }
@@ -557,12 +583,14 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 continue;
             }
             assert_eq!(&g.vectors[1][..2], &[0.0; 2], "3D rotation unsupported");
-            let (image, origin) = match &g.payload {
+            let (size, rgba, origin) = match &g.payload {
                 ImagePayload::Standard(image)
                 | ImagePayload::PnaCharacter {
                     composite: Some(image),
                     ..
-                } => (image.as_ref(), [0, 0]),
+                } => ([image.width(), image.height()], image.rgba(), [0, 0]),
+                ImagePayload::Movie { rgba: Some(rgba) } => ([1280, 720], rgba.as_ref(), [0, 0]),
+                ImagePayload::Movie { rgba: None } => continue,
                 ImagePayload::PnaCharacter {
                     composite: None, ..
                 } => continue,
@@ -589,7 +617,11 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                             "transformed cropped PNA frame at PC {pc}"
                         );
                     }
-                    (image, selected.origin)
+                    (
+                        [image.width(), image.height()],
+                        image.rgba(),
+                        selected.origin,
+                    )
                 }
             };
             let mask = g.secondary_mask.as_ref().map(|mask| {
@@ -599,8 +631,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 (mask.as_ref(), g.secondary_mask_offset)
             });
             frame.standard_transformed(
-                [image.width(), image.height()],
-                image.rgba(),
+                size,
+                rgba,
                 crate::frame::LayerTransform {
                     position: [
                         g.vectors[0][0] + origin[0] as f32,
@@ -980,14 +1012,16 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             // 37 -> 51CC20 and 39 -> 51CF40. Controller state only, no pixels.
             matches!(
                 index,
-                0 | 7 | 15 | 17 | 22 | 25 | 28 | 30 | 36 | 37 | 38 | 39 | 100..=102
+                0 | 7 | 9 | 11 | 15 | 17 | 22 | 23 | 25 | 28 | 30 | 32 | 36 | 37 | 38 | 39 | 100
+                    ..=102
             ) || index == 13
         }
         fn select_transition(&mut self, index: u16, style: u8) -> Result<(), String> {
             if !matches!(
                 (index, style),
                 (
-                    0 | 7 | 15 | 17 | 22 | 25 | 28 | 30 | 36 | 37 | 38 | 39 | 100..=102,
+                    0 | 7 | 9 | 11 | 15 | 17 | 22 | 23 | 25 | 28 | 30 | 32 | 36 | 37 | 38 | 39 | 100
+                        ..=102,
                     0
                 ) | (15, 1)
                     | (13, 2)
@@ -1098,7 +1132,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         .iter()
         .map(|b| b.rotate_right(2))
         .collect();
-    let script_identity = Path::new(entries[0].name())
+    let mut script_identity = Path::new(entries[0].name())
         .file_stem()
         .unwrap()
         .to_str()
@@ -1107,6 +1141,42 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let program = NativeProgram::decode(&body, 1_000_000)
         .unwrap()
         .with_origin(script_identity.clone());
+    let mut transfer_bodies = BTreeMap::new();
+    if let Some(limit) = transferred_text_limit {
+        assert!(limit > 0);
+        let mut references = Decoder::new(&body, Profile::AdvHd19910Candidate);
+        while let Some(i) = references.next_instruction().unwrap() {
+            if i.opcode == 0x07 {
+                let name = &i.operands[..i.operands.len() - 1];
+                let stem = std::str::from_utf8(name).unwrap();
+                let filename = format!("{stem}.ws2");
+                let entry = opening
+                    .entries()
+                    .iter()
+                    .find(|e| e.name().eq_ignore_ascii_case(&filename))
+                    .expect("referenced root script missing");
+                let decoded: Vec<u8> = Footer8Envelope::split_raw(entry.raw_payload())
+                    .unwrap()
+                    .encoded_body
+                    .iter()
+                    .map(|b| b.rotate_right(2))
+                    .collect();
+                transfer_bodies.insert(name.to_vec(), decoded);
+            }
+        }
+    }
+    let transfer_programs: BTreeMap<_, _> = transfer_bodies
+        .iter()
+        .map(|(name, bytes)| {
+            let origin = std::str::from_utf8(name).unwrap().to_ascii_uppercase();
+            (
+                name.clone(),
+                NativeProgram::decode(bytes, 1_000_000)
+                    .unwrap()
+                    .with_origin(origin),
+            )
+        })
+        .collect();
     let mut decoder = Decoder::new(&body, Profile::AdvHd19910Candidate);
     let call_name = loop {
         let i = decoder.next_instruction().unwrap().unwrap();
@@ -1178,31 +1248,35 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     // animation name. Bodies outlive the borrowed NativePrograms below.
     let mut call_bodies = BTreeMap::new();
     if include_pna {
-        let mut references = Decoder::new(&body, Profile::AdvHd19910Candidate);
-        while let Some(i) = references.next_instruction().unwrap() {
-            if i.pc >= extended_stop.max(668) {
-                break;
+        for (bytes, cutoff) in std::iter::once((&body, extended_stop.max(668)))
+            .chain(transfer_bodies.values().map(|bytes| (bytes, usize::MAX)))
+        {
+            let mut references = Decoder::new(bytes, Profile::AdvHd19910Candidate);
+            while let Some(i) = references.next_instruction().unwrap() {
+                if i.pc >= cutoff {
+                    break;
+                }
+                if i.opcode != 0x04 {
+                    continue;
+                }
+                let name = &i.operands[..i.operands.len() - 1];
+                if name == call_name || call_bodies.contains_key(name) {
+                    continue;
+                }
+                let filename = format!("{}.ws2", std::str::from_utf8(name).unwrap());
+                let entry = calls
+                    .entries()
+                    .iter()
+                    .find(|e| e.name().eq_ignore_ascii_case(&filename))
+                    .expect("referenced script missing");
+                let bytes: Vec<_> = Footer8Envelope::split_raw(entry.raw_payload())
+                    .unwrap()
+                    .encoded_body
+                    .iter()
+                    .map(|b| b.rotate_right(2))
+                    .collect();
+                call_bodies.insert(name.to_vec(), bytes);
             }
-            if i.opcode != 0x04 {
-                continue;
-            }
-            let name = &i.operands[..i.operands.len() - 1];
-            if name == call_name || call_bodies.contains_key(name) {
-                continue;
-            }
-            let filename = format!("{}.ws2", std::str::from_utf8(name).unwrap());
-            let entry = calls
-                .entries()
-                .iter()
-                .find(|e| e.name().eq_ignore_ascii_case(&filename))
-                .expect("referenced script missing");
-            let bytes: Vec<_> = Footer8Envelope::split_raw(entry.raw_payload())
-                .unwrap()
-                .encoded_body
-                .iter()
-                .map(|b| b.rotate_right(2))
-                .collect();
-            call_bodies.insert(name.to_vec(), bytes);
         }
     }
     let extra_calls: BTreeMap<_, _> = call_bodies
@@ -1460,23 +1534,26 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         }
     }
     let mut text_state = TextState::default();
-    let script_units: Vec<u16> = script_identity.encode_utf16().collect();
+    let mut script_units: Vec<u16> = script_identity.encode_utf16().collect();
     // Derive addressable IDs from the actual decoded script, not a story constant.
-    let line_count = opening_instructions
-        .values()
-        .filter(|i| i.opcode == 0x14)
-        .map(|i| {
-            advhd_script::native_text::TextParameters::parse(i.operands)
-                .unwrap()
-                .line_id
-        })
-        .max()
-        .unwrap()
-        .checked_add(1)
-        .unwrap();
-    text_state
-        .read_lines
-        .insert(script_units.clone(), ReadLines::new(line_count));
+    let text_line_count = |instructions: &BTreeMap<_, advhd_script::Instruction<'_>>| {
+        instructions
+            .values()
+            .filter(|i| i.opcode == 0x14)
+            .map(|i| {
+                advhd_script::native_text::TextParameters::parse(i.operands)
+                    .unwrap()
+                    .line_id
+            })
+            .max()
+            .unwrap()
+            .checked_add(1)
+            .unwrap()
+    };
+    text_state.read_lines.insert(
+        script_units.clone(),
+        ReadLines::new(text_line_count(&opening_instructions)),
+    );
     let mut message = MessageComponent {
         text: vec![],
         active: false,
@@ -1516,13 +1593,50 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let mut unsealed_animation_batch = false;
     let mut parallel_boundary = false;
     let mut parallel_clock_started = false;
+    let mut parallel_text_wait: Option<advhd_vm::TextWait> = None;
     let mut pacing_scene = false;
+    let mut transferred = false;
+    let mut transferred_texts = 0;
     let mut async_scene_transition = None;
     let mut shake_random_state = 1u32;
     // Includes host scheduling passes as well as WS2 dispatches.
     // The budget covers the fixed opening overhead and grows with the bounded script range.
-    let execution_budget = 4000 + opening_instructions.range(..extended_stop).count() * 4;
+    let execution_budget = 4000
+        + opening_instructions.range(..extended_stop).count() * 4
+        + transfer_bodies.values().map(Vec::len).sum::<usize>();
     for _ in 0..execution_budget {
+        if let Some(wait) = parallel_text_wait {
+            if !vm.parallel_active() || (parallel_boundary && parallel_clock_started) {
+                let mut advance = true;
+                if !update(SceneUpdate::PollParallelText {
+                    id: wait.id,
+                    advance: &mut advance,
+                }) {
+                    return false;
+                }
+                if advance {
+                    let mut advance_host = AdvanceHost {
+                        audio: audio.as_mut().unwrap(),
+                        message: &mut message,
+                        calls: &mut message_calls,
+                    };
+                    assert_eq!(
+                        vm.advance_parallel_root_text(wait, &mut advance_host)
+                            .unwrap(),
+                        TextAdvance::Resumed { pc: wait.next_pc }
+                    );
+                    for event in advance_host.audio.playback.drain(..) {
+                        on_audio(event);
+                    }
+                    parallel_text_wait = None;
+                } else if !vm.parallel_active() {
+                    if !update(SceneUpdate::Tick(16)) {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+        }
         if parallel_boundary {
             vm.observe_parallel_batch().unwrap();
             if parallel_clock_started {
@@ -1546,7 +1660,11 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 }
             }
             parallel_clock_started = true;
-            if !vm.dispatch_parallel_batch(&mut host).unwrap() || vm.parallel_wait_pending() {
+            if !vm
+                .dispatch_parallel_batch(&mut host)
+                .unwrap_or_else(|error| panic!("parallel at {:?}: {error:?}", vm.location()))
+                || vm.parallel_wait_pending()
+            {
                 continue;
             }
             parallel_boundary = false;
@@ -1566,6 +1684,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             );
         }
         if include_next_layer
+            && !transferred
+            && (location.opcode != Some(0x07) || transferred_text_limit.is_none())
             && location.pc
                 == if include_layer_order {
                     extended_stop
@@ -1582,6 +1702,28 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 }
         {
             break;
+        }
+        if location.opcode == Some(0x07) && transferred_text_limit.is_some() {
+            let operands = opening_instructions[&location.pc].operands;
+            let target = &operands[..operands.len() - 1];
+            vm.step(|name| transfer_programs.get(name))
+                .unwrap_or_else(|error| panic!("script transfer at {location:?}: {error:?}"));
+            script_identity = vm.location().origin.unwrap().to_owned();
+            script_units = script_identity.encode_utf16().collect();
+            let mut target = Decoder::new(&transfer_bodies[target], Profile::AdvHd19910Candidate);
+            opening_instructions.clear();
+            while let Some(i) = target.next_instruction().unwrap() {
+                opening_instructions.insert(i.pc, i);
+            }
+            let lines = text_line_count(&opening_instructions);
+            text_state
+                .read_lines
+                .entry(script_units.clone())
+                .or_insert_with(|| ReadLines::new(lines));
+            transferred = true;
+            pacing_scene = true;
+            executed.push(0x07);
+            continue;
         }
         if let Some(wait) = vm.pending_text() {
             assert_eq!(
@@ -1658,7 +1800,16 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             assert!(matches!(result, ScriptStepOutcome::TextDispatched(_)));
             executed.push(0x14);
             let wait = vm.pending_text().unwrap();
-            let can_continue = wait.next_pc < extended_stop;
+            let can_continue = if transferred {
+                transferred_texts += 1;
+                transferred_texts < transferred_text_limit.unwrap()
+            } else {
+                wait.next_pc < extended_stop
+            };
+            let parallel_wait = can_continue && vm.parallel_active();
+            if parallel_wait && !update(SceneUpdate::ParallelTextVisible { id: wait.id }) {
+                return false;
+            }
             let render = || render_scene(&scene, &noise_effects, host.face.as_deref(), wait.from);
             let advance = present(
                 text_state.current.as_ref().unwrap(),
@@ -1670,9 +1821,17 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 if !advance {
                     return false;
                 }
-                queued_input = Some(wait);
+                if parallel_wait {
+                    parallel_text_wait = Some(wait);
+                    parallel_boundary = true;
+                } else {
+                    queued_input = Some(wait);
+                }
             } else {
                 assert!(!advance, "input beyond bounded probe");
+                if transferred {
+                    return true;
+                }
             }
             continue;
         }
@@ -1813,8 +1972,18 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             continue;
         }
         if location.opcode == Some(0x1c) {
+            let before = vm.shortcut_restrictions();
             // This opening probe runs in normal playback mode.
             vm.step_with_message_skip(|_| None, Some(false)).unwrap();
+            let (gestures_disabled, data_disabled) = vm.shortcut_restrictions();
+            if before != (gestures_disabled, data_disabled)
+                && !update(SceneUpdate::ShortcutRestrictions {
+                    gestures_disabled,
+                    data_disabled,
+                })
+            {
+                return false;
+            }
             executed.push(0x1c);
             continue;
         }
@@ -1833,6 +2002,77 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 on_audio(event);
             }
             executed.push(opcode);
+            continue;
+        }
+        if location.opcode == Some(0x35) {
+            vm.step_movie_load(
+                &mut scene,
+                |name| Ok::<_, String>(name.iter().map(|&byte| u16::from(byte)).collect()),
+                |resource, _| {
+                    let resource =
+                        String::from_utf16(resource).map_err(|error| error.to_string())?;
+                    if resource != "OP.cmv" {
+                        return Err(format!("unverified movie resource {resource:?}"));
+                    }
+                    if !update(SceneUpdate::MoviePrepare {
+                        resource: &resource,
+                    }) {
+                        return Err("movie preparation failed or canceled".into());
+                    }
+                    Ok(ImagePayload::Movie { rgba: None })
+                },
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "movie at {location:?} operands={:02x?}: {error:?}",
+                    opening_instructions[&location.pc].operands
+                )
+            });
+            executed.push(0x35);
+            continue;
+        }
+        if location.opcode == Some(0x3a) {
+            let complete = vm
+                .step_movie_play(
+                    &mut scene,
+                    |name| Ok::<_, String>(name.iter().map(|&byte| u16::from(byte)).collect()),
+                    |payload, mode| {
+                        let ImagePayload::Movie { rgba } = payload else {
+                            unreachable!()
+                        };
+                        let mut last = None;
+                        if !update(SceneUpdate::MoviePlay {
+                            pc: location.pc,
+                            mode,
+                            last: &mut last,
+                        }) {
+                            return Ok(false);
+                        }
+                        let last = last.ok_or("movie completed without a decoded final frame")?;
+                        assert_eq!((last.width, last.height), (1280, 720));
+                        *rgba = Some(
+                            last.argb
+                                .into_iter()
+                                .flat_map(|pixel| {
+                                    let [alpha, red, green, blue] = pixel.to_be_bytes();
+                                    [red, green, blue, alpha]
+                                })
+                                .collect::<Vec<_>>()
+                                .into(),
+                        );
+                        Ok(true)
+                    },
+                )
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "movie at {location:?} operands={:02x?}: {error:?}",
+                        opening_instructions[&location.pc].operands
+                    )
+                });
+            if !complete {
+                return false;
+            }
+            executed.push(0x3a);
             continue;
         }
         if location.opcode == Some(0x3f) {
@@ -2145,8 +2385,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             continue;
         }
         if include_transition && location.opcode == Some(0x65) {
-            pacing_scene =
-                location.origin == Some(script_identity.as_str()) && location.pc >= 10269;
+            pacing_scene = location.origin == Some(script_identity.as_str())
+                && (transferred || location.pc >= 10269);
 
             host.scene_snapshot = scene
                 .layer_order()
@@ -2164,11 +2404,15 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             .unwrap();
             let zoom = transition_parameters.effective_index() == 15;
             let captured_effect = match transition_parameters.effective_index() {
+                9 => Some(CapturedTransition::StaggeredVerticalWipe),
+                11 => Some(CapturedTransition::VerticalSlide),
                 13 => Some(CapturedTransition::HorizontalSlide),
                 17 => Some(CapturedTransition::ZoomOutCapture),
+                23 => Some(CapturedTransition::TileReveal),
                 25 => Some(CapturedTransition::Mosaic),
                 28 => Some(CapturedTransition::RadialBlur),
                 30 => Some(CapturedTransition::RotationTrail),
+                32 => Some(CapturedTransition::RolledWave),
                 36 => Some(CapturedTransition::VerticalCrop),
                 _ => None,
             };
@@ -2551,7 +2795,9 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 let instruction = opening_instructions[&location.pc];
                 assert_eq!(instruction.opcode, 0x64);
                 assert_eq!(instruction.operands, [0]);
-                if location.origin == Some(script_identity.as_str()) && location.pc >= 10269 {
+                if location.origin == Some(script_identity.as_str())
+                    && (transferred || location.pc >= 10269)
+                {
                     let render =
                         || render_scene(&scene, &noise_effects, host.face.as_deref(), location.pc);
                     if !update(SceneUpdate::Capture { render: &render }) {
@@ -2574,7 +2820,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     }
     if matches!(
         extended_stop,
-        0x13c57 | 0x214d3 | 0x269b8 | 0x2c886 | 0x2d6f7 | 0x2fd3d | 0x312a7 | 0x359d1
+        0x13c57 | 0x214d3 | 0x269b8 | 0x2c886 | 0x2d6f7 | 0x2fd3d | 0x312a7 | 0x359d1 | 0x35b36
     ) {
         assert_eq!(vm.location().pc, extended_stop);
         assert_eq!(text_state.history.records().len(), 250);

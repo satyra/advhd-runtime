@@ -56,7 +56,7 @@ impl NativeProgram<'_> {
                     UnsupportedArithmetic(instruction.operands[0])
                 }
                 0x01 | 0x02 | 0x06 | 0x09 | 0x0b => ControlState,
-                0x04 => ScriptResolver,
+                0x04 | 0x07 => ScriptResolver,
                 0x05 => ReturnFrame,
                 0x16 => MessageWindowHost,
                 0x1e => BgmHost,

@@ -79,6 +79,14 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     pub fn control(&self) -> &NativeControlVm<'program, 'bytes> {
         &self.control
     }
+    /// Gesture and data-action flags updated by the game's DisableSC callback.
+    pub fn shortcut_restrictions(&self) -> (bool, bool) {
+        (
+            self.shortcuts.gestures_disabled,
+            self.shortcuts.data_disabled,
+        )
+    }
+
     pub fn depth(&self) -> usize {
         self.frames.len()
     }
@@ -187,6 +195,18 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     from: pc,
                     return_pc,
                 })
+            }
+            0x07 if self.frames.is_empty() && self.parallel.is_none() => {
+                let name = &instruction.operands[..instruction.operands.len() - 1];
+                let target = resolve(name).ok_or(SessionError::MissingTarget { pc })?;
+                target.index(0).map_err(SessionError::Control)?;
+                self.control.program = target;
+                self.control.pc = 0;
+                Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+                    from: pc,
+                    to: 0,
+                    opcode: 0x07,
+                }))
             }
             0x05 => {
                 let &(program, return_pc) =
@@ -348,5 +368,21 @@ mod lua_callback_tests {
             assert_eq!(vm.shortcuts.data_disabled, data);
         }
         assert!(vm.shortcuts.disable_data_backup);
+    }
+
+    #[test]
+    fn root_script_replacement_preserves_state_without_a_return_frame() {
+        let source = NativeProgram::decode(b"\x07CO_02\0\xff", 4).unwrap();
+        let target = NativeProgram::decode(b"\xff", 4)
+            .unwrap()
+            .with_origin("CO_02".into());
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&source, vec![true], 0).unwrap(), 1);
+        assert!(vm.step(|_| None).is_err());
+        assert_eq!(vm.control().pc(), 0);
+        vm.step(|name| (name == b"CO_02").then_some(&target))
+            .unwrap();
+        assert_eq!(vm.location().origin, Some("CO_02"));
+        assert_eq!(vm.depth(), 0);
+        assert_eq!(vm.control().flags(), &[true]);
     }
 }

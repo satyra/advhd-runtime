@@ -5,6 +5,7 @@ use crate::{
     StepOutcome,
 };
 use advhd_script::native_graphics::{GraphicsLoadParameters, LayerMaskParameters};
+use advhd_script::native_movie::{MovieLoadParameters, MovieStartParameters};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphicIdentity {
@@ -21,6 +22,7 @@ pub struct ResolvedGraphic {
 pub enum GraphicKind {
     Standard,
     Pna,
+    Movie,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +58,32 @@ pub struct StandardGraphic<P> {
     pub secondary_mask: Option<P>,
     pub secondary_mask_offset: [f32; 2],
     pub animations: crate::PositionAnimationBank,
+}
+
+impl<P> StandardGraphic<P> {
+    fn new(
+        kind: GraphicKind,
+        identity: GraphicIdentity,
+        enabled: bool,
+        option: u8,
+        payload: P,
+    ) -> Self {
+        Self {
+            kind,
+            pna: (kind == GraphicKind::Pna).then(crate::PnaAnimationBank::default),
+            identity,
+            enabled,
+            option,
+            association_mode: 0,
+            vectors: [[0.0; 3], [0.0; 3], [1.0; 3]],
+            color: [1.0; 4],
+            effects: Vec::new(),
+            payload,
+            secondary_mask: None,
+            secondary_mask_offset: [0.0; 2],
+            animations: Default::default(),
+        }
+    }
 }
 
 /// The host implements actual name conversion/configuration, resource loading,
@@ -135,6 +163,7 @@ pub enum GraphicsStepError<E> {
     UnsupportedLayerEffect { pc: usize, id: i16 },
     UnsupportedSceneEffect { pc: usize, id: i16 },
     UnsupportedCharacterParts { pc: usize, mode: u8, visible: u8 },
+    UnsupportedMovie { pc: usize },
 }
 
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
@@ -224,6 +253,102 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             },
             H::create_standard,
         )
+    }
+
+    /// Create the original movie layer only after the host has opened its media.
+    pub fn step_movie_load<P, E, H>(
+        &mut self,
+        scene: &mut SceneState<StandardGraphic<P>, E>,
+        mut decode: impl FnMut(&[u8]) -> Result<Vec<u16>, H>,
+        prepare: impl FnOnce(&[u16], bool) -> Result<P, H>,
+    ) -> Result<ScriptStepOutcome, GraphicsStepError<H>> {
+        let pc = self.control.pc;
+        let index = self
+            .control
+            .program
+            .index(pc)
+            .map_err(|error| GraphicsStepError::Session(SessionError::Control(error)))?;
+        let instruction = self.control.program.instructions[index];
+        if instruction.opcode != 0x35 {
+            return Err(GraphicsStepError::UnsupportedMovie { pc });
+        }
+        let p = MovieLoadParameters::parse(instruction.operands)
+            .map_err(|_| GraphicsStepError::UnsupportedMovie { pc })?;
+        if p.draw_option != 1 || p.enabled != 1 || p.audio != 1 {
+            return Err(GraphicsStepError::UnsupportedMovie { pc });
+        }
+        let layer = decode(p.layer).map_err(GraphicsStepError::Host)?;
+        let resource = decode(p.resource).map_err(GraphicsStepError::Host)?;
+        if scene.layer(&layer).is_some() {
+            return Err(GraphicsStepError::UnsupportedMovie { pc });
+        }
+        let payload = prepare(&resource, p.audio != 0).map_err(GraphicsStepError::Host)?;
+        let identity = GraphicIdentity {
+            archive: Vec::new(),
+            resource,
+        };
+        let graphic = StandardGraphic::new(
+            GraphicKind::Movie,
+            identity,
+            p.enabled != 0,
+            p.draw_option,
+            payload,
+        );
+        if scene
+            .insert_layer(
+                layer.clone(),
+                SceneLayer {
+                    associated_name: Vec::new(),
+                    payload: graphic,
+                },
+            )
+            .is_err()
+        {
+            unreachable!("movie layer checked before creation");
+        }
+        scene.cancel_layer_events(&layer);
+        self.control.pc = instruction.next_pc;
+        Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+            from: pc,
+            to: instruction.next_pc,
+            opcode: 0x35,
+        }))
+    }
+
+    /// Verified natural completion path. The host waits for its media backend;
+    /// on cancellation the play instruction remains at its original PC.
+    pub fn step_movie_play<P, E, H>(
+        &mut self,
+        scene: &mut SceneState<StandardGraphic<P>, E>,
+        decode: impl FnOnce(&[u8]) -> Result<Vec<u16>, H>,
+        play: impl FnOnce(&mut P, u8) -> Result<bool, H>,
+    ) -> Result<bool, GraphicsStepError<H>> {
+        let pc = self.control.pc;
+        let index = self
+            .control
+            .program
+            .index(pc)
+            .map_err(|error| GraphicsStepError::Session(SessionError::Control(error)))?;
+        let instruction = self.control.program.instructions[index];
+        if instruction.opcode != 0x3a {
+            return Err(GraphicsStepError::UnsupportedMovie { pc });
+        }
+        let p = MovieStartParameters::parse(instruction.operands)
+            .map_err(|_| GraphicsStepError::UnsupportedMovie { pc })?;
+        if p.position_mode != 0 || !matches!(p.wait_mode, 1 | 2) {
+            return Err(GraphicsStepError::UnsupportedMovie { pc });
+        }
+        let name = decode(p.layer).map_err(GraphicsStepError::Host)?;
+        let layer = scene
+            .layers
+            .get_mut(&name)
+            .filter(|layer| layer.payload.kind == GraphicKind::Movie)
+            .ok_or(GraphicsStepError::UnsupportedMovie { pc })?;
+        if !play(&mut layer.payload.payload, p.wait_mode).map_err(GraphicsStepError::Host)? {
+            return Ok(false);
+        }
+        self.control.pc = instruction.next_pc;
+        Ok(true)
     }
 
     pub fn step_layer_mask<P, E, H>(
@@ -451,23 +576,12 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 })
                 .map(|old| (old.associated_name.clone(), old.payload.association_mode))
                 .unwrap_or_default();
+            let mut graphic =
+                StandardGraphic::new(kind, resolved.identity, enabled, option, payload);
+            graphic.association_mode = association_mode;
             let layer = SceneLayer {
                 associated_name,
-                payload: StandardGraphic {
-                    secondary_mask: None,
-                    secondary_mask_offset: [0.0; 2],
-                    kind,
-                    pna: (kind == GraphicKind::Pna).then(crate::PnaAnimationBank::default),
-                    identity: resolved.identity,
-                    enabled,
-                    option,
-                    association_mode,
-                    vectors: [[0.0; 3], [0.0; 3], [1.0; 3]],
-                    color: [1.0; 4],
-                    effects: Vec::new(),
-                    animations: Default::default(),
-                    payload,
-                },
+                payload: graphic,
             };
             let old = scene.layers.insert(resolved.layer_name.clone(), layer);
             if old.is_none() {

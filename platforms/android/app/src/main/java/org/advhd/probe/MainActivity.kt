@@ -36,12 +36,13 @@ import kotlin.math.roundToInt
  */
 class MainActivity : Activity() {
     companion object { init { System.loadLibrary("advhd_android_probe") } }
-    private external fun nativeStart(root: String, restoreTo: Int, foreground: Boolean)
+    private external fun nativeStart(root: String, script: String, restoreTo: Int, foreground: Boolean)
     private external fun nativeForeground(foreground: Boolean)
     private external fun nativePoll(): String
     private external fun nativeTakeFrame(): IntArray
     private external fun nativeAdvance(id: Long)
     private external fun nativeStop()
+    private external fun nativeMovieResult(pixels: IntArray?, error: String?)
     private external fun nativeSystemSound(root: String, cue: String): String
     private external fun nativeSystemArtwork(root: String, title: Boolean): IntArray
     private val handler = Handler(Looper.getMainLooper())
@@ -49,6 +50,7 @@ class MainActivity : Activity() {
     private lateinit var subtitle: TextView
     private lateinit var speaker: TextView
     private lateinit var background: ImageView
+    private var movie: MoviePlayback? = null
     private var titleBackground: Bitmap? = null
     private lateinit var transitionOverlay: ImageView
     private lateinit var messageBackground: ImageView
@@ -60,17 +62,23 @@ class MainActivity : Activity() {
     private lateinit var loadButton: Button
     private var waitId: Long? = null
     private var currentPc: Int? = null
+    private var currentScript = "CO_01"
+    private var restoreScript = "CO_01"
     private var dialogueHidden = false
+    private var dataActionsDisabled = false
+    private var parallelTextDisplayed = false
+    private var gesturesDisabled = false
     private var restorePc: Int? = null
     private val dialogueHistory = mutableListOf<String>()
     private val restoredSounds = mutableMapOf<String, String>()
     private val saves by lazy { getSharedPreferences("opening_checkpoint_v1", MODE_PRIVATE) }
 
-    private fun sampleIdentity(pc: Int): String =
+    private fun sampleIdentity(pc: Int, script: String = "CO_01"): String =
         (listOf("AdvHD.cmv", "Chip1.arc", "Chip2.arc", "Chip3.arc", "Chip4.arc",
             "Chip7.arc", "Rio.arc", "Bgm.arc", "Se.arc") +
             (if (pc >= 9435) listOf("Voice.arc") else emptyList()) +
-            (if (pc >= 19090) listOf("Chip5.arc") else emptyList())).joinToString(":") {
+            (if (pc >= 19090 || script != "CO_01") listOf("Chip5.arc") else emptyList()) +
+            (if (script != "CO_01") listOf("Voice.arc", "Chip6.arc", "Chip9.arc", "OP.cmv") else emptyList())).joinToString(":") {
             val file = File(gameRoot, it)
             "${file.length()}@${file.lastModified()}"
         }
@@ -83,7 +91,7 @@ class MainActivity : Activity() {
     private val settings by lazy { getSharedPreferences("player_settings", MODE_PRIVATE) }
     private val automaticAdvance = object : Runnable {
         override fun run() {
-            if (!mayAdvanceAutomatically()) return
+            if (gesturesDisabled || !mayAdvanceAutomatically()) return
             if (playback == Playback.Automatic && audioSlots.values.any { it.spoken }) {
                 handler.postDelayed(this, 250)
             } else {
@@ -147,8 +155,9 @@ class MainActivity : Activity() {
     }
 
     private fun noteDisplayedPage(pc: Int) {
-        displayedWasSeen = pc.toString() in seenPages
-        if (seenPages.add(pc.toString())) {
+        val key = if (currentScript == "CO_01") pc.toString() else "$currentScript@$pc"
+        displayedWasSeen = key in seenPages
+        if (seenPages.add(key)) {
             settings.edit().putString("seen_identity", seenIdentity)
                 .putStringSet("seen_pages", seenPages.toSet()).apply()
         }
@@ -172,6 +181,7 @@ class MainActivity : Activity() {
         saves.getInt(checkpointKey(slot, "pc"), -1).takeIf { it >= 0 }
 
     private fun saveCheckpoint(slot: Int) {
+        if (dataActionsDisabled || parallelTextDisplayed) return
         val pc = currentPc ?: return
         val frame = (background.drawable as BitmapDrawable).bitmap
         val thumbnail = Bitmap.createScaledBitmap(frame, 160, 90, true)
@@ -185,7 +195,8 @@ class MainActivity : Activity() {
         val preview = if (name.isEmpty()) subtitle.text.toString() else "$name　${subtitle.text}"
         val saved = saves.edit()
             .putInt(checkpointKey(slot, "pc"), pc)
-            .putString(checkpointKey(slot, "sample"), sampleIdentity(pc))
+            .putString(checkpointKey(slot, "script"), currentScript)
+            .putString(checkpointKey(slot, "sample"), sampleIdentity(pc, currentScript))
             .putLong(checkpointKey(slot, "date"), System.currentTimeMillis())
             .putString(checkpointKey(slot, "preview"), preview)
             .putString(checkpointKey(slot, "thumbnail"), Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP))
@@ -196,13 +207,15 @@ class MainActivity : Activity() {
     }
 
     private fun loadCheckpoint(slot: Int) {
+        if (dataActionsDisabled) return
         val pc = checkpointPc(slot) ?: return
-        if (saves.getString(checkpointKey(slot, "sample"), null) != sampleIdentity(pc)) {
+        val script = saves.getString(checkpointKey(slot, "script"), "CO_01") ?: "CO_01"
+        if (saves.getString(checkpointKey(slot, "sample"), null) != sampleIdentity(pc, script)) {
             status.text = "游戏资源与存档记录不匹配"
             return
         }
         try {
-            startOpening(pc)
+            startOpening(pc, script)
             playSystemCue("qload")
         } catch (e: IllegalStateException) {
             status.text = "读档失败：${e.message}"
@@ -210,13 +223,17 @@ class MainActivity : Activity() {
     }
 
     private fun chooseCheckpoint(save: Boolean) {
+        if (dataActionsDisabled || (save && parallelTextDisplayed)) return
         val slots = (1..8).filter { save || checkpointPc(it) != null }
         if (slots.isEmpty()) {
             status.text = "没有可读取的存档"
             return
         }
         val labels = slots.map { slot ->
-            val detail = checkpointPc(slot)?.let { "PC $it" } ?: "空"
+            val script = saves.getString(checkpointKey(slot, "script"), "CO_01")
+            val detail = checkpointPc(slot)?.let {
+                if (script == "CO_01") "PC $it" else "$script · PC $it"
+            } ?: "空"
             "存档 $slot · $detail"
         }
         val dateFormat = android.text.format.DateFormat.getMediumDateFormat(this)
@@ -273,12 +290,17 @@ class MainActivity : Activity() {
         handler.removeCallbacks(poll)
         handler.removeCallbacks(automaticAdvance)
         playback = Playback.Manual
+        movie?.stop()
+        movie = null
         nativeStop()
         releaseAudio()
         running = false
         waitId = null
         currentPc = null
         dialogueHidden = false
+        dataActionsDisabled = false
+        parallelTextDisplayed = false
+        gesturesDisabled = false
         restorePc = null
         dialogueHistory.clear()
         restoredSounds.clear()
@@ -294,17 +316,19 @@ class MainActivity : Activity() {
         speaker.visibility = android.view.View.GONE
     }
 
-    private fun startOpening(target: Int? = null) {
+    private fun startOpening(target: Int? = null, script: String = "CO_01") {
         clearOpening()
         background.contentDescription = "Rust 虚拟机当前场景"
         restorePc = target
+        restoreScript = script
+        currentScript = "CO_01"
         seenIdentity = sampleIdentity(9435)
         seenPages = if (settings.getString("seen_identity", "") == seenIdentity) {
             settings.getStringSet("seen_pages", emptySet()).orEmpty().toMutableSet()
         } else {
             mutableSetOf()
         }
-        nativeStart(gameRoot.absolutePath, target ?: 0, foreground)
+        nativeStart(gameRoot.absolutePath, script, target ?: 0, foreground)
         running = true
         status.text = if (target == null) "正在开始游戏…" else "正在恢复存档…"
         handler.post(poll)
@@ -497,20 +521,23 @@ class MainActivity : Activity() {
                             android.util.Log.d("AdvHDFrame", "picture pc=${fields[1]} pixels=$pixels")
                             val duration = fields[2].toLong()
                             if (duration != 0L) startCrossfade(duration, fields[3].toLong())
-                            subtitle.text = ""
-                            subtitle.visibility = android.view.View.INVISIBLE
-                            showMessageBackground(false)
-                            speaker.visibility = android.view.View.GONE
+                            if (!parallelTextDisplayed || waitId == null) {
+                                subtitle.text = ""
+                                subtitle.visibility = android.view.View.INVISIBLE
+                                showMessageBackground(false)
+                                speaker.visibility = android.view.View.GONE
+                            }
                             status.text = "演出 · PC ${fields[1]}"
                         }
                         "T" -> {
-                            val fields = event.split('\t', limit = 5)
+                            val fields = event.split('\t', limit = 7)
                             val pc = fields[2].toInt()
                             val name = speaker.text.toString()
                             dialogueHistory.add(if (name.isEmpty()) fields[4] else "$name\n${fields[4]}")
+                            val script = fields[4]
                             val target = restorePc
-                            if (target != null && pc != target) {
-                                check(pc < target && fields[3].toBooleanStrict()) { "存档位置与当前脚本不匹配" }
+                            if (target != null && (pc != target || script != restoreScript)) {
+                                check(fields[3].toBooleanStrict()) { "存档位置与当前脚本不匹配" }
                                 nativeAdvance(fields[1].toLong())
                                 handler.post(this)
                                 return
@@ -520,20 +547,62 @@ class MainActivity : Activity() {
                             restoredSounds.clear()
                             pendingSounds.forEach { playAudio(it) }
                             currentPc = pc
+                            currentScript = script
                             noteDisplayedPage(pc)
                             clearCrossfade()
                             val pixelHash = applyNativeFrame()
                             android.util.Log.d("AdvHDFrame", "pc=$pc pixels=$pixelHash")
-                            subtitle.text = fields[4]
+                            subtitle.text = fields[6]
                             subtitle.visibility = if (dialogueHidden) android.view.View.INVISIBLE else android.view.View.VISIBLE
                             showMessageBackground(!dialogueHidden)
                             speaker.visibility = if (dialogueHidden || speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
                             waitId = if (fields[3].toBooleanStrict()) fields[1].toLong() else null
                             status.text = "真实脚本 · PC ${fields[2]} · " +
+                                (if (script != "CO_01") "$script · " else "") +
                                 if (waitId != null) "点击字幕继续" else "当前片段已结束"
                             subtitle.isClickable = waitId != null
-                            saveButton.isEnabled = true
+                            parallelTextDisplayed = fields[5].toBooleanStrict()
+                            saveButton.isEnabled = !dataActionsDisabled && !parallelTextDisplayed
                             scheduleAutomaticAdvance()
+                        }
+                        "G" -> {
+                            val fields = event.split('\t')
+                            gesturesDisabled = fields[1].toBooleanStrict()
+                            dataActionsDisabled = fields[2].toBooleanStrict()
+                            saveButton.isEnabled = !dataActionsDisabled && waitId != null
+                            loadButton.isEnabled = !dataActionsDisabled
+                        }
+                        "Q" -> {
+                            try {
+                                val player = MoviePlayback(handler)
+                                player.foreground = foreground
+                                player.prepare(File(gameRoot, event.substringAfter('\t')))
+                                movie = player
+                                nativeMovieResult(null, null)
+                            } catch (error: Exception) {
+                                nativeMovieResult(null, error.message ?: "影片准备失败")
+                            } catch (error: UnsatisfiedLinkError) {
+                                nativeMovieResult(null, "当前 APK 缺少影片解码器")
+                            }
+                        }
+                        "U" -> {
+                            val fields = event.split('\t')
+                            val presentMovie = !fields[3].toBooleanStrict()
+                            clearCrossfade()
+                            subtitle.visibility = android.view.View.INVISIBLE
+                            speaker.visibility = android.view.View.GONE
+                            showMessageBackground(false)
+                            saveButton.isEnabled = false
+                            loadButton.isEnabled = false
+                            if (presentMovie) status.text = "开场影片 · PC ${fields[1]}"
+                            checkNotNull(movie).start(presentMovie,
+                                { bitmap -> background.setImageBitmap(bitmap) },
+                                { pixels, error ->
+                                    movie = null
+                                    loadButton.isEnabled = !dataActionsDisabled
+                                    nativeMovieResult(pixels, error)
+                                }
+                            )
                         }
                         "D", "E" -> {
                             if (event.startsWith("E")) releaseAudio()
@@ -763,6 +832,7 @@ class MainActivity : Activity() {
         super.onResume()
         foreground = true
         nativeForeground(true)
+        movie?.foreground = true
         crossfade?.resume()
         for (voice in audioVoices.toList()) {
             if (voice.ready && voice.started) voice.player.start()
@@ -778,6 +848,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         foreground = false
         nativeForeground(false)
+        movie?.foreground = false
         crossfade?.pause()
         handler.removeCallbacks(automaticAdvance)
         for (voice in audioVoices) {
@@ -788,6 +859,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        movie?.stop()
         releaseAudio()
         running = false
         handler.removeCallbacks(poll)

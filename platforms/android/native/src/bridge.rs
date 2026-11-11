@@ -1,5 +1,5 @@
 use jni::{
-    objects::{JObject, JString},
+    objects::{JIntArray, JObject, JString},
     sys::{jboolean, jint, jintArray, jlong, jstring},
     JNIEnv,
 };
@@ -16,6 +16,7 @@ use std::{
 enum Input {
     Advance(u64),
     Foreground(bool),
+    Movie(Result<Option<advhd_probe::Frame>, String>),
     Cancel,
 }
 struct Session {
@@ -28,7 +29,12 @@ fn session() -> &'static Mutex<Option<Session>> {
     SESSION.get_or_init(|| Mutex::new(None))
 }
 
-fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(), String> {
+fn start(
+    root: String,
+    restore_script: String,
+    restore_to: jint,
+    initially_foreground: bool,
+) -> Result<(), String> {
     let mut current = session().lock().map_err(|e| e.to_string())?;
     if current.is_some() {
         return Err("Session already running; close this activity before restarting".into());
@@ -56,13 +62,18 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
         // Assertions belong to the shared regression probe. Catch only at this
         // development worker boundary, and expose failures to the UI explicitly.
         // Android restores via script replay and does not retain decoded scenes in history.
+        let has_movie = Path::new(&root).join("OP.cmv").is_file();
         let scope = advhd_probe::ProbeScope {
             retain_history_checkpoints: false,
+            transferred_text_limit: has_movie.then_some(135),
+            extended_stop: if has_movie { 0x35b36 } else { 0x359d1 },
             ..advhd_probe::ProbeScope::through_composited_transitions()
         };
-        let end_pc = scope.extended_stop;
+        let end_pc = Cell::new(scope.extended_stop);
         let foreground = Cell::new(initially_foreground);
         let replaying = Cell::new(restore_to > 0);
+        let deferred_advance = Cell::new(None);
+        let parallel_text_id = Cell::new(None);
         let mut captured = None;
         let mut masked_transition = None;
         let mut captured_transition = None;
@@ -71,7 +82,9 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
                 &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
                 scope,
                 |text, wait, can_continue, render| {
-                    if wait.next_pc == restore_to as usize {
+                    let script =
+                        String::from_utf16(&text.script).expect("validated script identity");
+                    if wait.next_pc == restore_to as usize && script == restore_script {
                         replaying.set(false);
                     }
                     if !replaying.get()
@@ -85,10 +98,14 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
                     {
                         return false;
                     }
+                    let parallel_text = parallel_text_id.get() == Some(wait.id);
                     let body = String::from_utf16(&text.markup.text).expect("validated text");
                     if events
                         .send((
-                            format!("T\t{}\t{}\t{}\t{body}", wait.id, wait.next_pc, can_continue),
+                            format!(
+                                "T\t{}\t{}\t{}\t{script}\t{parallel_text}\t{body}",
+                                wait.id, wait.next_pc, can_continue
+                            ),
                             (!replaying.get()).then(render),
                         ))
                         .is_err()
@@ -96,12 +113,16 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
                         return false;
                     }
                     if !can_continue {
+                        end_pc.set(wait.next_pc);
                         return false;
+                    }
+                    if parallel_text {
+                        return true;
                     }
                     loop {
                         match input.recv() {
                             Ok(Input::Advance(id)) if id == wait.id => return true,
-                            Ok(Input::Advance(_)) => continue,
+                            Ok(Input::Advance(_) | Input::Movie(_)) => continue,
                             Ok(Input::Foreground(value)) => foreground.set(value),
                             Ok(Input::Cancel) | Err(_) => return false,
                         }
@@ -119,7 +140,15 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
                     let _ = events.send((event, None));
                 },
                 |update| {
-                    if replaying.get() {
+                    if replaying.get()
+                        && !matches!(
+                            &update,
+                            advhd_probe::SceneUpdate::MoviePrepare { .. }
+                                | advhd_probe::SceneUpdate::MoviePlay { .. }
+                                | advhd_probe::SceneUpdate::ParallelTextVisible { .. }
+                                | advhd_probe::SceneUpdate::PollParallelText { .. }
+                        )
+                    {
                         return true;
                     }
                     match update {
@@ -227,15 +256,70 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
                             };
                             events.send((format!("M\t{pc}"), Some(frame))).is_ok()
                         }
+                        advhd_probe::SceneUpdate::ParallelTextVisible { id } => {
+                            parallel_text_id.set(Some(id));
+                            true
+                        }
+                        advhd_probe::SceneUpdate::PollParallelText { id, advance } => {
+                            loop {
+                                match input.try_recv() {
+                                    Ok(Input::Advance(value)) => deferred_advance.set(Some(value)),
+                                    Ok(Input::Foreground(value)) => foreground.set(value),
+                                    Ok(Input::Movie(_)) => {}
+                                    Ok(Input::Cancel) | Err(TryRecvError::Disconnected) => {
+                                        return false
+                                    }
+                                    Err(TryRecvError::Empty) => break,
+                                }
+                            }
+                            *advance = deferred_advance.take() == Some(id);
+                            if *advance {
+                                parallel_text_id.set(None);
+                            }
+                            true
+                        }
+                        advhd_probe::SceneUpdate::ShortcutRestrictions {
+                            gestures_disabled,
+                            data_disabled,
+                        } => events
+                            .send((format!("G\t{gestures_disabled}\t{data_disabled}"), None))
+                            .is_ok(),
+                        advhd_probe::SceneUpdate::MoviePrepare { resource } => {
+                            if events.send((format!("Q\t{resource}"), None)).is_err() {
+                                return false;
+                            }
+                            match wait_movie(&input, &foreground) {
+                                Some(Ok(None)) => true,
+                                Some(Err(error)) => panic!("{error}"),
+                                None => false,
+                                _ => unreachable!("movie preparation has no frame"),
+                            }
+                        }
+                        advhd_probe::SceneUpdate::MoviePlay { pc, mode, last } => {
+                            if events
+                                .send((format!("U\t{pc}\t{mode}\t{}", replaying.get()), None))
+                                .is_err()
+                            {
+                                return false;
+                            }
+                            match wait_movie(&input, &foreground) {
+                                Some(Ok(frame)) => {
+                                    *last = frame;
+                                    true
+                                }
+                                Some(Err(error)) => panic!("{error}"),
+                                None => false,
+                            }
+                        }
                         advhd_probe::SceneUpdate::Tick(delta) => {
-                            wait_scene_tick(&input, &foreground, delta)
+                            wait_scene_tick(&input, &foreground, &deferred_advance, delta)
                         }
                     }
                 },
             )
         }));
         let outcome = match result {
-            Ok(true) => format!("D\t已到达 PC{end_pc}"),
+            Ok(true) => format!("D\t已到达 PC{}", end_pc.get()),
             Ok(false) => "D\t已停止".into(),
             Err(error) => format!(
                 "E\tProbe failed: {}",
@@ -257,7 +341,12 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
     Ok(())
 }
 
-fn wait_scene_tick(input: &Receiver<Input>, foreground: &Cell<bool>, ticks: u32) -> bool {
+fn wait_scene_tick(
+    input: &Receiver<Input>,
+    foreground: &Cell<bool>,
+    deferred_advance: &Cell<Option<u64>>,
+    ticks: u32,
+) -> bool {
     let mut remaining = Duration::from_millis(u64::from(ticks));
     loop {
         let message = if foreground.get() {
@@ -278,7 +367,59 @@ fn wait_scene_tick(input: &Receiver<Input>, foreground: &Cell<bool>, ticks: u32)
         match message {
             Input::Cancel => return false,
             Input::Foreground(value) => foreground.set(value),
+            Input::Advance(id) => deferred_advance.set(Some(id)),
+            Input::Movie(_) => {}
+        }
+    }
+}
+
+fn wait_movie(
+    input: &Receiver<Input>,
+    foreground: &Cell<bool>,
+) -> Option<Result<Option<advhd_probe::Frame>, String>> {
+    loop {
+        match input.recv().ok()? {
+            Input::Movie(result) => return Some(result),
+            Input::Foreground(value) => foreground.set(value),
             Input::Advance(_) => {}
+            Input::Cancel => return None,
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeMovieResult(
+    mut env: JNIEnv,
+    _: JObject,
+    pixels: JIntArray,
+    error: JString,
+) {
+    let result = (|| -> Result<Option<advhd_probe::Frame>, String> {
+        if !error.is_null() {
+            return Err(env
+                .get_string(&error)
+                .map(String::from)
+                .map_err(|e| e.to_string())?);
+        }
+        if pixels.is_null() {
+            return Ok(None);
+        }
+        let length = env.get_array_length(&pixels).map_err(|e| e.to_string())?;
+        if length != 1280 * 720 {
+            return Err(format!("invalid movie frame size {length}"));
+        }
+        let mut argb = vec![0; length as usize];
+        env.get_int_array_region(&pixels, 0, &mut argb)
+            .map_err(|e| e.to_string())?;
+        Ok(Some(advhd_probe::Frame {
+            width: 1280,
+            height: 720,
+            argb,
+        }))
+    })();
+    if let Ok(current) = session().lock() {
+        if let Some(session) = &*current {
+            let _ = session.input.send(Input::Movie(result));
         }
     }
 }
@@ -344,14 +485,15 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
     mut env: JNIEnv,
     _: JObject,
     root: JString,
+    restore_script: JString,
     restore_to: jint,
     foreground: jboolean,
 ) {
-    let result = env
-        .get_string(&root)
-        .map(String::from)
-        .map_err(|e| e.to_string())
-        .and_then(|root| start(root, restore_to, foreground != 0));
+    let result = (|| -> Result<(), String> {
+        let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
+        let script = String::from(env.get_string(&restore_script).map_err(|e| e.to_string())?);
+        start(root, script, restore_to, foreground != 0)
+    })();
     if let Err(e) = result {
         throw(&mut env, e);
     }

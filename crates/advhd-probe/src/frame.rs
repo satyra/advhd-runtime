@@ -16,6 +16,10 @@ pub enum CapturedTransition {
     RotationTrail,
     VerticalCrop,
     HorizontalSlide,
+    VerticalSlide,
+    StaggeredVerticalWipe,
+    RolledWave,
+    TileReveal,
     ZoomOutCapture,
 }
 
@@ -88,7 +92,13 @@ impl Frame {
             CapturedTransition::RadialBlur => self.radial_blur_transition(next, progress),
             CapturedTransition::RotationTrail => self.rotation_trail_transition(next, progress),
             CapturedTransition::VerticalCrop => self.vertical_crop_transition(next, progress),
-            CapturedTransition::HorizontalSlide => self.horizontal_slide_transition(next, progress),
+            CapturedTransition::HorizontalSlide => self.slide_transition(next, progress, false),
+            CapturedTransition::VerticalSlide => self.slide_transition(next, progress, true),
+            CapturedTransition::StaggeredVerticalWipe => {
+                self.staggered_vertical_wipe(next, progress)
+            }
+            CapturedTransition::RolledWave => self.rolled_wave_transition(next, progress),
+            CapturedTransition::TileReveal => self.tile_reveal(next, progress),
             CapturedTransition::ZoomOutCapture => {
                 let capture = self.zoomed(1.0 + 9.0 * progress);
                 let mut frame = next.clone();
@@ -100,23 +110,112 @@ impl Frame {
         }
     }
 
-    /// Effect 13 first draws the capture unshifted, then slides the capture
-    /// and current target through the same seam with the same opacity.
-    fn horizontal_slide_transition(&self, next: &Self, progress: f32) -> Self {
+    /// Effect 9 uncovers the target from the left of each capture stripe.
+    fn staggered_vertical_wipe(&self, next: &Self, progress: f32) -> Self {
+        let mut frame = next.clone();
+        let width = self.width as usize;
+        let stripe = 16;
+        let count = width.div_ceil(stripe);
+        let step = ((count + stripe - 1) as f64 * f64::from(progress)) as usize;
+        for i in 0..count {
+            let left = i * stripe + step.saturating_sub(i).min(stripe);
+            let right = ((i + 1) * stripe).min(width);
+            if left < right {
+                for y in 0..self.height as usize {
+                    let pixels = y * width + left..y * width + right;
+                    frame.argb[pixels.clone()].copy_from_slice(&self.argb[pixels]);
+                }
+            }
+        }
+        frame
+    }
+
+    /// Effect 23 reveals growing, translucent squares from the new target.
+    fn tile_reveal(&self, next: &Self, progress: f32) -> Self {
         let mut frame = self.clone();
         let width = self.width as usize;
-        let seam = progress * self.width as f32;
+        let height = self.height as usize;
+        let (mut tile, mut remainder) = (width, height);
+        while remainder != 0 {
+            (tile, remainder) = (remainder, tile % remainder);
+        }
+        while tile < 64 {
+            tile *= 2;
+        }
+        let step = (f64::from(progress) * tile as f64) as usize;
+        for row in 0..height / tile {
+            for column in 0..width / tile {
+                let size = (step + row + column).min(tile);
+                let alpha = size as f32 / tile as f32;
+                let left = column * tile;
+                for y in row * tile..row * tile + size {
+                    let offset = y * width + left;
+                    for (old, new) in frame.argb[offset..offset + size]
+                        .iter_mut()
+                        .zip(&next.argb[offset..offset + size])
+                    {
+                        *old = pack_rgb(blend_rgb(unpack_rgb(*old), unpack_rgb(*new), alpha));
+                    }
+                }
+            }
+        }
+        frame
+    }
+
+    /// Effect 32 blends, rolls vertically, then applies bltBasic P15.
+    fn rolled_wave_transition(&self, next: &Self, progress: f32) -> Self {
+        let mut blend = self.clone();
+        for (pixel, new) in blend.argb.iter_mut().zip(&next.argb) {
+            *pixel = pack_rgb(blend_rgb(unpack_rgb(*pixel), unpack_rgb(*new), progress));
+        }
+        let height = self.height as f32;
+        let width = self.width as usize;
+        if progress < 0.9 {
+            let phase = (f64::from(progress) * 1000.0) as u32 % 100;
+            let roll = phase as f32 * height / 100.0;
+            let mut rolled = blend.clone();
+            for (y, row) in rolled.argb.chunks_exact_mut(width).enumerate() {
+                let sy = (y as f32 + roll).rem_euclid(height);
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    *pixel = pack_rgb(blend.bilinear_rgb(x as f32, sy));
+                }
+            }
+            blend = rolled;
+        }
+        let q = progress * 2.0;
+        let amplitude = q.min(2.0 - q) * 0.25 * self.width as f32;
+        let frequency = (1.0 + height / 15.0) * std::f32::consts::TAU / height;
+        let mut frame = blend.clone();
         for (y, row) in frame.argb.chunks_exact_mut(width).enumerate() {
+            let offset = ((y as f32 + 0.5) * frequency + progress).sin() * amplitude;
             for (x, pixel) in row.iter_mut().enumerate() {
-                let sx = x as f32 - seam;
-                let (source, sx) = if sx + 0.5 < 0.0 {
-                    (next, sx + self.width as f32)
+                *pixel = pack_rgb(blend.bilinear_rgb(x as f32 + offset, y as f32));
+            }
+        }
+        frame
+    }
+
+    /// Effects 11 and 13 draw an unshifted capture before the sliding pair.
+    fn slide_transition(&self, next: &Self, progress: f32, vertical: bool) -> Self {
+        let mut frame = self.clone();
+        let extent = if vertical { self.height } else { self.width } as f32;
+        let seam = progress * extent;
+        for (y, row) in frame.argb.chunks_exact_mut(self.width as usize).enumerate() {
+            for (x, pixel) in row.iter_mut().enumerate() {
+                let coordinate = if vertical { y } else { x } as f32 - seam;
+                let (source, shifted) = if coordinate + 0.5 < 0.0 {
+                    (next, coordinate + extent)
                 } else {
-                    (self, sx)
+                    (self, coordinate)
+                };
+                let [sx, sy] = if vertical {
+                    [x as f32, shifted]
+                } else {
+                    [shifted, y as f32]
                 };
                 *pixel = pack_rgb(blend_rgb(
                     unpack_rgb(*pixel),
-                    source.bilinear_rgb(sx, y as f32),
+                    source.bilinear_rgb(sx, sy),
                     progress,
                 ));
             }
@@ -786,6 +885,19 @@ mod tests {
             None,
         );
         assert_eq!(frame.argb, [i32::from_be_bytes([255, 150, 110, 95])]);
+    }
+
+    #[test]
+    fn staggered_wipe_keeps_the_native_old_stripe_boundaries() {
+        let mut old = Frame::black(1280, 1);
+        old.argb.fill(5);
+        let mut next = Frame::black(1280, 1);
+        next.argb.fill(9);
+        let frame =
+            old.compose_transition(&next, super::CapturedTransition::StaggeredVerticalWipe, 0.5);
+        assert_eq!(&frame.argb[526..529], &[9, 5, 9]);
+        assert_eq!(&frame.argb[541..545], &[9, 5, 5, 9]);
+        assert_eq!(&frame.argb[1264..], &[5; 16]);
     }
 
     #[test]

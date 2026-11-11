@@ -224,6 +224,7 @@ struct RootCursor<'p, 'b> {
     pc: usize,
     frames: Vec<(&'p crate::NativeProgram<'b>, usize)>,
     timer: Option<Vec<u16>>,
+    text: Option<crate::TextWait>,
 }
 
 impl ParallelExecution<'_, '_> {
@@ -287,6 +288,27 @@ impl crate::NativeScriptVm<'_, '_> {
         self.parallel.is_some()
     }
 
+    /// A root message can complete while a child owns the active cursor.
+    pub fn advance_parallel_root_text<H: crate::TextAdvanceHost>(
+        &mut self,
+        displayed: crate::TextWait,
+        host: &mut H,
+    ) -> Result<crate::TextAdvance, H::Error> {
+        let Some(root) = self
+            .parallel
+            .as_mut()
+            .and_then(|parallel| parallel.root.as_mut())
+        else {
+            return self.advance_text(displayed, host);
+        };
+        if root.text != Some(displayed) {
+            return Ok(crate::TextAdvance::Ignored);
+        }
+        host.finish_unvoiced_page()?;
+        root.text = None;
+        Ok(crate::TextAdvance::Resumed { pc: root.pc })
+    }
+
     pub fn parallel_wait_pending(&self) -> bool {
         self.timers.waiting.is_some() || self.transition.waiting || self.parallel_other_wait()
     }
@@ -345,8 +367,8 @@ impl crate::NativeScriptVm<'_, '_> {
             return Err(ParallelExecutionError::UnsupportedContext { pc });
         }
         let root_wait_pending = match &parallel.root {
-            Some(root) => root.timer.is_some(),
-            None => self.timers.waiting.is_some(),
+            Some(root) => root.timer.is_some() || root.text.is_some(),
+            None => self.timers.waiting.is_some() || self.pending_text.is_some(),
         };
         let plan = parallel.schedule.plan_tick(ParallelTickInput {
             root_wait_pending,
@@ -370,13 +392,19 @@ impl crate::NativeScriptVm<'_, '_> {
                 self.control.pc = root.pc;
                 self.frames = root.frames;
                 self.timers.waiting = root.timer;
+                self.pending_text = root.text;
                 self.parallel = None;
                 Ok(!self.parallel_wait_pending())
             }
             ParallelTick::DispatchChild(dispatch) => {
                 let first = parallel.root.is_none();
-                if (first || dispatch.cancel_child_events) && other_wait
-                    || first && self.transition.waiting
+                let unsupported_first_wait = self.pending_window.is_some()
+                    || self.pending_capture.is_some()
+                    || self.animations.waiting.is_some()
+                    || self.pna_session.waiting.is_some()
+                    || self.transition.waiting;
+                if first && unsupported_first_wait
+                    || dispatch.cancel_child_events && other_wait
                     || dispatch.cancel_child_events && !self.frames.is_empty()
                 {
                     return Err(ParallelExecutionError::UnsupportedContext { pc });
@@ -386,6 +414,7 @@ impl crate::NativeScriptVm<'_, '_> {
                         pc,
                         frames: std::mem::take(&mut self.frames),
                         timer: self.timers.waiting.take(),
+                        text: self.pending_text.take(),
                     });
                 }
                 if dispatch.cancel_child_events {
@@ -584,5 +613,55 @@ mod tests {
                 end_pc: 11613
             })
         );
+    }
+
+    #[test]
+    fn root_text_click_resumes_root_without_advancing_child_pc() {
+        struct Advance(usize);
+        impl crate::TextAdvanceHost for Advance {
+            type Error = ();
+            fn finish_unvoiced_page(&mut self) -> Result<(), Self::Error> {
+                self.0 += 1;
+                Ok(())
+            }
+        }
+
+        let program = crate::NativeProgram::decode(b"\xff", 1).unwrap();
+        let mut vm = crate::NativeScriptVm::new(
+            crate::NativeControlVm::new(&program, vec![], 0).unwrap(),
+            0,
+        );
+        let wait = crate::TextWait {
+            id: 1,
+            from: 13350,
+            next_pc: 13351,
+        };
+        vm.parallel = Some(ParallelExecution {
+            program: &program,
+            schedule: schedule(),
+            dispatch: None,
+            root: Some(RootCursor {
+                pc: wait.next_pc,
+                frames: Vec::new(),
+                timer: None,
+                text: Some(wait),
+            }),
+        });
+        let mut host = Advance(0);
+        let stale = crate::TextWait { id: 0, ..wait };
+        assert_eq!(
+            vm.advance_parallel_root_text(stale, &mut host).unwrap(),
+            crate::TextAdvance::Ignored
+        );
+        assert_eq!(
+            vm.advance_parallel_root_text(wait, &mut host).unwrap(),
+            crate::TextAdvance::Resumed { pc: wait.next_pc }
+        );
+        assert_eq!(
+            vm.advance_parallel_root_text(wait, &mut host).unwrap(),
+            crate::TextAdvance::Ignored
+        );
+        assert_eq!(host.0, 1);
+        assert_eq!(vm.control().pc(), 0);
     }
 }
