@@ -29,6 +29,11 @@ impl RainConfig {
             || p.first_index != 0
             || p.second_index != 0
             || p.first_layer != p.second_layer
+            || p.first_layer.is_empty()
+            || !p
+                .first_layer
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
             || !p.resource.is_empty()
             || p.transition_seconds != 0.0
             || !p.opacity.is_finite()
@@ -84,6 +89,15 @@ impl RainEffect {
                 random.next_word()
             });
         }
+    }
+
+    /// Native 498BF0 searches layer names in draw order. A missing literal
+    /// attachment is rendered at the scene's separate index −1 draw pass.
+    pub fn attachment<'a>(&self, order: &'a [Vec<u16>]) -> Option<&'a [u16]> {
+        order.iter().map(Vec::as_slice).find(|name| {
+            name.windows(self.layer.len())
+                .any(|part| part == self.layer)
+        })
     }
 }
 
@@ -237,5 +251,24 @@ mod tests {
         assert_eq!(particle.grounded, Some((0, 2)));
         particle.advance(config, 30.0, &mut random);
         assert_eq!(particle.grounded, Some((1, 2)));
+    }
+
+    #[test]
+    fn missing_rain_attachment_uses_scene_pass() {
+        let config = RainConfig {
+            eye: [0.0, 15.0, 0.0],
+            target: [0.0, 0.0, -10.0],
+            opacity: 0.8,
+            rgb: [1.0; 3],
+            first_height: 22.534695,
+            radius: 18.027756,
+            count: 1,
+        };
+        let wide = |name: &str| name.encode_utf16().collect::<Vec<_>>();
+        let effect = RainEffect::new(config, wide("picture00"), &mut RainRandom::default());
+        let order = [wide("bg01"), wide("st01")];
+        assert!(effect.attachment(&order).is_none());
+        let order = [wide("bg01"), wide("picture00_bg"), wide("picture00")];
+        assert_eq!(effect.attachment(&order), Some(order[1].as_slice()));
     }
 }

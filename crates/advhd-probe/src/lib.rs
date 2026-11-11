@@ -589,6 +589,16 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         // the device's screen size. Android scales the completed canvas.
         let mut frame = Frame::black(1280, 720);
         let [camera_x, camera_y] = scene.camera_scale();
+        let rain_layers: Vec<_> = noise_effects
+            .effects()
+            .values()
+            .filter_map(|effect| {
+                let noise::NamedEffect::Rain(rain) = effect else {
+                    return None;
+                };
+                Some((rain, rain.attachment(scene.layer_order())))
+            })
+            .collect();
         for name in scene.layer_order() {
             let g = &scene.layer(name).unwrap().payload;
             if !g.enabled {
@@ -664,12 +674,21 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         assert_eq!(effect.first_layer, effect.second_layer);
                         frame.film_noise(effect);
                     }
-                    noise::NamedEffect::Rain(effect) if &effect.layer == name => frame.rain(effect),
                     _ => {}
+                }
+            }
+            for &(rain, attachment) in &rain_layers {
+                if attachment == Some(name) {
+                    frame.rain(rain);
                 }
             }
         }
         frame.scene_effects(scene.effects());
+        for (rain, attachment) in rain_layers {
+            if attachment.is_none() {
+                frame.rain(rain);
+            }
+        }
         if let Some(face) = face {
             frame.standard(
                 [face.width(), face.height()],
