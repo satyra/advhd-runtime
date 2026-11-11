@@ -32,6 +32,7 @@ pub struct PnaAnimationBank {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PnaKeyError {
     NonFiniteFraction,
+    ReverseStartedTrack,
 }
 impl PnaAnimationBank {
     pub fn track(&self, name: &[u16]) -> Option<&PnaTrack> {
@@ -40,6 +41,21 @@ impl PnaAnimationBank {
     /// Single-track playback retains its final selected frame after completion.
     pub fn visible_frame(&self) -> Option<i16> {
         self.tracks.values().find_map(PnaTrack::current_frame)
+    }
+
+    fn reverse_unstarted(&mut self, name: &[u16]) -> Result<(), PnaKeyError> {
+        if let Some(track) = self.tracks.get_mut(name) {
+            if track.playback.is_some() {
+                return Err(PnaKeyError::ReverseStartedTrack);
+            }
+            if let Some(last) = track.keys.last().copied() {
+                track.keys.reverse();
+                for key in &mut track.keys {
+                    key.fraction = (key.fraction - last.fraction).abs();
+                }
+            }
+        }
+        Ok(())
     }
     /// Native 0x4D1120 ignores out-of-order/out-of-range keys, retaining the
     /// named track. Frame indices are checked when loading, not registration.
@@ -66,6 +82,7 @@ impl PnaAnimationBank {
         Ok(true)
     }
 }
+
 #[derive(Debug)]
 pub enum PnaStepError<E> {
     Session(SessionError),
@@ -75,6 +92,7 @@ pub enum PnaStepError<E> {
     NotKey { pc: usize },
 }
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
+    /// Register or reverse keys on the observed PNA animation track.
     pub fn step_pna_key<P, S, E>(
         &mut self,
         scene: &mut SceneState<StandardGraphic<P>, S>,
@@ -92,7 +110,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             return self.step(|_| None).map_err(PnaStepError::Session);
         }
         let from = self.control.pc;
-        if self.location().opcode != Some(0x51) {
+        if !matches!(self.location().opcode, Some(0x51 | 0x6b)) {
             return Err(PnaStepError::NotKey { pc: from });
         }
         let index = self
@@ -101,9 +119,27 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             .index(from)
             .map_err(|e| PnaStepError::Session(SessionError::Control(e)))?;
         let i = self.control.program.instructions[index];
-        let p = PnaKeyParameters::parse(i.operands).expect("validated opcode 51 layout");
-        let layer = decode(p.layer).map_err(PnaStepError::Host)?;
-        let animation = decode(p.animation).map_err(PnaStepError::Host)?;
+        let (layer, animation, key) = if i.opcode == 0x51 {
+            let p = PnaKeyParameters::parse(i.operands).expect("validated opcode 51 layout");
+            (
+                p.layer,
+                p.animation,
+                Some(PnaKey {
+                    frame: p.frame,
+                    fraction: p.fraction,
+                    flag: p.flag,
+                }),
+            )
+        } else {
+            let end = i.operands.iter().position(|&b| b == 0).unwrap();
+            (
+                &i.operands[..end],
+                &i.operands[end + 1..i.operands.len() - 1],
+                None,
+            )
+        };
+        let layer = decode(layer).map_err(PnaStepError::Host)?;
+        let animation = decode(animation).map_err(PnaStepError::Host)?;
         let layer = self
             .named_strings
             .resolve(&layer, StringMode::Expanded, limits)
@@ -117,26 +153,22 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             .get_mut(&layer)
             .filter(|l| l.payload.kind == GraphicKind::Pna)
         {
-            layer
+            let bank = layer
                 .payload
                 .pna
                 .as_mut()
-                .expect("type 2 creation initializes animation bank")
-                .register(
-                    animation,
-                    PnaKey {
-                        frame: p.frame,
-                        fraction: p.fraction,
-                        flag: p.flag,
-                    },
-                )
-                .map_err(PnaStepError::Key)?;
+                .expect("type 2 creation initializes animation bank");
+            match key {
+                Some(key) => bank.register(animation, key).map(|_| ()),
+                None => bank.reverse_unstarted(&animation),
+            }
+            .map_err(PnaStepError::Key)?;
         }
         self.control.pc = i.next_pc;
         Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
             from,
             to: i.next_pc,
-            opcode: 0x51,
+            opcode: i.opcode,
         }))
     }
 }
@@ -249,5 +281,39 @@ impl PnaAnimationBank {
             }
         }
         completed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reverse_preserves_frame_resources_and_native_key_spacing() {
+        let mut bank = PnaAnimationBank::default();
+        let name = [97];
+        for (frame, fraction) in [(0, 0.0), (29, 0.935), (30, 0.968)] {
+            bank.register(
+                name.to_vec(),
+                PnaKey {
+                    frame,
+                    fraction,
+                    flag: false,
+                },
+            )
+            .unwrap();
+        }
+        bank.reverse_unstarted(&name).unwrap();
+        let track = bank.track(&name).unwrap();
+        assert_eq!(track.unique_frames(), [0, 29, 30]);
+        assert_eq!(track.keys()[0].frame, 30);
+        assert_eq!(track.keys()[0].fraction, 0.0);
+        assert_eq!(track.keys()[1].frame, 29);
+        assert_eq!(track.keys()[1].fraction, 0.032999992_f32);
+        assert_eq!(track.keys()[2].frame, 0);
+        assert_eq!(track.keys()[2].fraction, 0.968);
+        bank.play_once(&name, 240, 0, 16).unwrap();
+        bank.advance(0);
+        assert_eq!(bank.visible_frame(), Some(30));
     }
 }

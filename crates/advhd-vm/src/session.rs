@@ -41,6 +41,7 @@ pub struct NativeScriptVm<'program, 'bytes> {
     pub(crate) timers: crate::timer_session::TimerSession,
     pub(crate) transition: crate::transition_session::TransitionSession,
     pub(crate) control: NativeControlVm<'program, 'bytes>,
+    pub(crate) read_choices: std::collections::BTreeMap<String, std::collections::BTreeSet<u16>>,
     pub(crate) frames: Vec<(&'program NativeProgram<'bytes>, usize)>,
     max_depth: usize,
     shortcuts: ShortcutState,
@@ -65,6 +66,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             timers: Default::default(),
             transition: Default::default(),
             control,
+            read_choices: Default::default(),
             frames: Vec::new(),
             max_depth,
             shortcuts: ShortcutState::default(),
@@ -198,15 +200,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             }
             0x07 if self.frames.is_empty() && self.parallel.is_none() => {
                 let name = &instruction.operands[..instruction.operands.len() - 1];
-                let target = resolve(name).ok_or(SessionError::MissingTarget { pc })?;
-                target.index(0).map_err(SessionError::Control)?;
-                self.control.program = target;
-                self.control.pc = 0;
-                Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
-                    from: pc,
-                    to: 0,
-                    opcode: 0x07,
-                }))
+                self.transfer_script(name, resolve)
             }
             0x05 => {
                 let &(program, return_pc) =
@@ -225,6 +219,23 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 .map(ScriptStepOutcome::Control)
                 .map_err(SessionError::Control),
         }
+    }
+
+    pub(crate) fn transfer_script(
+        &mut self,
+        name: &[u8],
+        mut resolve: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
+    ) -> Result<ScriptStepOutcome, SessionError> {
+        let pc = self.control.pc;
+        let target = resolve(name).ok_or(SessionError::MissingTarget { pc })?;
+        target.index(0).map_err(SessionError::Control)?;
+        self.control.program = target;
+        self.control.pc = 0;
+        Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+            from: pc,
+            to: 0,
+            opcode: 0x07,
+        }))
     }
 }
 

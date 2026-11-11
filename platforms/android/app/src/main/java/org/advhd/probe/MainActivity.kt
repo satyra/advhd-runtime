@@ -36,7 +36,8 @@ import kotlin.math.roundToInt
  */
 class MainActivity : Activity() {
     companion object { init { System.loadLibrary("advhd_android_probe") } }
-    private external fun nativeStart(root: String, script: String, restoreTo: Int, foreground: Boolean)
+    private external fun nativeStart(root: String, script: String, restoreTo: Int, choices: String, foreground: Boolean)
+    private external fun nativeChoose(pc: Int, id: Int)
     private external fun nativeForeground(foreground: Boolean)
     private external fun nativePoll(): String
     private external fun nativeTakeFrame(): IntArray
@@ -64,6 +65,8 @@ class MainActivity : Activity() {
     private var currentPc: Int? = null
     private var currentScript = "CO_01"
     private var restoreScript = "CO_01"
+    private var choiceHistory = ""
+    private var choiceDialog: AlertDialog? = null
     private var dialogueHidden = false
     private var dataActionsDisabled = false
     private var parallelTextDisplayed = false
@@ -196,6 +199,7 @@ class MainActivity : Activity() {
         val saved = saves.edit()
             .putInt(checkpointKey(slot, "pc"), pc)
             .putString(checkpointKey(slot, "script"), currentScript)
+            .putString(checkpointKey(slot, "choices"), choiceHistory)
             .putString(checkpointKey(slot, "sample"), sampleIdentity(pc, currentScript))
             .putLong(checkpointKey(slot, "date"), System.currentTimeMillis())
             .putString(checkpointKey(slot, "preview"), preview)
@@ -215,7 +219,8 @@ class MainActivity : Activity() {
             return
         }
         try {
-            startOpening(pc, script)
+            val choices = saves.getString(checkpointKey(slot, "choices"), "").orEmpty()
+            startOpening(pc, script, choices)
             playSystemCue("qload")
         } catch (e: IllegalStateException) {
             status.text = "读档失败：${e.message}"
@@ -289,6 +294,8 @@ class MainActivity : Activity() {
     private fun clearOpening() {
         handler.removeCallbacks(poll)
         handler.removeCallbacks(automaticAdvance)
+        choiceDialog?.dismiss()
+        choiceDialog = null
         playback = Playback.Manual
         movie?.stop()
         movie = null
@@ -316,19 +323,20 @@ class MainActivity : Activity() {
         speaker.visibility = android.view.View.GONE
     }
 
-    private fun startOpening(target: Int? = null, script: String = "CO_01") {
+    private fun startOpening(target: Int? = null, script: String = "CO_01", choices: String = "") {
         clearOpening()
         background.contentDescription = "Rust 虚拟机当前场景"
         restorePc = target
         restoreScript = script
         currentScript = "CO_01"
+        choiceHistory = choices
         seenIdentity = sampleIdentity(9435)
         seenPages = if (settings.getString("seen_identity", "") == seenIdentity) {
             settings.getStringSet("seen_pages", emptySet()).orEmpty().toMutableSet()
         } else {
             mutableSetOf()
         }
-        nativeStart(gameRoot.absolutePath, script, target ?: 0, foreground)
+        nativeStart(gameRoot.absolutePath, script, target ?: 0, choices, foreground)
         running = true
         status.text = if (target == null) "正在开始游戏…" else "正在恢复存档…"
         handler.post(poll)
@@ -495,6 +503,27 @@ class MainActivity : Activity() {
         if (!foreground) animator.pause()
     }
 
+    private fun showStoryChoices(event: String) {
+        val fields = event.split('\t')
+        val script = fields[1]
+        val pc = fields[2].toInt()
+        val options = fields.drop(3).chunked(2)
+        waitId = null
+        currentPc = null
+        subtitle.isClickable = false
+        saveButton.isEnabled = false
+        choiceDialog = AlertDialog.Builder(this)
+            .setTitle("选择剧情路线")
+            .setItems(options.map { it[1] }.toTypedArray()) { _, index ->
+                val id = options[index][0].toInt()
+                choiceHistory += "$script:$pc:$id\n"
+                nativeChoose(pc, id)
+                choiceDialog = null
+            }
+            .setCancelable(false)
+            .show()
+    }
+
     private val poll = object : Runnable {
         override fun run() {
             if (!running) return
@@ -507,6 +536,7 @@ class MainActivity : Activity() {
                         "F" -> stopAudio(event)
                         "S" -> android.util.Log.i("AdvHDText", "Native span preserved, presentation pending: " + event.substringAfter('\t'))
                         "H" -> dialogueHistory.add(event.substringAfter('\t'))
+                        "K" -> showStoryChoices(event)
                         "C" -> capturedFrame = nativeBitmap(nativeTakeFrame())
                         "M" -> {
                             val pc = event.substringAfter('\t')

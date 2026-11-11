@@ -460,6 +460,12 @@ pub enum SceneUpdate<'a> {
         id: u64,
         advance: &'a mut bool,
     },
+    Choice {
+        script: &'a str,
+        pc: usize,
+        options: &'a [(u16, String)],
+        selection: &'a mut Option<u16>,
+    },
     ShortcutRestrictions {
         gestures_disabled: bool,
         data_disabled: bool,
@@ -1012,7 +1018,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             // 37 -> 51CC20 and 39 -> 51CF40. Controller state only, no pixels.
             matches!(
                 index,
-                0 | 5 | 7 | 9 | 11 | 15 | 17 | 22 | 23 | 25 | 28 | 30 | 32 | 36 | 37 | 38 | 39 | 100
+                0 | 5..=7 | 9..=11 | 15 | 17 | 22 | 23 | 25 | 28 | 30 | 32 | 36 | 37 | 38 | 39 | 100
                     ..=102
             ) || index == 13
         }
@@ -1020,10 +1026,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             if !matches!(
                 (index, style),
                 (
-                    0 | 5
-                        | 7
-                        | 9
-                        | 11
+                    0 | 5..=7
+                        | 9..=11
                         | 15
                         | 17
                         | 22
@@ -1718,11 +1722,50 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         {
             break;
         }
-        if location.opcode == Some(0x07) && transferred_text_limit.is_some() {
-            let operands = opening_instructions[&location.pc].operands;
-            let target = &operands[..operands.len() - 1];
-            vm.step(|name| root_scripts.program(name, true))
-                .unwrap_or_else(|error| panic!("script transfer at {location:?}: {error:?}"));
+        if matches!(location.opcode, Some(0x07 | 0x0f)) && transferred_text_limit.is_some() {
+            let target = if location.opcode == Some(0x07) {
+                let operands = opening_instructions[&location.pc].operands;
+                vm.step(|name| root_scripts.program(name, true))
+                    .unwrap_or_else(|error| panic!("script transfer at {location:?}: {error:?}"));
+                &operands[..operands.len() - 1]
+            } else {
+                let choices = vm
+                    .choice_options()
+                    .unwrap_or_else(|error| panic!("choice at {location:?}: {error:?}"));
+                assert!(!choices.is_empty(), "no visible choice at {location:?}");
+                let labels: Vec<_> = choices
+                    .iter()
+                    .map(|entry| {
+                        let label = encoding_rs::SHIFT_JIS
+                            .decode_without_bom_handling_and_without_replacement(entry.label)
+                            .unwrap_or_else(|| {
+                                panic!("choice label at {location:?} ID {} is not CP932", entry.id)
+                            });
+                        (entry.id, label.into_owned())
+                    })
+                    .collect();
+                let mut selection = None;
+                if !update(SceneUpdate::Choice {
+                    script: &script_identity,
+                    pc: location.pc,
+                    options: &labels,
+                    selection: &mut selection,
+                }) {
+                    return false;
+                }
+                let selection =
+                    selection.unwrap_or_else(|| panic!("no choice confirmation at {location:?}"));
+                vm.choose_script(selection, |name| root_scripts.program(name, true))
+                    .unwrap_or_else(|error| {
+                        panic!("choice confirmation at {location:?}: {error:?}")
+                    });
+                let action = choices
+                    .iter()
+                    .find(|entry| entry.id == selection)
+                    .unwrap()
+                    .action_operands;
+                &action[..action.len() - 1]
+            };
             script_identity = vm.location().origin.unwrap().to_owned();
             script_units = script_identity.encode_utf16().collect();
             let mut target = Decoder::new(
@@ -1740,7 +1783,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 .or_insert_with(|| ReadLines::new(lines));
             transferred = true;
             pacing_scene = true;
-            executed.push(0x07);
+            executed.push(location.opcode.unwrap());
             continue;
         }
         if let Some(wait) = vm.pending_text() {
@@ -2209,7 +2252,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             println!("OPENING_PNA_PLAY selected_frames={selected:?} normal_clock=true event_type=10 completion_injected=false motion_events={pacing_scene}");
             continue;
         }
-        if include_pna && location.opcode == Some(0x51) {
+        if include_pna && matches!(location.opcode, Some(0x51 | 0x6b)) {
             vm.step_pna_key(
                 &mut scene,
                 |bytes| {
@@ -2224,7 +2267,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 },
             )
             .unwrap();
-            executed.push(0x51);
+            executed.push(location.opcode.unwrap());
             continue;
         }
         if include_pna && location.opcode == Some(0x39) {
@@ -2428,7 +2471,9 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             let zoom = transition_parameters.effective_index() == 15;
             let captured_effect = match transition_parameters.effective_index() {
                 5 => Some(CapturedTransition::DiagonalStripeWipe),
+                6 => Some(CapturedTransition::ReverseDiagonalStripeWipe),
                 9 => Some(CapturedTransition::StaggeredVerticalWipe),
+                10 => Some(CapturedTransition::ReverseStaggeredVerticalWipe),
                 11 => Some(CapturedTransition::VerticalSlide),
                 13 => Some(CapturedTransition::HorizontalSlide),
                 17 => Some(CapturedTransition::ZoomOutCapture),
@@ -2451,6 +2496,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                                     Some(
                                         CapturedTransition::RadialBlur
                                             | CapturedTransition::VerticalCrop
+                                            | CapturedTransition::ZoomOutCapture
                                     )
                                 )))
                         && transition_parameters.secondary == 0.0

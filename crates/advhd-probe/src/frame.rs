@@ -18,7 +18,9 @@ pub enum CapturedTransition {
     HorizontalSlide,
     VerticalSlide,
     DiagonalStripeWipe,
+    ReverseDiagonalStripeWipe,
     StaggeredVerticalWipe,
+    ReverseStaggeredVerticalWipe,
     RolledWave,
     TileReveal,
     ZoomOutCapture,
@@ -95,9 +97,17 @@ impl Frame {
             CapturedTransition::VerticalCrop => self.vertical_crop_transition(next, progress),
             CapturedTransition::HorizontalSlide => self.slide_transition(next, progress, false),
             CapturedTransition::VerticalSlide => self.slide_transition(next, progress, true),
-            CapturedTransition::DiagonalStripeWipe => self.diagonal_stripe_wipe(next, progress),
+            CapturedTransition::DiagonalStripeWipe => {
+                self.diagonal_stripe_wipe(next, progress, false)
+            }
+            CapturedTransition::ReverseDiagonalStripeWipe => {
+                self.diagonal_stripe_wipe(next, progress, true)
+            }
             CapturedTransition::StaggeredVerticalWipe => {
-                self.staggered_vertical_wipe(next, progress)
+                self.staggered_vertical_wipe(next, progress, false)
+            }
+            CapturedTransition::ReverseStaggeredVerticalWipe => {
+                self.staggered_vertical_wipe(next, progress, true)
             }
             CapturedTransition::RolledWave => self.rolled_wave_transition(next, progress),
             CapturedTransition::TileReveal => self.tile_reveal(next, progress),
@@ -112,15 +122,16 @@ impl Frame {
         }
     }
 
-    fn diagonal_stripe_wipe(&self, next: &Self, progress: f32) -> Self {
+    fn diagonal_stripe_wipe(&self, next: &Self, progress: f32, reverse: bool) -> Self {
         // Reference canvases use the original logical scale of one.
         let period = 16;
         let revealed = (period as f32 * progress) as usize;
         let width = self.width as usize;
         let mut frame = next.clone();
         for (y, row) in frame.argb.chunks_exact_mut(width).enumerate() {
+            let phase = if reverse { self.height as usize - y } else { y };
             for (x, pixel) in row.iter_mut().enumerate() {
-                if (x + y) % period >= revealed {
+                if (x + phase) % period >= revealed {
                     *pixel = self.argb[y * width + x];
                 }
             }
@@ -128,16 +139,23 @@ impl Frame {
         frame
     }
 
-    /// Effect 9 uncovers the target from the left of each capture stripe.
-    fn staggered_vertical_wipe(&self, next: &Self, progress: f32) -> Self {
+    /// Effects 9 and 10 uncover the target from opposite sides of each stripe.
+    fn staggered_vertical_wipe(&self, next: &Self, progress: f32, reverse: bool) -> Self {
         let mut frame = next.clone();
         let width = self.width as usize;
         let stripe = 16;
         let count = width.div_ceil(stripe);
         let step = ((count + stripe - 1) as f64 * f64::from(progress)) as usize;
         for i in 0..count {
-            let left = i * stripe + step.saturating_sub(i).min(stripe);
-            let right = ((i + 1) * stripe).min(width);
+            let start = i * stripe;
+            let end = ((i + 1) * stripe).min(width);
+            let index = if reverse { count - 1 - i } else { i };
+            let uncovered = step.saturating_sub(index).min(end - start);
+            let (left, right) = if reverse {
+                (start, end - uncovered)
+            } else {
+                (start + uncovered, end)
+            };
             if left < right {
                 for y in 0..self.height as usize {
                     let pixels = y * width + left..y * width + right;
@@ -920,6 +938,21 @@ mod tests {
         assert_eq!(&frame.argb[23..31], &[5; 8]);
         assert_eq!(frame.argb[31], 9);
         assert_eq!(old.compose_transition(&next, effect, 1.0).argb, next.argb);
+
+        let mut old = Frame::black(16, 16);
+        old.argb.fill(5);
+        let mut next = Frame::black(16, 16);
+        next.argb.fill(9);
+        let reversed = old.compose_transition(
+            &next,
+            super::CapturedTransition::ReverseDiagonalStripeWipe,
+            0.5,
+        );
+        assert_eq!(&reversed.argb[..8], &[9; 8]);
+        assert_eq!(&reversed.argb[8..16], &[5; 8]);
+        assert_eq!(reversed.argb[16], 5);
+        assert_eq!(&reversed.argb[17..25], &[9; 8]);
+        assert_eq!(&reversed.argb[25..32], &[5; 7]);
     }
 
     #[test]
@@ -933,6 +966,15 @@ mod tests {
         assert_eq!(&frame.argb[526..529], &[9, 5, 9]);
         assert_eq!(&frame.argb[541..545], &[9, 5, 5, 9]);
         assert_eq!(&frame.argb[1264..], &[5; 16]);
+        let reversed = old.compose_transition(
+            &next,
+            super::CapturedTransition::ReverseStaggeredVerticalWipe,
+            0.5,
+        );
+        assert_eq!(&reversed.argb[..16], &[5; 16]);
+        assert_eq!(&reversed.argb[735..738], &[9, 5, 5]);
+        assert_eq!(&reversed.argb[751..754], &[9, 5, 9]);
+        assert_eq!(&reversed.argb[768..], &[9; 512]);
     }
 
     #[test]

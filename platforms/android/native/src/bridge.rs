@@ -4,7 +4,8 @@ use jni::{
     JNIEnv,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::VecDeque,
     path::Path,
     sync::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
@@ -15,6 +16,7 @@ use std::{
 
 enum Input {
     Advance(u64),
+    Choice(usize, u16),
     Foreground(bool),
     Movie(Result<Option<advhd_probe::Frame>, String>),
     Cancel,
@@ -33,8 +35,23 @@ fn start(
     root: String,
     restore_script: String,
     restore_to: jint,
+    choices: String,
     initially_foreground: bool,
 ) -> Result<(), String> {
+    let replay_choices = choices
+        .lines()
+        .map(|line| {
+            let mut fields = line.split(':');
+            match (fields.next(), fields.next(), fields.next(), fields.next()) {
+                (Some(script), Some(pc), Some(id), None) => {
+                    let pc = pc.parse::<usize>().map_err(|_| "invalid saved choice PC")?;
+                    let id = id.parse::<u16>().map_err(|_| "invalid saved choice ID")?;
+                    Ok((script.to_owned(), pc, id))
+                }
+                _ => Err("invalid saved choice record"),
+            }
+        })
+        .collect::<Result<VecDeque<_>, _>>()?;
     let mut current = session().lock().map_err(|e| e.to_string())?;
     if current.is_some() {
         return Err("Session already running; close this activity before restarting".into());
@@ -72,6 +89,7 @@ fn start(
         let end_pc = Cell::new(scope.extended_stop);
         let foreground = Cell::new(initially_foreground);
         let replaying = Cell::new(restore_to > 0);
+        let replay_choices = RefCell::new(replay_choices);
         let deferred_advance = Cell::new(None);
         let parallel_text_id = Cell::new(None);
         let mut captured = None;
@@ -85,6 +103,7 @@ fn start(
                     let script =
                         String::from_utf16(&text.script).expect("validated script identity");
                     if wait.next_pc == restore_to as usize && script == restore_script {
+                        assert!(replay_choices.borrow().is_empty(), "unused saved choices");
                         replaying.set(false);
                     }
                     if !replaying.get()
@@ -122,7 +141,7 @@ fn start(
                     loop {
                         match input.recv() {
                             Ok(Input::Advance(id)) if id == wait.id => return true,
-                            Ok(Input::Advance(_) | Input::Movie(_)) => continue,
+                            Ok(Input::Advance(_) | Input::Choice(..) | Input::Movie(_)) => continue,
                             Ok(Input::Foreground(value)) => foreground.set(value),
                             Ok(Input::Cancel) | Err(_) => return false,
                         }
@@ -145,6 +164,7 @@ fn start(
                             &update,
                             advhd_probe::SceneUpdate::MoviePrepare { .. }
                                 | advhd_probe::SceneUpdate::MoviePlay { .. }
+                                | advhd_probe::SceneUpdate::Choice { .. }
                                 | advhd_probe::SceneUpdate::ParallelTextVisible { .. }
                                 | advhd_probe::SceneUpdate::PollParallelText { .. }
                         )
@@ -265,7 +285,7 @@ fn start(
                                 match input.try_recv() {
                                     Ok(Input::Advance(value)) => deferred_advance.set(Some(value)),
                                     Ok(Input::Foreground(value)) => foreground.set(value),
-                                    Ok(Input::Movie(_)) => {}
+                                    Ok(Input::Movie(_) | Input::Choice(..)) => {}
                                     Ok(Input::Cancel) | Err(TryRecvError::Disconnected) => {
                                         return false
                                     }
@@ -284,6 +304,46 @@ fn start(
                         } => events
                             .send((format!("G\t{gestures_disabled}\t{data_disabled}"), None))
                             .is_ok(),
+                        advhd_probe::SceneUpdate::Choice {
+                            script,
+                            pc,
+                            options,
+                            selection,
+                        } => {
+                            if replaying.get() {
+                                let (saved_script, saved_pc, id) = replay_choices
+                                    .borrow_mut()
+                                    .pop_front()
+                                    .expect("missing route choice in checkpoint");
+                                assert_eq!((saved_script.as_str(), saved_pc), (script, pc));
+                                *selection = Some(id);
+                                return true;
+                            }
+                            use std::fmt::Write;
+                            let mut message = format!("K\t{script}\t{pc}");
+                            for (id, label) in options {
+                                assert!(!label.contains('\t'), "unverified choice label");
+                                write!(&mut message, "\t{id}\t{label}").unwrap();
+                            }
+                            if events.send((message, None)).is_err() {
+                                return false;
+                            }
+                            loop {
+                                match input.recv() {
+                                    Ok(Input::Choice(received, id))
+                                        if received == pc
+                                            && options.iter().any(|(option, _)| *option == id) =>
+                                    {
+                                        *selection = Some(id);
+                                        return true;
+                                    }
+                                    Ok(Input::Foreground(value)) => foreground.set(value),
+                                    Ok(Input::Advance(_) | Input::Choice(..) | Input::Movie(_)) => {
+                                    }
+                                    Ok(Input::Cancel) | Err(_) => return false,
+                                }
+                            }
+                        }
                         advhd_probe::SceneUpdate::MoviePrepare { resource } => {
                             if events.send((format!("Q\t{resource}"), None)).is_err() {
                                 return false;
@@ -368,7 +428,7 @@ fn wait_scene_tick(
             Input::Cancel => return false,
             Input::Foreground(value) => foreground.set(value),
             Input::Advance(id) => deferred_advance.set(Some(id)),
-            Input::Movie(_) => {}
+            Input::Movie(_) | Input::Choice(..) => {}
         }
     }
 }
@@ -381,7 +441,7 @@ fn wait_movie(
         match input.recv().ok()? {
             Input::Movie(result) => return Some(result),
             Input::Foreground(value) => foreground.set(value),
-            Input::Advance(_) => {}
+            Input::Advance(_) | Input::Choice(..) => {}
             Input::Cancel => return None,
         }
     }
@@ -487,15 +547,33 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
     root: JString,
     restore_script: JString,
     restore_to: jint,
+    choices: JString,
     foreground: jboolean,
 ) {
     let result = (|| -> Result<(), String> {
         let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
         let script = String::from(env.get_string(&restore_script).map_err(|e| e.to_string())?);
-        start(root, script, restore_to, foreground != 0)
+        let choices = String::from(env.get_string(&choices).map_err(|e| e.to_string())?);
+        start(root, script, restore_to, choices, foreground != 0)
     })();
     if let Err(e) = result {
         throw(&mut env, e);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeChoose(
+    _: JNIEnv,
+    _: JObject,
+    pc: jint,
+    id: jint,
+) {
+    if let (Ok(pc), Ok(id), Ok(current)) =
+        (usize::try_from(pc), u16::try_from(id), session().lock())
+    {
+        if let Some(session) = current.as_ref() {
+            let _ = session.input.send(Input::Choice(pc, id));
+        }
     }
 }
 #[no_mangle]
