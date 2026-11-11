@@ -104,6 +104,24 @@ fn expiration_requires_event_consumption_and_cannot_be_bypassed() {
 }
 
 #[test]
+fn unrelated_timer_event_leaves_named_wait_pending() {
+    let mut bytes = create(b'a', 0, 1.0);
+    bytes.extend(create(b'b', 0, 3.0));
+    bytes.extend(wait(b'b', 1, false));
+    let p = NativeProgram::decode(&bytes, 8).unwrap();
+    let mut vm = vm(&p);
+    for _ in 0..3 {
+        vm.step_timer(resolve, SETTINGS).unwrap();
+    }
+    assert_eq!(vm.advance_timers(1000), 1);
+    assert_eq!(vm.consume_timer_events(), 1);
+    assert!(vm.has_pending_timer_wait());
+    assert_eq!(vm.advance_timers(2000), 1);
+    assert_eq!(vm.consume_timer_events(), 1);
+    assert!(!vm.has_pending_timer_wait());
+}
+
+#[test]
 fn queued_old_name_completion_can_release_later_registration() {
     let mut bytes = create(b't', 0, 0.0);
     bytes.extend(create(b't', 0, 10.0));

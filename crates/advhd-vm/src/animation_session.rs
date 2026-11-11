@@ -188,7 +188,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         }
         let from = self.control.pc;
         let opcode = self.location().opcode;
-        if !matches!(opcode, Some(0x47 | 0x48 | 0x57)) {
+        if !matches!(opcode, Some(0x47 | 0x48 | 0x57 | 0x58)) {
             return Err(AnimationError::NotAnimation { pc: from });
         }
         let instruction = self.control.program.instructions[self
@@ -196,7 +196,19 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             .program
             .index(from)
             .map_err(|e| AnimationError::Session(SessionError::Control(e)))?];
-        if opcode == Some(0x57) {
+        if opcode == Some(0x58) {
+            let end = instruction.operands.iter().position(|&b| b == 0).unwrap();
+            let layer = resolve_name(&instruction.operands[..end]).map_err(AnimationError::Host)?;
+            let animation =
+                resolve_name(&instruction.operands[end + 1..instruction.operands.len() - 1])
+                    .map_err(AnimationError::Host)?;
+            if let Some(graphic) = scene.layers.get_mut(&layer) {
+                self.animations
+                    .same_batch_waits
+                    .retain(|key| key.layer != layer || key.animation != animation);
+                graphic.payload.animations.remove(&animation);
+            }
+        } else if opcode == Some(0x57) {
             let end = instruction.operands.iter().position(|&b| b == 0).unwrap();
             let name = resolve_name(&instruction.operands[..end]).map_err(AnimationError::Host)?;
             let limit = i16::from_le_bytes(instruction.operands[end + 1..].try_into().unwrap());

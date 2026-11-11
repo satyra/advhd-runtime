@@ -1012,7 +1012,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             // 37 -> 51CC20 and 39 -> 51CF40. Controller state only, no pixels.
             matches!(
                 index,
-                0 | 7 | 9 | 11 | 15 | 17 | 22 | 23 | 25 | 28 | 30 | 32 | 36 | 37 | 38 | 39 | 100
+                0 | 5 | 7 | 9 | 11 | 15 | 17 | 22 | 23 | 25 | 28 | 30 | 32 | 36 | 37 | 38 | 39 | 100
                     ..=102
             ) || index == 13
         }
@@ -1020,8 +1020,23 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             if !matches!(
                 (index, style),
                 (
-                    0 | 7 | 9 | 11 | 15 | 17 | 22 | 23 | 25 | 28 | 30 | 32 | 36 | 37 | 38 | 39 | 100
-                        ..=102,
+                    0 | 5
+                        | 7
+                        | 9
+                        | 11
+                        | 15
+                        | 17
+                        | 22
+                        | 23
+                        | 25
+                        | 28
+                        | 30
+                        | 32
+                        | 36
+                        | 37
+                        | 38
+                        | 39
+                        | 100..=102,
                     0
                 ) | (15, 1)
                     | (13, 2)
@@ -1568,7 +1583,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let mut shake_completions = 0;
     let mut unsealed_animation_batch = false;
     let mut parallel_boundary = false;
-    let mut parallel_clock_started = false;
+    let mut parallel_ticks = 0_u32;
     let mut parallel_text_wait: Option<advhd_vm::TextWait> = None;
     let mut pacing_scene = false;
     let mut transferred = false;
@@ -1590,7 +1605,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         };
     for _ in 0..execution_budget {
         if let Some(wait) = parallel_text_wait {
-            if !vm.parallel_active() || (parallel_boundary && parallel_clock_started) {
+            if !vm.parallel_active() || (parallel_boundary && parallel_ticks != 0) {
                 let mut advance = true;
                 if !update(SceneUpdate::PollParallelText {
                     id: wait.id,
@@ -1623,13 +1638,13 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         }
         if parallel_boundary {
             vm.observe_parallel_batch().unwrap();
-            if parallel_clock_started {
+            if parallel_ticks != 0 {
                 if pacing_scene && !update(SceneUpdate::Tick(16)) {
                     return false;
                 }
                 vm.advance_timers(16);
                 vm.consume_timer_events();
-                vm.advance_animations(&mut scene, 16, 16, -1);
+                let finished = vm.advance_animations(&mut scene, 16, 16, -1);
                 vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                     .unwrap();
                 if !advance_scene_transition(
@@ -1642,8 +1657,24 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 ) {
                     return false;
                 }
+                if pacing_scene
+                    && (finished != 0
+                        || (parallel_ticks.is_multiple_of(4)
+                            && scene.layer_order().iter().any(|name| {
+                                scene.layer(name).unwrap().payload.animations.is_running()
+                            })))
+                {
+                    let pc = vm.location().pc;
+                    let render = || render_scene(&scene, &noise_effects, host.face.as_deref(), pc);
+                    if !update(SceneUpdate::Motion {
+                        pc,
+                        render: &render,
+                    }) {
+                        return false;
+                    }
+                }
             }
-            parallel_clock_started = true;
+            parallel_ticks += 1;
             if !vm
                 .dispatch_parallel_batch(&mut host)
                 .unwrap_or_else(|error| panic!("parallel at {:?}: {error:?}", vm.location()))
@@ -1859,7 +1890,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         }
         if location.opcode == Some(0xe6) {
             vm.begin_parallel().unwrap();
-            parallel_clock_started = false;
+            parallel_ticks = 0;
             executed.push(0xe6);
             continue;
         }
@@ -2269,7 +2300,12 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             executed.push(0x1e);
             continue;
         }
-        if include_next_layer && matches!(location.opcode, Some(0x47 | 0x48 | 0x57 | 0x97..=0x99)) {
+        if include_next_layer
+            && matches!(
+                location.opcode,
+                Some(0x47 | 0x48 | 0x57 | 0x58 | 0x97..=0x99)
+            )
+        {
             let resolve_name = |name: &[u8]| {
                 if name.is_ascii() {
                     Ok(name.iter().map(|&b| u16::from(b)).collect())
@@ -2391,6 +2427,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             .unwrap();
             let zoom = transition_parameters.effective_index() == 15;
             let captured_effect = match transition_parameters.effective_index() {
+                5 => Some(CapturedTransition::DiagonalStripeWipe),
                 9 => Some(CapturedTransition::StaggeredVerticalWipe),
                 11 => Some(CapturedTransition::VerticalSlide),
                 13 => Some(CapturedTransition::HorizontalSlide),
@@ -2685,12 +2722,12 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 },
             )
             .unwrap();
-            if location.opcode == Some(0x12) && vm.parallel_active() {
+            if vm.has_pending_timer_wait() && vm.parallel_active() {
                 executed.push(0x12);
                 parallel_boundary = true;
                 continue;
             }
-            if location.opcode == Some(0x12) {
+            if vm.has_pending_timer_wait() {
                 assert_eq!(
                     vm.step(|_| None).unwrap(),
                     ScriptStepOutcome::WaitingForTimer
@@ -2726,7 +2763,9 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         ) {
                             return false;
                         }
-                        let timer_ready = vm.advance_timers(16) != 0;
+                        vm.advance_timers(16);
+                        vm.consume_timer_events();
+                        let timer_ready = !vm.has_pending_timer_wait();
                         if pacing_scene
                             && (finished != 0
                                 || ((tick % 4 == 3 || timer_ready)
@@ -2750,11 +2789,9 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                             }
                         }
                         if timer_ready {
-                            assert_eq!(vm.consume_timer_events(), 1);
                             completed = true;
                             break;
                         }
-                        assert_eq!(vm.consume_timer_events(), 0);
                     }
                     assert!(completed, "timer exceeded frame budget");
                 } else {
@@ -2823,16 +2860,27 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 vm.scene_captured(request.id).unwrap(); // test-only injected completion
                 executed.push(0x64);
             }
-            Ok(_) => executed.push(location.opcode.unwrap()),
+            Ok(result) => {
+                assert!(
+                    !transferred || vm.location() != location,
+                    "no script progress at {location:?}: {result:?}"
+                );
+                executed.push(location.opcode.unwrap());
+            }
             Err(GraphicsStepError::Session(SessionError::Control(
                 VmError::UnsupportedOpcode {
                     pc: 67,
                     opcode: 0x65,
                 },
-            ))) => break,
+            ))) if !transferred => break,
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
     }
+    assert!(
+        !transferred,
+        "script execution budget exhausted at {:?}",
+        vm.location()
+    );
     if matches!(
         extended_stop,
         0x13c57 | 0x214d3 | 0x269b8 | 0x2c886 | 0x2d6f7 | 0x2fd3d | 0x312a7 | 0x359d1 | 0x35b36

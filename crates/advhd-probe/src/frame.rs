@@ -17,6 +17,7 @@ pub enum CapturedTransition {
     VerticalCrop,
     HorizontalSlide,
     VerticalSlide,
+    DiagonalStripeWipe,
     StaggeredVerticalWipe,
     RolledWave,
     TileReveal,
@@ -94,6 +95,7 @@ impl Frame {
             CapturedTransition::VerticalCrop => self.vertical_crop_transition(next, progress),
             CapturedTransition::HorizontalSlide => self.slide_transition(next, progress, false),
             CapturedTransition::VerticalSlide => self.slide_transition(next, progress, true),
+            CapturedTransition::DiagonalStripeWipe => self.diagonal_stripe_wipe(next, progress),
             CapturedTransition::StaggeredVerticalWipe => {
                 self.staggered_vertical_wipe(next, progress)
             }
@@ -108,6 +110,22 @@ impl Frame {
                 frame
             }
         }
+    }
+
+    fn diagonal_stripe_wipe(&self, next: &Self, progress: f32) -> Self {
+        // Reference canvases use the original logical scale of one.
+        let period = 16;
+        let revealed = (period as f32 * progress) as usize;
+        let width = self.width as usize;
+        let mut frame = next.clone();
+        for (y, row) in frame.argb.chunks_exact_mut(width).enumerate() {
+            for (x, pixel) in row.iter_mut().enumerate() {
+                if (x + y) % period >= revealed {
+                    *pixel = self.argb[y * width + x];
+                }
+            }
+        }
+        frame
     }
 
     /// Effect 9 uncovers the target from the left of each capture stripe.
@@ -885,6 +903,23 @@ mod tests {
             None,
         );
         assert_eq!(frame.argb, [i32::from_be_bytes([255, 150, 110, 95])]);
+    }
+
+    #[test]
+    fn diagonal_wipe_uses_native_half_progress_stripe_boundaries() {
+        let mut old = Frame::black(16, 2);
+        old.argb.fill(5);
+        let mut next = Frame::black(16, 2);
+        next.argb.fill(9);
+        let effect = super::CapturedTransition::DiagonalStripeWipe;
+        assert_eq!(old.compose_transition(&next, effect, 0.0).argb, old.argb);
+        let frame = old.compose_transition(&next, effect, 0.5);
+        assert_eq!(&frame.argb[..8], &[9; 8]);
+        assert_eq!(&frame.argb[8..16], &[5; 8]);
+        assert_eq!(&frame.argb[16..23], &[9; 7]);
+        assert_eq!(&frame.argb[23..31], &[5; 8]);
+        assert_eq!(frame.argb[31], 9);
+        assert_eq!(old.compose_transition(&next, effect, 1.0).argb, next.argb);
     }
 
     #[test]

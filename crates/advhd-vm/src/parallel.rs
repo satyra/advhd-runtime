@@ -358,7 +358,10 @@ impl crate::NativeScriptVm<'_, '_> {
     ) -> Result<bool, ParallelExecutionError> {
         let pc = self.control.pc;
         let child_wait = self.parallel_wait_pending();
-        let other_wait = self.parallel_other_wait();
+        let unsupported_cancel_wait = self.pending_text.is_some()
+            || self.pending_window.is_some()
+            || self.pending_capture.is_some()
+            || self.pna_session.waiting.is_some();
         let transition_active = self.transition_active();
         let Some(parallel) = &mut self.parallel else {
             return Ok(true);
@@ -404,7 +407,7 @@ impl crate::NativeScriptVm<'_, '_> {
                     || self.pna_session.waiting.is_some()
                     || self.transition.waiting;
                 if first && unsupported_first_wait
-                    || dispatch.cancel_child_events && other_wait
+                    || dispatch.cancel_child_events && unsupported_cancel_wait
                     || dispatch.cancel_child_events && !self.frames.is_empty()
                 {
                     return Err(ParallelExecutionError::UnsupportedContext { pc });
@@ -419,6 +422,9 @@ impl crate::NativeScriptVm<'_, '_> {
                 }
                 if dispatch.cancel_child_events {
                     self.timers.waiting = None;
+                    // Native 521140 removes the child's registration. Layer
+                    // tracks still run until the script changes the layer.
+                    self.animations.waiting = None;
                 }
                 if first || dispatch.cancel_child_events {
                     self.control.pc = dispatch.pc() as usize;

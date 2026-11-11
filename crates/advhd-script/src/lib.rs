@@ -7,6 +7,7 @@ mod envelope;
 mod flow;
 pub mod native_animation;
 pub mod native_audio;
+pub mod native_choice;
 pub mod native_effects;
 pub mod native_graphics;
 pub mod native_layer_order;
@@ -284,23 +285,7 @@ fn record_end(
     if profile == Profile::AdvHd19910Candidate && opcode == 0x0F {
         // The handler consumes choice entries after the descriptor's count byte.
         for _ in 0..bytes[offset] {
-            end = fixed_end(bytes, end, 2)?;
-            end = string_end(bytes, end)?;
-            end = fixed_end(bytes, end, 3)?;
-            let nested_offset = end;
-            end = fixed_end(bytes, end, 1)?;
-            let nested_opcode = bytes[nested_offset];
-            // Only decode parameters: nested handlers are not invoked by this reader.
-            end = parameters_end(bytes, end, profile, nested_opcode).map_err(|kind| {
-                if kind == DecodeErrorKind::UnknownOpcode {
-                    DecodeErrorKind::UnknownNestedOpcode {
-                        offset: nested_offset,
-                        opcode: nested_opcode,
-                    }
-                } else {
-                    kind
-                }
-            })?;
+            (_, end) = native_choice::read_entry(bytes, end)?;
         }
     }
     Ok(end)

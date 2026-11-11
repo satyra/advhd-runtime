@@ -178,7 +178,23 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
             0x02 | 0x06 => next = u32::from_le_bytes(args[..4].try_into().unwrap()) as usize,
             0x0B => {
                 let index = self.flag_index(args)?;
-                write = Some((index, args[2] != 0));
+                write = Some((index..index + 1, args[2] != 0));
+            }
+            0x0E => {
+                let count = i16::from_le_bytes(args[2..4].try_into().unwrap());
+                if count > 0 {
+                    let start = self.flag_index(args)?;
+                    let end = start + count as usize;
+                    if end > self.flags.len() {
+                        return Err(VmError::FlagRangeOutOfBounds {
+                            pc: self.pc,
+                            start,
+                            end,
+                            count: self.flags.len(),
+                        });
+                    }
+                    write = Some((start..end, args[4] != 0));
+                }
             }
             0x09 => {
                 let config = args[0];
@@ -259,8 +275,8 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
             }
         }
         self.program.index(next)?;
-        if let Some((index, value)) = write {
-            self.flags[index] = value;
+        if let Some((range, value)) = write {
+            self.flags[range].fill(value);
         }
         if let Some((index, value)) = numeric_write {
             self.numbers[index] = value;
@@ -349,18 +365,62 @@ pub enum StepOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VmError {
     Decode(DecodeError),
-    InstructionLimit { pc: usize, limit: usize },
-    InvalidPc { pc: usize },
-    UnsupportedOpcode { pc: usize, opcode: u8 },
-    UnsupportedCondition { pc: usize, config: u8 },
-    UnsupportedArithmetic { pc: usize, config: u8 },
-    DivisionByZero { pc: usize },
-    InvalidIndirectNumberIndex { pc: usize, bits: u32 },
-    InvalidIndirectFlagIndex { pc: usize, bits: u32 },
-    IndirectFlagIndexOutOfBounds { pc: usize, index: i32, count: usize },
-    IndirectNumberIndexOutOfBounds { pc: usize, index: i32, count: usize },
-    NumberIndexOutOfBounds { pc: usize, index: i16, count: usize },
-    FlagIndexOutOfBounds { pc: usize, index: i16, count: usize },
+    InstructionLimit {
+        pc: usize,
+        limit: usize,
+    },
+    InvalidPc {
+        pc: usize,
+    },
+    UnsupportedOpcode {
+        pc: usize,
+        opcode: u8,
+    },
+    UnsupportedCondition {
+        pc: usize,
+        config: u8,
+    },
+    UnsupportedArithmetic {
+        pc: usize,
+        config: u8,
+    },
+    DivisionByZero {
+        pc: usize,
+    },
+    InvalidIndirectNumberIndex {
+        pc: usize,
+        bits: u32,
+    },
+    InvalidIndirectFlagIndex {
+        pc: usize,
+        bits: u32,
+    },
+    IndirectFlagIndexOutOfBounds {
+        pc: usize,
+        index: i32,
+        count: usize,
+    },
+    IndirectNumberIndexOutOfBounds {
+        pc: usize,
+        index: i32,
+        count: usize,
+    },
+    NumberIndexOutOfBounds {
+        pc: usize,
+        index: i16,
+        count: usize,
+    },
+    FlagIndexOutOfBounds {
+        pc: usize,
+        index: i16,
+        count: usize,
+    },
+    FlagRangeOutOfBounds {
+        pc: usize,
+        start: usize,
+        end: usize,
+        count: usize,
+    },
 }
 
 impl std::fmt::Display for VmError {
@@ -383,6 +443,17 @@ impl std::fmt::Display for VmError {
                 f,
                 "VM at 0x{pc:X}: flag index {index} outside count {count}"
             ),
+            Self::FlagRangeOutOfBounds {
+                pc,
+                start,
+                end,
+                count,
+            } => {
+                write!(
+                    f,
+                    "flag range {start}..{end} at PC {pc:#x} exceeds {count} flags"
+                )
+            }
             Self::UnsupportedArithmetic { pc, config } => {
                 write!(f, "VM at 0x{pc:X}: unsupported arithmetic 0x{config:02X}")
             }

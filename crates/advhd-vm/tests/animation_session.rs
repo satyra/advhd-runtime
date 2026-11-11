@@ -65,6 +65,31 @@ fn scene() -> SceneState<StandardGraphic<()>, ()> {
     scene
 }
 #[test]
+fn removing_a_named_animation_preserves_its_current_value_and_other_tracks() {
+    let mut bytes = register(b"move", 1, 0, [35.0, 20.0, 0.0, 0.0], 0.4, 0.0);
+    bytes.extend(start(b"move", 0, 0));
+    bytes.extend(register(b"scale", 2, 0, [1.0, 1.0, 0.0, 0.0], 0.4, 0.0));
+    bytes.extend(start(b"scale", 0, 0));
+    bytes.extend(b"\x58a\0move\0");
+    let program = NativeProgram::decode(&bytes, 5).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+    let mut scene = scene();
+    for _ in 0..4 {
+        vm.step_animation(&mut scene, wide, || Ok(())).unwrap();
+    }
+    vm.advance_animations(&mut scene, 16, 16, -1);
+    let position = scene.layer(&[97]).unwrap().payload.vectors[0];
+    vm.step_animation(&mut scene, wide, || Ok(())).unwrap();
+    assert_eq!(vm.advance_animations(&mut scene, 400, 16, -1), 1);
+    assert_eq!(scene.layer(&[97]).unwrap().payload.vectors[0], position);
+    vm.consume_animation_events(|_, name, _| {
+        assert_eq!(name, wide(b"scale").unwrap());
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn animation_wait_blocks_until_matching_queued_completion_is_consumed() {
     let bytes = body(0, 0.0, 2);
     let p = NativeProgram::decode(&bytes, 10).unwrap();

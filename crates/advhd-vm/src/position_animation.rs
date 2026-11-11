@@ -104,6 +104,10 @@ pub struct PositionAnimationBank {
 }
 
 impl PositionAnimationBank {
+    pub(crate) fn remove(&mut self, name: &[u16]) {
+        self.named.remove(name);
+    }
+
     pub fn is_running(&self) -> bool {
         self.named.values().any(|animation| animation.running)
     }

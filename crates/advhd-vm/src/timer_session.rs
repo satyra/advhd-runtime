@@ -118,6 +118,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         &self.timers.bank
     }
 
+    pub fn has_pending_timer_wait(&self) -> bool {
+        self.timers.waiting.is_some()
+    }
+
     /// Advance all timers in native pool order and enqueue their type-2 events.
     /// This does not acknowledge waits. The delta comes from the host frame loop.
     pub fn advance_timers(&mut self, delta: u32) -> usize {

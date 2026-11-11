@@ -82,6 +82,20 @@ fn write_flags_preserves_other_flags_and_advances() {
 }
 
 #[test]
+fn flag_range_matches_original_route_availability_write() {
+    for (value, initial) in [(1, false), (0, true), (255, false)] {
+        let program_bytes = [0x0e, 11, 0, 5, 0, value];
+        let program = NativeProgram::decode(&program_bytes, 1).unwrap();
+        let mut vm = NativeControlVm::new(&program, vec![initial; 32], 0).unwrap();
+        vm.step().unwrap();
+        let mut expected = vec![initial; 32];
+        expected[11..16].fill(value != 0);
+        assert_eq!(vm.flags(), expected);
+        assert_eq!(vm.pc(), program_bytes.len());
+    }
+}
+
+#[test]
 fn direct_jumps_and_false_conditions_use_absolute_targets() {
     let body = [0x02, 5, 0, 0, 0, 0x06, 0, 0, 0, 0];
     let program = NativeProgram::decode(&body, 2).unwrap();
