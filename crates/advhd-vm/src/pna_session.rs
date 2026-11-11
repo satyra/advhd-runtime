@@ -5,14 +5,15 @@ use crate::{
 use advhd_script::native_pna::PnaPlayParameters;
 use std::collections::VecDeque;
 
-/// Initializes every requested child from retained PNA resources. On error the
-/// payload must remain unchanged. Return measured preparation ticks (the native
-/// startup adds this to its delay). No default or synthetic completion callback.
+/// Validates referenced child records and initializes them up front for eager
+/// playback. Deferred playback initializes selected children during presentation.
+/// Return measured preparation ticks, which the native startup adds to its delay.
 pub trait PnaAnimationHost: GraphicsHost {
     fn prepare_pna_frames(
         &mut self,
         payload: &mut Self::Payload,
         frames: &[i16],
+        deferred: bool,
     ) -> Result<u32, Self::Error>;
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +40,7 @@ pub enum PnaPlaybackError<E> {
     NotPlayback { pc: usize },
 }
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
-    /// Nonnegative/eager duration, non-repeating playback, modes 0 through 2,
+    /// Nonnegative duration, non-repeating playback, modes 0 through 2,
     /// empty callback, and keys without per-key transitions. Other branches
     /// remain explicit errors. Renderer reads the track's current_frame state.
     pub fn step_pna_playback<H: PnaAnimationHost, S>(
@@ -108,7 +109,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 .check_play(&animation)
                 .map_err(PnaPlaybackError::Play)?;
             let elapsed = host
-                .prepare_pna_frames(&mut graphic.payload, frames)
+                .prepare_pna_frames(&mut graphic.payload, frames, frames.len() >= 15)
                 .map_err(PnaPlaybackError::Host)?;
             bank.play_once(
                 &animation,

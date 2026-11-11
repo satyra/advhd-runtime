@@ -121,7 +121,7 @@ impl NativeProgram<'_> {
                 }
                 0x33 => StandardGraphicsHost,
                 0x3d => match i16::from_le_bytes(instruction.operands.try_into().unwrap()) {
-                    2 | 3 => SceneEffectHost,
+                    0..=3 | 11 => SceneEffectHost,
                     id => UnsupportedSceneEffect(id),
                 },
                 0x3e => SceneEffectHost,

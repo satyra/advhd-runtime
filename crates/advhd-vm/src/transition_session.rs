@@ -99,10 +99,11 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                         host.select_transition(parameters.effective_index(), parameters.style)
                             .map_err(TransitionError::Host)?;
                         started = self.transition.driver.try_start(
-                            TransitionClock::new(
+                            TransitionClock::with_style(
                                 primary_ticks,
                                 secondary_ticks,
                                 settings.first_tick_cap,
+                                parameters.style,
                             ),
                             true,
                         );

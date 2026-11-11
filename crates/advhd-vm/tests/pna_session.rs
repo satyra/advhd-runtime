@@ -15,6 +15,7 @@ const STATE: GraphicsHostState = GraphicsHostState {
 struct Host {
     fail: bool,
     prepares: usize,
+    deferred: Option<bool>,
 }
 impl GraphicsHost for Host {
     type Payload = Vec<i16>;
@@ -41,35 +42,38 @@ impl GraphicsHost for Host {
     }
 }
 impl PnaAnimationHost for Host {
-    fn prepare_pna_frames(&mut self, p: &mut Vec<i16>, frames: &[i16]) -> Result<u32, Self::Error> {
+    fn prepare_pna_frames(
+        &mut self,
+        p: &mut Vec<i16>,
+        frames: &[i16],
+        deferred: bool,
+    ) -> Result<u32, Self::Error> {
         if self.fail {
             return Err("prepare failed");
         }
         *p = frames.to_vec();
         self.prepares += 1;
+        self.deferred = Some(deferred);
         Ok(0)
     }
 }
 fn scene(enabled: bool) -> SceneState<StandardGraphic<Vec<i16>>, ()> {
+    scene_with_frames(enabled, 2)
+}
+
+fn scene_with_frames(enabled: bool, count: i16) -> SceneState<StandardGraphic<Vec<i16>>, ()> {
     let mut bank = PnaAnimationBank::default();
-    bank.register(
-        vec![98],
-        PnaKey {
-            frame: 0,
-            fraction: 0.0,
-            flag: false,
-        },
-    )
-    .unwrap();
-    bank.register(
-        vec![98],
-        PnaKey {
-            frame: 1,
-            fraction: 0.5,
-            flag: false,
-        },
-    )
-    .unwrap();
+    for frame in 0..count {
+        bank.register(
+            vec![98],
+            PnaKey {
+                frame,
+                fraction: f32::from(frame) / f32::from(count),
+                flag: false,
+            },
+        )
+        .unwrap();
+    }
     let mut scene = SceneState::default();
     assert!(scene
         .insert_layer(
@@ -112,6 +116,39 @@ fn body(mode: u8) -> Vec<u8> {
     b.extend(b"\x37*\0");
     b
 }
+#[test]
+fn fifteen_unique_frames_switch_to_native_deferred_preparation() {
+    let bytes = body(2);
+    let program = NativeProgram::decode(&bytes, 10).unwrap();
+    for (count, deferred) in [(14, false), (15, true), (31, true)] {
+        let mut scene = scene_with_frames(true, count);
+        let mut host = Host::default();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+        vm.step_pna_playback(&mut scene, &mut host, LIMITS, 16)
+            .unwrap();
+        assert_eq!(host.deferred, Some(deferred));
+        assert_eq!(
+            scene.layer(&[97]).unwrap().payload.payload,
+            (0..count).collect::<Vec<_>>()
+        );
+        assert_eq!(vm.advance_pna_animations(&mut scene, 16), 0);
+        assert_eq!(vm.advance_pna_animations(&mut scene, 224), 1);
+        assert_eq!(
+            scene
+                .layer(&[97])
+                .unwrap()
+                .payload
+                .pna
+                .as_ref()
+                .unwrap()
+                .visible_frame(),
+            Some(count - 1)
+        );
+        assert_eq!(vm.consume_pna_events(), 1);
+        assert_eq!(vm.advance_pna_animations(&mut scene, 16), 0);
+    }
+}
+
 #[test]
 fn real_clock_completion_must_be_consumed_and_cannot_be_bypassed() {
     let bytes = body(2);

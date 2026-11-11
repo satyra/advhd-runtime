@@ -14,6 +14,7 @@ pub struct TransitionClock {
     duration: u32,
     delay: u32,
     first_tick_cap: u32,
+    style: u8,
     first_tick: bool,
     elapsed: u32,
     delay_elapsed: u32,
@@ -22,10 +23,15 @@ pub struct TransitionClock {
 
 impl TransitionClock {
     pub fn new(duration: u32, delay: u32, first_tick_cap: u32) -> Self {
+        Self::with_style(duration, delay, first_tick_cap, 0)
+    }
+
+    pub(crate) fn with_style(duration: u32, delay: u32, first_tick_cap: u32, style: u8) -> Self {
         Self {
             duration: duration.max(1),
             delay,
             first_tick_cap,
+            style,
             first_tick: true,
             elapsed: 0,
             delay_elapsed: 0,
@@ -47,7 +53,17 @@ impl TransitionClock {
         self.delay_elapsed
     }
     pub(crate) fn progress(&self) -> f32 {
-        (f64::from(self.elapsed) / f64::from(self.duration)) as f32
+        let p = f64::from(self.elapsed) / f64::from(self.duration);
+        use std::f64::consts::{FRAC_PI_2, PI};
+        // Native 4280B0 applies 4E99F0 to the active clock ratio.
+        let eased = match self.style {
+            0 => p,
+            1 => 1.0 + (p * FRAC_PI_2 - FRAC_PI_2).sin(),
+            2 => (p * FRAC_PI_2).sin(),
+            3 => (1.0 + (p * PI - FRAC_PI_2).sin()) * 0.5,
+            _ => 1.0,
+        };
+        eased as f32
     }
 
     pub fn advance(&mut self, mut delta: u32) -> TransitionClockPhase {
@@ -73,5 +89,24 @@ impl TransitionClock {
             }
         }
         self.phase
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TransitionClock;
+
+    #[test]
+    fn native_styles_ease_without_changing_completion() {
+        for (style, expected) in [0.5_f32, 0.29289322, 0.70710677, 0.5]
+            .into_iter()
+            .enumerate()
+        {
+            let mut clock = TransitionClock::with_style(400, 0, 200, style as u8);
+            clock.advance(200);
+            assert_eq!(clock.progress(), expected);
+            clock.advance(200);
+            assert_eq!(clock.progress(), 1.0);
+        }
     }
 }

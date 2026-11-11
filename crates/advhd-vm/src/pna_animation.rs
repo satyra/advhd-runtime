@@ -154,7 +154,6 @@ pub enum PnaPlayError {
     UnsupportedFlags,
     MultipleTracks,
     UnsupportedParameters,
-    UnsupportedDeferredFrames,
 }
 impl PnaTrack {
     pub fn current_key(&self) -> Option<usize> {
@@ -190,9 +189,6 @@ impl PnaAnimationBank {
             .any(|(n, t)| n.as_slice() != name && t.playback.is_some())
         {
             return Err(PnaPlayError::MultipleTracks);
-        }
-        if track.unique_frames.len() >= 15 {
-            return Err(PnaPlayError::UnsupportedDeferredFrames);
         }
         Ok(&track.unique_frames)
     }

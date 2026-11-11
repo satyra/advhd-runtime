@@ -1733,3 +1733,56 @@ fn real_opening_runs_through_composited_transitions_and_sd_graphics() {
         [0x1fe89, 0x21540, 0x216f4, 0x2308c]
     );
 }
+
+#[test]
+#[ignore = "requires the licensed sample in ADVHD_SAMPLE_DIR"]
+fn real_opening_runs_through_deferred_pna_and_async_composites() {
+    use advhd_probe::{ProbeScope, SceneUpdate};
+    let mut pages = Vec::new();
+    let mut effects = std::collections::BTreeSet::new();
+    let mut se03 = false;
+    assert!(advhd_probe::run_opening_scene_probe_with_lazy_frames(
+        &advhd_probe::OpeningFiles::from_env(),
+        ProbeScope {
+            extended_stop: 0x312a7,
+            retain_history_checkpoints: false,
+            ..ProbeScope::through_composited_transitions()
+        },
+        |_, wait, can_continue, _| {
+            pages.push(wait.next_pc);
+            can_continue
+        },
+        |audio| {
+            if let advhd_probe::AudioEvent::Play(track) = audio {
+                se03 |= track.slot == "se03" && track.archive == "Se.arc";
+            }
+        },
+        |update| {
+            match update {
+                SceneUpdate::Motion {
+                    pc: pc @ 0x2ca72, ..
+                }
+                | SceneUpdate::CapturedTransitionProgress {
+                    pc: pc @ (0x2d536 | 0x2e012),
+                    target: Some(_),
+                    ..
+                }
+                | SceneUpdate::CapturedTransitionProgress {
+                    pc: pc @ (0x30483 | 0x3059d),
+                    ..
+                } => {
+                    effects.insert(pc);
+                }
+                _ => {}
+            }
+            true
+        },
+    ));
+    assert_eq!(pages.len(), 830);
+    assert_eq!(pages.last(), Some(&0x312a7));
+    assert_eq!(
+        effects.into_iter().collect::<Vec<_>>(),
+        [0x2ca72, 0x2d536, 0x2e012, 0x30483, 0x3059d]
+    );
+    assert!(se03);
+}

@@ -202,3 +202,27 @@ fn native_repeat_clock_preserves_boundary_draw_and_completes_once() {
         }
     }
 }
+
+#[test]
+fn blocking_repeat_waits_through_the_exact_end_of_the_first_cycle() {
+    let code = shake_code(1, 0.35, 2);
+    let program = NativeProgram::decode(&code, 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 8);
+    vm.step_scene_shake(TransitionSettings {
+        speed: 0,
+        first_tick_cap: 16,
+    })
+    .unwrap();
+    for (delta, elapsed) in [(16, 16), (334, 350), (1, 1), (348, 349)] {
+        assert!(!vm.advance_scene_shake(delta));
+        assert_eq!(vm.scene_shake().unwrap().elapsed(), elapsed);
+        assert!(!vm.consume_scene_shake_completion());
+        assert_eq!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::WaitingForSceneShake
+        );
+    }
+    assert!(vm.advance_scene_shake(1));
+    assert!(vm.consume_scene_shake_completion());
+    assert!(!vm.consume_scene_shake_completion());
+}

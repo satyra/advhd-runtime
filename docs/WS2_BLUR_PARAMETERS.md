@@ -99,3 +99,6 @@ PP_ColorCombine.fx 和 PP_ColorInverse.fx。前者把当前 RGB 加初始
 场景 RGB 并沿用其 alpha。后者的 ps_2_0 实际计算
 `RGB = alpha − RGB`，保持 alpha，写入 RGBA8 时钳制到有效范围。
 参考渲染使用同一逐 pass 量化队列，单测覆盖先叠加后反相。
+
+
+CO_01 的 0x3D@0x300C3 只有一个 i16 参数 0，原字节 00 00。原 45D9A0 将其加入场景队列，4957E0 送入与图层使用相同的 4DA090 表。索引 0 的 PP_ColorMonochrome.fx 系数见图层调查。参考渲染器复用该滤镜，作用于合成后的场景。

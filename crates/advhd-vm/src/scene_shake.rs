@@ -1,6 +1,6 @@
 use crate::{NativeScriptVm, ScriptStepOutcome, SessionError, StepOutcome, TransitionSettings};
 use advhd_script::native_shake::ShakeParameters;
-/// Type 3 random translation, finite repetitions, no blocking registration.
+/// Type 3 random translation with finite repetitions.
 /// Draw offsets are scoped to one draw; the native layer is reset afterwards.
 #[derive(Clone)]
 pub struct SceneShake {
@@ -135,7 +135,7 @@ impl NativeScriptVm<'_, '_> {
             || p.kind != 3
             || p.repeats < 0
             || !matches!(p.wait_mode, 0 | 2)
-            || (p.wait_mode == 2 && (p.stage != 2 || p.repeats != 0))
+            || (p.wait_mode == 2 && p.stage != 2)
             || p.values[2..] != [0.0, 0.0]
             || !(0.0..2147483648.0).contains(&duration)
         {

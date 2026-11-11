@@ -60,7 +60,7 @@ pub struct ProbeScope {
 impl ProbeScope {
     pub fn through_composited_transitions() -> Self {
         Self {
-            extended_stop: 0x2c886,
+            extended_stop: 0x359d1,
             ..Self::through_layer_mask_sequence()
         }
     }
@@ -438,6 +438,7 @@ pub enum SceneUpdate<'a> {
         pc: usize,
         progress: f32,
         complete: bool,
+        target: Option<&'a dyn Fn() -> Frame>,
     },
     CapturedTransitionStart {
         pc: usize,
@@ -448,6 +449,7 @@ pub enum SceneUpdate<'a> {
         pc: usize,
         progress: f32,
         complete: bool,
+        target: Option<&'a dyn Fn() -> Frame>,
     },
     Tick(u32),
 }
@@ -501,6 +503,22 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     use advhd_script::native_graphics::GraphicsLoadParameters;
     use advhd_vm::*;
     use std::rc::Rc;
+    struct PnaFrame {
+        origin: [i32; 2],
+        encoded: Vec<u8>,
+        decoded: std::cell::OnceCell<Result<advhd_image::DecodedImage, String>>,
+    }
+    impl PnaFrame {
+        fn image(&self) -> Result<&advhd_image::DecodedImage, &str> {
+            self.decoded
+                .get_or_init(|| {
+                    advhd_image::decode_png_rgba8(&self.encoded, Default::default())
+                        .map_err(|error| error.to_string())
+                })
+                .as_ref()
+                .map_err(String::as_str)
+        }
+    }
     #[derive(Clone)]
     enum ImagePayload {
         Standard(Rc<advhd_image::DecodedImage>),
@@ -511,7 +529,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         },
         Pna {
             canvas: (u32, u32),
-            images: Rc<[(i32, i32, advhd_image::DecodedImage)]>,
+            images: Rc<[PnaFrame]>,
             prepared: Vec<i16>,
         },
     }
@@ -539,12 +557,12 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 continue;
             }
             assert_eq!(&g.vectors[1][..2], &[0.0; 2], "3D rotation unsupported");
-            let image = match &g.payload {
+            let (image, origin) = match &g.payload {
                 ImagePayload::Standard(image)
                 | ImagePayload::PnaCharacter {
                     composite: Some(image),
                     ..
-                } => image,
+                } => (image.as_ref(), [0, 0]),
                 ImagePayload::PnaCharacter {
                     composite: None, ..
                 } => continue,
@@ -552,13 +570,26 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     let Some(index) = g.pna.as_ref().unwrap().visible_frame() else {
                         continue;
                     };
-                    let (x, y, image) = &images[usize::try_from(index).unwrap()];
-                    assert_eq!(
-                        (*x, *y, image.width(), image.height()),
-                        (0, 0, canvas.0, canvas.1),
-                        "cropped PNA frame placement is unverified at PC {pc}"
-                    );
-                    image
+                    let selected = &images[usize::try_from(index).unwrap()];
+                    let image = selected
+                        .image()
+                        .unwrap_or_else(|error| panic!("PNA frame {index} at PC {pc}: {error}"));
+                    if selected.origin != [0, 0] || (image.width(), image.height()) != *canvas {
+                        // Native 489A7E reads signed offsets from the image record,
+                        // and 489AA4/489AD7 write them to the child position.
+                        assert_eq!(
+                            [
+                                g.vectors[2][0],
+                                g.vectors[2][1],
+                                camera_x,
+                                camera_y,
+                                g.vectors[1][2]
+                            ],
+                            [1.0, 1.0, 1.0, 1.0, 0.0],
+                            "transformed cropped PNA frame at PC {pc}"
+                        );
+                    }
+                    (image, selected.origin)
                 }
             };
             let mask = g.secondary_mask.as_ref().map(|mask| {
@@ -571,11 +602,17 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 [image.width(), image.height()],
                 image.rgba(),
                 crate::frame::LayerTransform {
-                    position: [g.vectors[0][0], g.vectors[0][1]],
+                    position: [
+                        g.vectors[0][0] + origin[0] as f32,
+                        g.vectors[0][1] + origin[1] as f32,
+                    ],
                     scale: [g.vectors[2][0] * camera_x, g.vectors[2][1] * camera_y],
                     z_degrees: g.vectors[1][2],
                 },
-                g.color,
+                crate::frame::LayerPaint {
+                    color: g.color,
+                    additive: g.kind == GraphicKind::Standard && g.option == 6,
+                },
                 &g.effects,
                 mask,
             );
@@ -826,12 +863,11 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 if record.raw_record()[..4] != [0; 4] {
                     return Err("initial PNA child creation is unimplemented".into());
                 }
-                images.push((
-                    record.x(),
-                    record.y(),
-                    advhd_image::decode_png_rgba8(record.payload(), Default::default())
-                        .map_err(|e| e.to_string())?,
-                ));
+                images.push(PnaFrame {
+                    origin: [record.x(), record.y()],
+                    encoded: record.payload().to_vec(),
+                    decoded: std::cell::OnceCell::new(),
+                });
             }
             Ok(ImagePayload::Pna {
                 canvas: pna.canvas_size(),
@@ -881,6 +917,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             &mut self,
             payload: &mut Self::Payload,
             frames: &[i16],
+            deferred: bool,
         ) -> Result<u32, String> {
             let ImagePayload::Pna {
                 images, prepared, ..
@@ -890,11 +927,11 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             };
             for &index in frames {
                 let index = usize::try_from(index).map_err(|_| "negative PNA frame")?;
-                let (_, _, image) = images
+                let frame = images
                     .get(index)
-                    .ok_or("PNA frame exceeds decoded resources")?;
-                if image.width() == 0 || image.height() == 0 {
-                    return Err("empty decoded PNA image".into());
+                    .ok_or("PNA frame exceeds resource records")?;
+                if !deferred {
+                    frame.image()?;
                 }
             }
             *prepared = frames.to_vec();
@@ -943,13 +980,17 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             // 37 -> 51CC20 and 39 -> 51CF40. Controller state only, no pixels.
             matches!(
                 index,
-                0 | 7 | 15 | 22 | 25 | 28 | 30 | 37 | 38 | 39 | 100..=102
-            )
+                0 | 7 | 15 | 17 | 22 | 25 | 28 | 30 | 36 | 37 | 38 | 39 | 100..=102
+            ) || index == 13
         }
         fn select_transition(&mut self, index: u16, style: u8) -> Result<(), String> {
             if !matches!(
                 (index, style),
-                (0 | 7 | 15 | 22 | 25 | 28 | 30 | 37 | 38 | 39 | 100..=102, 0)
+                (
+                    0 | 7 | 15 | 17 | 22 | 25 | 28 | 30 | 36 | 37 | 38 | 39 | 100..=102,
+                    0
+                ) | (15, 1)
+                    | (13, 2)
             ) {
                 return Err("unverified fixture effect/style".into());
             }
@@ -987,6 +1028,58 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             Ok(())
         }
     }
+    enum AsyncTransitionKind {
+        Captured,
+        Masked,
+    }
+
+    struct AsyncSceneTransition {
+        pc: usize,
+        ticks: u32,
+        kind: AsyncTransitionKind,
+    }
+
+    fn advance_scene_transition(
+        vm: &mut NativeScriptVm<'_, '_>,
+        host: &mut Host<'_>,
+        scene: &SceneState<StandardGraphic<ImagePayload>, ()>,
+        noise: &BTreeMap<Vec<u16>, noise::NoiseEffect>,
+        pending: &mut Option<AsyncSceneTransition>,
+        update: &mut impl FnMut(SceneUpdate<'_>) -> bool,
+    ) -> bool {
+        let complete = vm.advance_transition(16).completion_event;
+        if let Some(transition) = pending.as_mut() {
+            transition.ticks += 1;
+            if transition.ticks % 4 == 0 || complete {
+                let pc = transition.pc;
+                let progress = vm.transition_progress().unwrap_or(1.0);
+                let render = || render_scene(scene, noise, host.face.as_deref(), pc);
+                let event = match transition.kind {
+                    AsyncTransitionKind::Captured => SceneUpdate::CapturedTransitionProgress {
+                        pc,
+                        progress,
+                        complete,
+                        target: Some(&render),
+                    },
+                    AsyncTransitionKind::Masked => SceneUpdate::MaskedProgress {
+                        pc,
+                        progress,
+                        complete,
+                        target: Some(&render),
+                    },
+                };
+                if !update(event) {
+                    return false;
+                }
+            }
+        }
+        if complete {
+            *pending = None;
+            assert!(vm.consume_transition_completion(host, true));
+        }
+        true
+    }
+
     let opening_path = files.opening.clone();
     let graphics_path = files.graphics.clone();
     let calls_path = files.calls.clone();
@@ -1424,6 +1517,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let mut parallel_boundary = false;
     let mut parallel_clock_started = false;
     let mut pacing_scene = false;
+    let mut async_scene_transition = None;
     let mut shake_random_state = 1u32;
     // Includes host scheduling passes as well as WS2 dispatches.
     // The budget covers the fixed opening overhead and grows with the bounded script range.
@@ -1440,8 +1534,15 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 vm.advance_animations(&mut scene, 16, 16, -1);
                 vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                     .unwrap();
-                if vm.advance_transition(16).completion_event {
-                    assert!(vm.consume_transition_completion(&mut host, true));
+                if !advance_scene_transition(
+                    &mut vm,
+                    &mut host,
+                    &scene,
+                    &noise_effects,
+                    &mut async_scene_transition,
+                    &mut update,
+                ) {
+                    return false;
                 }
             }
             parallel_clock_started = true;
@@ -1506,17 +1607,29 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             continue;
         }
         if location.opcode == Some(0x14) && vm.transition_active() {
-            // The static-frame probe settles an in-flight nonblocking
-            // transition before handing the page to the presenter.
-            let mut settled = false;
+            // Finish the transition before presenting the still dialogue frame.
             for _ in 0..1000 {
-                if vm.advance_transition(16).completion_event {
-                    assert!(vm.consume_transition_completion(&mut host, true));
-                    settled = true;
+                if async_scene_transition.is_some() && !update(SceneUpdate::Tick(16)) {
+                    return false;
+                }
+                if !advance_scene_transition(
+                    &mut vm,
+                    &mut host,
+                    &scene,
+                    &noise_effects,
+                    &mut async_scene_transition,
+                    &mut update,
+                ) {
+                    return false;
+                }
+                if !vm.transition_active() {
                     break;
                 }
             }
-            assert!(settled, "nonblocking transition exceeded frame budget");
+            assert!(
+                !vm.transition_active(),
+                "nonblocking transition exceeded frame budget"
+            );
         }
         if location.opcode == Some(0x14) {
             let mut text_host = MessageHost {
@@ -1649,8 +1762,15 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     vm.advance_animations(&mut scene, 16, 16, -1);
                     vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                         .unwrap();
-                    if vm.advance_transition(16).completion_event {
-                        assert!(vm.consume_transition_completion(&mut host, true));
+                    if !advance_scene_transition(
+                        &mut vm,
+                        &mut host,
+                        &scene,
+                        &noise_effects,
+                        &mut async_scene_transition,
+                        &mut update,
+                    ) {
+                        return false;
                     }
                     let finished = vm.advance_scene_shake(16);
                     if pacing_scene && (tick % 4 == 0 || finished) {
@@ -1777,6 +1897,14 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 let track = graphic.pna.as_ref().unwrap().track(&animation).unwrap();
                 let frame = track.current_frame().unwrap();
                 if selected.last() != Some(&frame) {
+                    let ImagePayload::Pna { images, .. } = &graphic.payload else {
+                        unreachable!("PNA playback requires frame records")
+                    };
+                    images[usize::try_from(frame).unwrap()]
+                        .image()
+                        .unwrap_or_else(|error| {
+                            panic!("PNA frame {frame} at {location:?}: {error}")
+                        });
                     selected.push(frame);
                     if pacing_scene {
                         let render = || {
@@ -1897,7 +2025,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 .associated_name
                 .is_empty()));
             let audio = audio.as_mut().unwrap();
-            vm.step_sound(audio).unwrap();
+            vm.step_sound(audio)
+                .unwrap_or_else(|error| panic!("sound at {location:?}: {error:?}"));
             for event in audio.playback.drain(..) {
                 on_audio(event);
             }
@@ -1966,7 +2095,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         return false;
                     }
                     let count = vm.advance_animations(&mut scene, 16, 16, -1);
-                    if pacing_scene && (tick % 4 == 3 || count != 0) {
+                    if pacing_scene
+                        && async_scene_transition.is_none()
+                        && (tick % 4 == 3 || count != 0)
+                    {
                         let render = || {
                             render_scene(&scene, &noise_effects, host.face.as_deref(), location.pc)
                         };
@@ -1977,8 +2109,15 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                             return false;
                         }
                     }
-                    if vm.advance_transition(16).completion_event {
-                        assert!(vm.consume_transition_completion(&mut host, true));
+                    if !advance_scene_transition(
+                        &mut vm,
+                        &mut host,
+                        &scene,
+                        &noise_effects,
+                        &mut async_scene_transition,
+                        &mut update,
+                    ) {
+                        return false;
                     }
                     assert_eq!(
                         vm.step(|_| None).unwrap(),
@@ -2025,25 +2164,59 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             .unwrap();
             let zoom = transition_parameters.effective_index() == 15;
             let captured_effect = match transition_parameters.effective_index() {
+                13 => Some(CapturedTransition::HorizontalSlide),
+                17 => Some(CapturedTransition::ZoomOutCapture),
                 25 => Some(CapturedTransition::Mosaic),
                 28 => Some(CapturedTransition::RadialBlur),
                 30 => Some(CapturedTransition::RotationTrail),
+                36 => Some(CapturedTransition::VerticalCrop),
                 _ => None,
             };
             if zoom || captured_effect.is_some() {
                 assert!(
                     pacing_scene
                         && !vm.parallel_active()
-                        && transition_parameters.mode == 2
+                        && (transition_parameters.mode == 2
+                            || (transition_parameters.mode == 0
+                                && matches!(
+                                    captured_effect,
+                                    Some(
+                                        CapturedTransition::RadialBlur
+                                            | CapturedTransition::VerticalCrop
+                                    )
+                                )))
                         && transition_parameters.secondary == 0.0
-                        && transition_parameters.style == 0,
+                        && (transition_parameters.style == 0
+                            || (zoom && transition_parameters.style == 1)
+                            || (matches!(
+                                captured_effect,
+                                Some(CapturedTransition::HorizontalSlide)
+                            ) && transition_parameters.style == 2)),
                     "unverified composed transition at {location:?}: {transition_parameters:?}"
                 );
             }
+            let occupied = vm.transition_progress().is_some();
             let result = vm.step_transition(&mut host, settings).unwrap();
+            if occupied
+                && !vm.parallel_active()
+                && transition_parameters.primary != 0.0
+                && transition_parameters.mode == 0
+                && matches!(
+                    result,
+                    ScriptStepOutcome::TransitionDispatched {
+                        started: false,
+                        batch_end: true,
+                        ..
+                    }
+                )
+            {
+                // 4990A0 leaves the existing clock running. The new async
+                // request neither replaces its presentation nor adds a wait.
+                executed.push(0x65);
+                continue;
+            }
             let masked_effect = if pacing_scene
                 && !vm.parallel_active()
-                && transition_parameters.mode != 0
                 && matches!(
                     result,
                     ScriptStepOutcome::TransitionDispatched { started: true, .. }
@@ -2160,6 +2333,18 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     ))
                 );
                 assert!(!vm.consume_transition_completion(&mut host, true));
+                let kind = if captured_effect.is_some() {
+                    Some(AsyncTransitionKind::Captured)
+                } else if masked_effect.is_some() {
+                    Some(AsyncTransitionKind::Masked)
+                } else {
+                    None
+                };
+                async_scene_transition = kind.map(|kind| AsyncSceneTransition {
+                    pc: location.pc,
+                    ticks: 0,
+                    kind,
+                });
                 executed.push(0x65);
                 continue;
             }
@@ -2180,6 +2365,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         pc: location.pc,
                         progress: vm.transition_progress().unwrap_or(1.0),
                         complete: tick.completion_event,
+                        target: None,
                     })
                 {
                     return false;
@@ -2190,6 +2376,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         pc: location.pc,
                         progress: vm.transition_progress().unwrap_or(1.0),
                         complete: tick.completion_event,
+                        target: None,
                     })
                 {
                     return false;
@@ -2270,8 +2457,15 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         let finished = vm.advance_animations(&mut scene, 16, 16, -1);
                         vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                             .unwrap();
-                        if vm.advance_transition(16).completion_event {
-                            assert!(vm.consume_transition_completion(&mut host, true));
+                        if !advance_scene_transition(
+                            &mut vm,
+                            &mut host,
+                            &scene,
+                            &noise_effects,
+                            &mut async_scene_transition,
+                            &mut update,
+                        ) {
+                            return false;
                         }
                         let timer_ready = vm.advance_timers(16) != 0;
                         if pacing_scene
@@ -2378,7 +2572,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
     }
-    if matches!(extended_stop, 0x13c57 | 0x214d3 | 0x269b8 | 0x2c886) {
+    if matches!(
+        extended_stop,
+        0x13c57 | 0x214d3 | 0x269b8 | 0x2c886 | 0x2d6f7 | 0x2fd3d | 0x312a7 | 0x359d1
+    ) {
         assert_eq!(vm.location().pc, extended_stop);
         assert_eq!(text_state.history.records().len(), 250);
         return true;
@@ -2988,9 +3185,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         };
         assert_eq!(*canvas, (1280, 720));
         assert_eq!(images.len(), 4);
-        assert!(images
-            .iter()
-            .all(|(_, _, p)| (p.width(), p.height()) == (1280, 720)));
+        assert!(images.iter().all(|p| {
+            let image = p.image().unwrap();
+            (image.width(), image.height()) == (1280, 720)
+        }));
         let track = layer
             .payload
             .pna
@@ -3165,20 +3363,20 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
     }
     fn resolve_archive(&mut self, slot: &[u16], _: &[u16]) -> Result<Vec<u16>, String> {
         let slot = String::from_utf16(slot).map_err(|e| e.to_string())?;
-        let path = match slot.as_str() {
-            "bgm01" => &self.archive,
-            "se01" | "se02" => self.se_archive.as_ref().ok_or("Se route not provided")?,
-            name if name.to_ascii_lowercase().contains("char") => {
-                return Ok("Voice.arc".encode_utf16().collect());
-            }
-            _ => return Err("fixture has no Lua route for this slot".into()),
+        let slot = slot.to_ascii_lowercase();
+        // getSoundArcFileName in the sample's ArcFileName.lua.
+        let archive = if slot.contains("char") {
+            "Voice.arc"
+        } else if slot.contains("bgv") {
+            "Se.arc"
+        } else if slot.contains("bgm") {
+            "Bgm.arc"
+        } else if slot.contains("systemvoice") || slot.contains("configvoice") {
+            "SysVoice.arc"
+        } else {
+            "Se.arc"
         };
-        Ok(path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .encode_utf16()
-            .collect())
+        Ok(archive.encode_utf16().collect())
     }
     fn update_volume(&mut self, _: &[u16], volume: i32, level: i16) -> Result<(), String> {
         if volume != 1000 || level != 10 {

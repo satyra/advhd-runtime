@@ -168,7 +168,14 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
                             pc,
                             progress,
                             complete,
+                            target,
                         } => {
+                            if let Some(render) = target {
+                                masked_transition
+                                    .as_mut()
+                                    .expect("masked transition started")
+                                    .2 = render();
+                            }
                             let frame = if complete {
                                 masked_transition
                                     .take()
@@ -199,7 +206,14 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
                             pc,
                             progress,
                             complete,
+                            target,
                         } => {
+                            if let Some(render) = target {
+                                captured_transition
+                                    .as_mut()
+                                    .expect("captured transition started")
+                                    .2 = render();
+                            }
                             let frame = if complete {
                                 captured_transition
                                     .take()

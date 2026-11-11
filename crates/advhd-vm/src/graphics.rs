@@ -131,6 +131,7 @@ pub enum GraphicsStepError<E> {
     InvalidLayerMask { pc: usize },
     UnsupportedLayerMask { pc: usize, slot: u8 },
     MissingLayerMaskTarget { pc: usize, name: Vec<u16> },
+    UnsupportedLayerDrawOption { pc: usize, value_bits: u32 },
     UnsupportedLayerEffect { pc: usize, id: i16 },
     UnsupportedSceneEffect { pc: usize, id: i16 },
     UnsupportedCharacterParts { pc: usize, mode: u8, visible: u8 },
@@ -172,6 +173,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             } else {
                 let id = i16::from_le_bytes(instruction.operands.try_into().unwrap());
                 let effect = match id {
+                    0 => LayerEffect::Monochrome,
                     1 => LayerEffect::Inverse,
                     2 => LayerEffect::BlurHorizontal,
                     3 => LayerEffect::BlurVertical,
@@ -622,6 +624,16 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 0..=2 => layer.payload.vectors[usize::from(property)].copy_from_slice(&values[..3]),
                 6 => layer.payload.color = values,
                 10 => layer.payload.secondary_mask_offset = [values[0], values[1]],
+                11 => {
+                    let option = values[0].trunc();
+                    if !matches!(option, 0.0 | 1.0 | 6.0) {
+                        return Err(GraphicsStepError::UnsupportedLayerDrawOption {
+                            pc: from,
+                            value_bits: values[0].to_bits(),
+                        });
+                    }
+                    layer.payload.option = option as u8;
+                }
                 _ => {
                     return Err(GraphicsStepError::Session(
                         SessionError::UnsupportedLayerProperty { pc: from, property },

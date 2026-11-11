@@ -14,6 +14,9 @@ pub enum CapturedTransition {
     Mosaic,
     RadialBlur,
     RotationTrail,
+    VerticalCrop,
+    HorizontalSlide,
+    ZoomOutCapture,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -27,6 +30,11 @@ pub(crate) struct LayerTransform {
     pub position: [f32; 2],
     pub scale: [f32; 2],
     pub z_degrees: f32,
+}
+
+pub(crate) struct LayerPaint {
+    pub color: [f32; 4],
+    pub additive: bool,
 }
 
 impl Frame {
@@ -79,7 +87,73 @@ impl Frame {
             CapturedTransition::Mosaic => self.mosaic_transition(next, progress),
             CapturedTransition::RadialBlur => self.radial_blur_transition(next, progress),
             CapturedTransition::RotationTrail => self.rotation_trail_transition(next, progress),
+            CapturedTransition::VerticalCrop => self.vertical_crop_transition(next, progress),
+            CapturedTransition::HorizontalSlide => self.horizontal_slide_transition(next, progress),
+            CapturedTransition::ZoomOutCapture => {
+                let capture = self.zoomed(1.0 + 9.0 * progress);
+                let mut frame = next.clone();
+                for (pixel, old) in frame.argb.iter_mut().zip(capture.argb) {
+                    *pixel = pack_rgb(blend_rgb(unpack_rgb(old), unpack_rgb(*pixel), progress));
+                }
+                frame
+            }
         }
+    }
+
+    /// Effect 13 first draws the capture unshifted, then slides the capture
+    /// and current target through the same seam with the same opacity.
+    fn horizontal_slide_transition(&self, next: &Self, progress: f32) -> Self {
+        let mut frame = self.clone();
+        let width = self.width as usize;
+        let seam = progress * self.width as f32;
+        for (y, row) in frame.argb.chunks_exact_mut(width).enumerate() {
+            for (x, pixel) in row.iter_mut().enumerate() {
+                let sx = x as f32 - seam;
+                let (source, sx) = if sx + 0.5 < 0.0 {
+                    (next, sx + self.width as f32)
+                } else {
+                    (self, sx)
+                };
+                *pixel = pack_rgb(blend_rgb(
+                    unpack_rgb(*pixel),
+                    source.bilinear_rgb(sx, y as f32),
+                    progress,
+                ));
+            }
+        }
+        frame
+    }
+
+    /// Effect 36 draws a full-screen quad with a changing vertical UV range.
+    fn vertical_crop_transition(&self, next: &Self, progress: f32) -> Self {
+        let q = progress * 2.0;
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let (source, top, bottom) = if q <= 1.0 {
+            (self, 0.0, (f64::from(1.0 - q) * half_pi).sin() as f32)
+        } else {
+            (
+                next,
+                (1.0 + (f64::from(2.0 - q) * half_pi - half_pi).sin()) as f32,
+                1.0,
+            )
+        };
+        let mut frame = Self::black(self.width, self.height);
+        let width = self.width as usize;
+        let height = self.height as f32;
+        for (y, row) in frame.argb.chunks_exact_mut(width).enumerate() {
+            let sample = top * height + (y as f32 + 0.5) * (bottom - top) - 0.5;
+            let sample = sample.clamp(0.0, height - 1.0);
+            let first = sample as usize * width;
+            let second = (sample as usize + 1).min(self.height as usize - 1) * width;
+            for (x, pixel) in row.iter_mut().enumerate() {
+                *pixel = pack_rgb(blend_rgb(
+                    unpack_rgb(source.argb[first + x]),
+                    unpack_rgb(source.argb[second + x]),
+                    sample.fract(),
+                ));
+            }
+        }
+        frame
     }
 
     /// Effect 25 blends the captured old scene before applying bltBasic P12.
@@ -187,7 +261,10 @@ impl Frame {
                     scale: [1.0; 2],
                     z_degrees: angle as f32,
                 },
-                [1.0, 1.0, 1.0, progress],
+                LayerPaint {
+                    color: [1.0, 1.0, 1.0, progress],
+                    additive: false,
+                },
                 &[],
                 None,
             );
@@ -331,7 +408,10 @@ impl Frame {
                 scale,
                 z_degrees: 0.0,
             },
-            color,
+            LayerPaint {
+                color,
+                additive: false,
+            },
             effects,
             None,
         );
@@ -342,10 +422,11 @@ impl Frame {
         size: [u32; 2],
         rgba: &[u8],
         transform: LayerTransform,
-        color: [f32; 4],
+        paint: LayerPaint,
         effects: &[advhd_vm::LayerEffect],
         mask: Option<(&advhd_image::DecodedImage, [f32; 2])>,
     ) {
+        let LayerPaint { color, additive } = paint;
         let LayerTransform {
             position,
             scale,
@@ -370,6 +451,11 @@ impl Frame {
             mask.is_none() || !postprocess,
             "mask with postprocessing is unverified"
         );
+        assert!(
+            !additive || (!postprocess && mask.is_none()),
+            "additive draw with a mask or postprocessing is unverified"
+        );
+
         let mask = mask.map(|(image, offset)| {
             let mask_width = image.width() as f32;
             let mask_height = image.height() as f32;
@@ -448,9 +534,10 @@ impl Frame {
                 let old = *dst as u32;
                 let mut result = 0xff000000;
                 for (channel, shift) in [(0, 16), (1, 8), (2, 0)] {
+                    let dst = (old >> shift) & 255;
+                    let dst_weight = if additive { 255 } else { 255 - a };
                     let mixed =
-                        (u32::from(sample[channel]) * a + ((old >> shift) & 255) * (255 - a) + 127)
-                            / 255;
+                        ((u32::from(sample[channel]) * a + dst * dst_weight + 127) / 255).min(255);
                     result |= mixed << shift;
                 }
                 *dst = result as i32;
@@ -650,7 +737,10 @@ mod tests {
                 scale: [1.0; 2],
                 z_degrees: 0.0,
             },
-            [1.0; 4],
+            LayerPaint {
+                color: [1.0; 4],
+                additive: false,
+            },
             &[],
             Some((&mask, [0.0; 2])),
         );
@@ -677,6 +767,55 @@ mod tests {
     }
 
     #[test]
+    fn original_pass_six_adds_source_color_weighted_by_its_alpha() {
+        let mut frame = Frame::black(1, 1);
+        frame.argb[0] = i32::from_be_bytes([255, 50, 60, 70]);
+        frame.standard_transformed(
+            [1, 1],
+            &[200, 100, 50, 128],
+            LayerTransform {
+                position: [0.0; 2],
+                scale: [1.0; 2],
+                z_degrees: 0.0,
+            },
+            LayerPaint {
+                color: [1.0; 4],
+                additive: true,
+            },
+            &[],
+            None,
+        );
+        assert_eq!(frame.argb, [i32::from_be_bytes([255, 150, 110, 95])]);
+    }
+
+    #[test]
+    fn vertical_crop_switches_from_old_top_to_new_bottom_after_midpoint() {
+        let mut old = Frame::black(1, 3);
+        old.argb = vec![
+            0xff102030_u32 as i32,
+            0xff203040_u32 as i32,
+            0xff304050_u32 as i32,
+        ];
+        let mut next = Frame::black(1, 3);
+        next.argb = vec![
+            0xff405060_u32 as i32,
+            0xff506070_u32 as i32,
+            0xff607080_u32 as i32,
+        ];
+        let effect = super::CapturedTransition::VerticalCrop;
+        assert_eq!(old.compose_transition(&next, effect, 0.0).argb, old.argb);
+        assert_eq!(
+            old.compose_transition(&next, effect, 0.5).argb,
+            [old.argb[0]; 3]
+        );
+        assert_eq!(
+            old.compose_transition(&next, effect, 0.51).argb,
+            [next.argb[2]; 3]
+        );
+        assert_eq!(old.compose_transition(&next, effect, 1.0).argb, next.argb);
+    }
+
+    #[test]
     fn transition_zoom_scales_the_composited_canvas_about_its_center() {
         let mut source = Frame::black(4, 1);
         source.argb = vec![1, 2, 3, 4];
@@ -698,7 +837,10 @@ mod tests {
                 scale: [1.0; 2],
                 z_degrees: 90.0,
             },
-            [1.0; 4],
+            LayerPaint {
+                color: [1.0; 4],
+                additive: false,
+            },
             &[],
             None,
         );
