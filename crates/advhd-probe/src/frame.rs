@@ -765,6 +765,15 @@ impl Frame {
                 LayerEffect::BloomHorizontal => (BlurDirection::Horizontal, true),
                 LayerEffect::BlurVertical => (BlurDirection::Vertical, false),
                 LayerEffect::BloomVertical => (BlurDirection::Vertical, true),
+                LayerEffect::BloomSquare => {
+                    crate::blur::bloom_square_rgba8(
+                        &source,
+                        &mut destination,
+                        [self.width, self.height],
+                    );
+                    std::mem::swap(&mut source, &mut destination);
+                    continue;
+                }
                 LayerEffect::ColorCombine => {
                     // The scene sampler is bound to the initial layer target.
                     // Only the source sampler advances through the pass queue.

@@ -33,6 +33,7 @@ pub enum LayerEffect {
     BlurVertical,
     BloomHorizontal,
     BloomVertical,
+    BloomSquare,
     ColorCombine,
 }
 
@@ -643,6 +644,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     3 => LayerEffect::BlurVertical,
                     4 => LayerEffect::BloomHorizontal,
                     5 => LayerEffect::BloomVertical,
+                    19 => LayerEffect::BloomSquare,
                     11 => LayerEffect::ColorCombine,
                     _ => return Err(GraphicsStepError::UnsupportedLayerEffect { pc, id }),
                 };

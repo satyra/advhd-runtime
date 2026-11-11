@@ -55,6 +55,35 @@ pub(crate) fn bloom_pass_rgba8(
     filter_pass_rgba8(source, output, size, direction, &TAPS, 1.5);
 }
 
+/// PP_ColorBloomS, a clamped 25-sample kernel spaced three pixels apart.
+pub(crate) fn bloom_square_rgba8(source: &[u8], output: &mut [u8], size: [u32; 2]) {
+    const OFFSETS: [isize; 5] = [-6, -3, 0, 3, 6];
+    const WEIGHTS: [[u32; 5]; 5] = [
+        [1, 2, 3, 2, 1],
+        [2, 4, 5, 4, 2],
+        [3, 5, 6, 5, 3],
+        [2, 4, 5, 4, 2],
+        [1, 2, 3, 2, 1],
+    ];
+    let [width, height] = size.map(|value| value as usize);
+    for (index, pixel) in output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (index % width, index / width);
+        let mut sums = [0u32; 4];
+        for (dy, weights) in OFFSETS.into_iter().zip(WEIGHTS) {
+            let row = y.saturating_add_signed(dy).min(height - 1) * width;
+            for (dx, weight) in OFFSETS.into_iter().zip(weights) {
+                let column = x.saturating_add_signed(dx).min(width - 1);
+                for (sum, &channel) in sums.iter_mut().zip(&source[(row + column) * 4..][..4]) {
+                    *sum += u32::from(channel) * weight;
+                }
+            }
+        }
+        for (channel, sum) in pixel.iter_mut().zip(sums) {
+            *channel = (sum as f32 * (3.5 / 74.0)).round() as u8;
+        }
+    }
+}
+
 fn filter_pass_rgba8(
     source: &[u8],
     output: &mut [u8],
@@ -95,6 +124,19 @@ fn filter_pass_rgba8(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn square_bloom_matches_original_impulse_samples() {
+        let mut source = [0; 13 * 9 * 4];
+        let mut output = source;
+        let center = (4 * 13 + 6) * 4;
+        source[center..center + 4].copy_from_slice(&[255, 128, 64, 255]);
+        bloom_square_rgba8(&source, &mut output, [13, 9]);
+        let row = &output[4 * 13 * 4..];
+        assert_eq!(&row[..4], &[36, 18, 9, 36]);
+        assert_eq!(&row[12..16], &[60, 30, 15, 60]);
+        assert_eq!(&row[24..32], &[72, 36, 18, 72, 0, 0, 0, 0]);
+    }
 
     #[test]
     fn impulse_edge_and_varying_rgba_match_original_d3d_passes() {
