@@ -167,7 +167,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             return self.step(|_| None).map_err(TextError::Session);
         }
         let pc = self.control.pc;
-        if self.location().opcode != Some(0x14) {
+        if !matches!(self.location().opcode, Some(0x14 | 0x17)) {
             return Err(TextError::NotText { pc });
         }
         let index = self
@@ -176,6 +176,13 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             .index(pc)
             .map_err(|e| TextError::Session(SessionError::Control(e)))?;
         let i = self.control.program.instructions[index];
+        if i.opcode == 0x17 {
+            state.history = UnvoicedTextHistory::default();
+            state.current = None;
+            self.speaker_name.clear();
+            self.control.pc = i.next_pc;
+            return Ok(ScriptStepOutcome::TextHistoryCleared);
+        }
         let p = TextParameters::parse(i.operands).expect("validated 14 layout");
         let archive_only = p.flag == 0xff;
         if (p.flag != 0 && !archive_only)

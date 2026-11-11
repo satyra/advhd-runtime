@@ -77,12 +77,14 @@ class MainActivity : Activity() {
     private val restoredSounds = mutableMapOf<String, String>()
     private val saves by lazy { getSharedPreferences("opening_checkpoint_v1", MODE_PRIVATE) }
 
-    private fun sampleIdentity(pc: Int, script: String = "CO_01"): String =
+    private fun sampleIdentity(pc: Int, script: String = "CO_01", missingRouteArchive: Boolean = false): String =
         (listOf("AdvHD.cmv", "Chip1.arc", "Chip2.arc", "Chip3.arc", "Chip4.arc",
             "Chip7.arc", "Rio.arc", "Bgm.arc", "Se.arc") +
             (if (pc >= 9435) listOf("Voice.arc") else emptyList()) +
             (if (pc >= 19090 || script != "CO_01") listOf("Chip5.arc") else emptyList()) +
-            (if (script != "CO_01") listOf("Voice.arc", "Chip6.arc", "Chip9.arc", "OP.cmv") else emptyList())).joinToString(":") {
+            (if (script != "CO_01") listOf("Voice.arc", "Chip6.arc", "Chip9.arc", "OP.cmv") else emptyList()) +
+            (if (script == "ANNA_1_11") listOf("ED_01.cmv") else emptyList())).joinToString(":") {
+            if (missingRouteArchive && it == "Chip6.arc") return@joinToString "0@0"
             val file = File(gameRoot, it)
             "${file.length()}@${file.lastModified()}"
         }
@@ -215,7 +217,10 @@ class MainActivity : Activity() {
         if (dataActionsDisabled) return
         val pc = checkpointPc(slot) ?: return
         val script = saves.getString(checkpointKey(slot, "script"), "CO_01") ?: "CO_01"
-        if (saves.getString(checkpointKey(slot, "sample"), null) != sampleIdentity(pc, script)) {
+        val savedSample = saves.getString(checkpointKey(slot, "sample"), null)
+        val beforeRouteArchive = script.startsWith("CO_") || script in setOf("ANNA_1_01", "ANNA_1_02", "ANNA_1_03")
+        val matchesAddedRouteArchive = beforeRouteArchive && savedSample == sampleIdentity(pc, script, missingRouteArchive = true)
+        if (savedSample != sampleIdentity(pc, script) && !matchesAddedRouteArchive) {
             status.text = "游戏资源与存档记录不匹配"
             return
         }
@@ -556,6 +561,10 @@ class MainActivity : Activity() {
                         "F" -> stopAudio(event)
                         "S" -> android.util.Log.i("AdvHDText", "Native span preserved, presentation pending: " + event.substringAfter('\t'))
                         "H" -> dialogueHistory.add(event.substringAfter('\t'))
+                        "I" -> {
+                            dialogueHistory.clear()
+                            currentSpeaker = ""
+                        }
                         "J" -> subtitle.text = ""
                         "K" -> showStoryChoices(event)
                         "C" -> capturedFrame = nativeBitmap(nativeTakeFrame())
@@ -563,7 +572,7 @@ class MainActivity : Activity() {
                             val pc = event.substringAfter('\t')
                             val pixels = applyNativeFrame()
                             android.util.Log.d("AdvHDFrame", "motion pc=$pc pixels=$pixels")
-                            status.text = "演出 · PC $pc"
+                            if (waitId == null) status.text = "演出 · PC $pc"
                         }
                         "V" -> {
                             val fields = event.split('\t')
@@ -593,7 +602,7 @@ class MainActivity : Activity() {
                                 return
                             }
                             restorePc = null
-                            if (target != null) speaker.text = currentSpeaker
+                            if (speaker.text.toString() != currentSpeaker) speaker.text = currentSpeaker
                             val pendingSounds = restoredSounds.values.toList()
                             restoredSounds.clear()
                             pendingSounds.forEach { playAudio(it) }

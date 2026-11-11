@@ -479,6 +479,7 @@ pub enum SceneUpdate<'a> {
         last: &'a mut Option<Frame>,
     },
     ClearDialogue,
+    ClearTextHistory,
     Tick(u32),
 }
 
@@ -685,6 +686,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         selected_effect: Option<(u16, u8)>,
         special_resets: usize,
         next_archive: Option<PathBuf>,
+        anna_archive: PathBuf,
+        patch_graphics_archive: PathBuf,
         sd_archive: PathBuf,
         background_archive: PathBuf,
         character_archive: PathBuf,
@@ -699,6 +702,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 Some(&self.background_archive),
                 Some(&self.character_archive),
                 Some(&self.sd_archive),
+                Some(&self.anna_archive),
+                Some(&self.patch_graphics_archive),
                 self.next_archive.as_ref(),
             ]
             .into_iter()
@@ -748,6 +753,18 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 // Original getGraphicsArcFileName routes ev_s to Chip9.arc.
                 self.sd_archive
                     .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .collect()
+            } else if let Some(path) = match p.resource_name.get(..4) {
+                Some(prefix) if prefix.eq_ignore_ascii_case(b"ev_a") => Some(&self.anna_archive),
+                Some(prefix) if prefix.eq_ignore_ascii_case(b"cut_") => {
+                    Some(&self.patch_graphics_archive)
+                }
+                _ => None,
+            } {
+                path.file_name()
                     .unwrap()
                     .to_string_lossy()
                     .encode_utf16()
@@ -1043,7 +1060,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         | 100..=102,
                     0
                 ) | (15, 1)
-                    | (13 | 17, 2)
+                    | (13 | 17 | 22, 2)
             ) {
                 return Err("unverified fixture effect/style".into());
             }
@@ -1312,6 +1329,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             None
         },
         sd_archive: graphics_path.with_file_name("Chip9.arc"),
+        anna_archive: graphics_path.with_file_name("Chip6.arc"),
+        patch_graphics_archive: files.opening.clone(),
         mask_archive: graphics_path.with_file_name("Chip1.arc"),
         face_archive: graphics_path.with_file_name("Chip5.arc"),
         face: None,
@@ -1561,9 +1580,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     .line_id
             })
             .max()
-            .unwrap()
-            .checked_add(1)
-            .unwrap()
+            .map_or(0, |line| line.checked_add(1).unwrap())
     };
     text_state.read_lines.insert(
         script_units.clone(),
@@ -1618,6 +1635,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let mut transferred_texts = 0;
     let mut async_scene_transition = None;
     let mut shake_random_state = 1u32;
+    fn next_shake_random(state: &mut u32) -> u32 {
+        *state = state.wrapping_mul(214013).wrapping_add(2531011);
+        (*state >> 16) & 0x7fff
+    }
     // Includes host scheduling passes as well as WS2 dispatches.
     // The budget covers the fixed opening overhead and grows with the bounded script range.
     let execution_budget = 4000
@@ -1660,6 +1681,33 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 } else if !vm.parallel_active() {
                     if !update(SceneUpdate::Tick(16)) {
                         return false;
+                    }
+                    if vm
+                        .scene_shake()
+                        .is_some_and(|s| s.uses_frame_effect() && s.active())
+                    {
+                        let finished = vm.advance_scene_shake(16);
+                        let shake = vm.scene_shake().unwrap();
+                        if finished || shake.elapsed().is_multiple_of(64) {
+                            let transform = shake.draw_frame(2, [1280, 720], || {
+                                next_shake_random(&mut shake_random_state)
+                            });
+                            let render = || {
+                                let frame = render_scene(
+                                    &scene,
+                                    &noise_effects,
+                                    host.face.as_deref(),
+                                    wait.from,
+                                );
+                                frame.shake(transform)
+                            };
+                            if !update(SceneUpdate::Motion {
+                                pc: wait.from,
+                                render: &render,
+                            }) {
+                                return false;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1862,7 +1910,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 "nonblocking transition exceeded frame budget"
             );
         }
-        if location.opcode == Some(0x14) {
+        if matches!(location.opcode, Some(0x14 | 0x17)) {
             let mut text_host = MessageHost {
                 retain_history_checkpoints,
                 script: &script_identity,
@@ -1876,6 +1924,13 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             let result = vm
                 .step_text(&mut text_state, &mut text_host, &script_units)
                 .unwrap_or_else(|error| panic!("text at {location:?}: {error:?}"));
+            if result == ScriptStepOutcome::TextHistoryCleared {
+                if !update(SceneUpdate::ClearTextHistory) {
+                    return false;
+                }
+                executed.push(0x17);
+                continue;
+            }
             if result == ScriptStepOutcome::EmptyTextPageCompleted {
                 for event in audio.as_mut().unwrap().playback.drain(..) {
                     on_audio(event);
@@ -1905,11 +1960,23 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             } else {
                 wait.next_pc < extended_stop
             };
-            let parallel_wait = can_continue && vm.parallel_active();
+            let shake = pacing_scene
+                .then(|| vm.scene_shake())
+                .flatten()
+                .filter(|s| s.uses_frame_effect() && s.active());
+            let parallel_wait = can_continue && (vm.parallel_active() || shake.is_some());
             if parallel_wait && !update(SceneUpdate::ParallelTextVisible { id: wait.id }) {
                 return false;
             }
-            let render = || render_scene(&scene, &noise_effects, host.face.as_deref(), wait.from);
+            let transform = shake.and_then(|s| {
+                s.draw_frame(2, [1280, 720], || {
+                    next_shake_random(&mut shake_random_state)
+                })
+            });
+            let render = || {
+                let frame = render_scene(&scene, &noise_effects, host.face.as_deref(), wait.from);
+                frame.shake(transform)
+            };
             let advance = present(
                 text_state.current.as_ref().unwrap(),
                 wait,
@@ -1922,7 +1989,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 }
                 if parallel_wait {
                     parallel_text_wait = Some(wait);
-                    parallel_boundary = true;
+                    parallel_boundary = vm.parallel_active();
                 } else {
                     queued_input = Some(wait);
                 }
@@ -2032,12 +2099,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     }
                     let finished = vm.advance_scene_shake(16);
                     if pacing_scene && (tick % 4 == 0 || finished) {
-                        let offset = vm.scene_shake().unwrap().draw_offset(2, || {
-                            shake_random_state = shake_random_state
-                                .wrapping_mul(214013)
-                                .wrapping_add(2531011);
-                            (shake_random_state >> 16) & 0x7fff
-                        });
+                        let transform =
+                            vm.scene_shake().unwrap().draw_frame(2, [1280, 720], || {
+                                next_shake_random(&mut shake_random_state)
+                            });
                         let render = || {
                             let frame = render_scene(
                                 &scene,
@@ -2045,10 +2110,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                                 host.face.as_deref(),
                                 location.pc,
                             );
-                            match offset {
-                                Some(offset) => frame.shifted(offset),
-                                None => frame,
-                            }
+                            frame.shake(transform)
                         };
                         if !update(SceneUpdate::Motion {
                             pc: location.pc,
@@ -2517,6 +2579,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 14 => Some(CapturedTransition::ReverseHorizontalSlide),
                 16 => Some(CapturedTransition::ZoomInTarget),
                 17 => Some(CapturedTransition::ZoomOutCapture),
+                22 if transition_parameters.style == 2 => Some(CapturedTransition::AdditiveFlash),
                 23 => Some(CapturedTransition::TileReveal),
                 24 => Some(CapturedTransition::RadialShatter),
                 25 => Some(CapturedTransition::Mosaic),
@@ -2544,6 +2607,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                                             | CapturedTransition::HorizontalCrop
                                             | CapturedTransition::ReverseRotationTrail
                                             | CapturedTransition::ZoomOutCapture
+                                            | CapturedTransition::TileReveal
+                                            | CapturedTransition::AdditiveFlash
                                     )
                                 )))
                         && transition_parameters.secondary == 0.0
@@ -2554,13 +2619,18 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                                 Some(
                                     CapturedTransition::HorizontalSlide
                                         | CapturedTransition::ZoomOutCapture
+                                        | CapturedTransition::AdditiveFlash
                                 )
                             ) && transition_parameters.style == 2)),
                     "unverified composed transition at {location:?}: {transition_parameters:?}"
                 );
             }
             let occupied = vm.transition_progress().is_some();
-            let result = vm.step_transition(&mut host, settings).unwrap();
+            let result = vm
+                .step_transition(&mut host, settings)
+                .unwrap_or_else(|error| {
+                    panic!("transition at {location:?}, {transition_parameters:?}: {error:?}")
+                });
             if occupied
                 && !vm.parallel_active()
                 && transition_parameters.primary != 0.0

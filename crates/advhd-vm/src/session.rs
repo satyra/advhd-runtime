@@ -253,6 +253,7 @@ pub enum ScriptStepOutcome {
     TextDispatched(crate::TextWait),
     TextArchived,
     EmptyTextPageCompleted,
+    TextHistoryCleared,
     WaitingForText(crate::TextWait),
     WaitingForAnimation,
     WaitingForSceneShake,

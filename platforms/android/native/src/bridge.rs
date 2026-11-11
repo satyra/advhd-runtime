@@ -82,7 +82,7 @@ fn start(
         let has_movie = Path::new(&root).join("OP.cmv").is_file();
         let scope = advhd_probe::ProbeScope {
             retain_history_checkpoints: false,
-            transferred_text_limit: has_movie.then_some(4016),
+            transferred_text_limit: has_movie.then_some(5327),
             extended_stop: if has_movie { 0x35b36 } else { 0x359d1 },
             ..advhd_probe::ProbeScope::through_composited_transitions()
         };
@@ -168,6 +168,7 @@ fn start(
                                 | advhd_probe::SceneUpdate::ShortcutRestrictions { .. }
                                 | advhd_probe::SceneUpdate::ParallelTextVisible { .. }
                                 | advhd_probe::SceneUpdate::PollParallelText { .. }
+                                | advhd_probe::SceneUpdate::ClearTextHistory
                         )
                     {
                         return true;
@@ -374,6 +375,9 @@ fn start(
                         }
                         advhd_probe::SceneUpdate::ClearDialogue => {
                             events.send(("J".into(), None)).is_ok()
+                        }
+                        advhd_probe::SceneUpdate::ClearTextHistory => {
+                            events.send(("I".into(), None)).is_ok()
                         }
                         advhd_probe::SceneUpdate::Tick(delta) => {
                             wait_scene_tick(&input, &foreground, &deferred_advance, delta)

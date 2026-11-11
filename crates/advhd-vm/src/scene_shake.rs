@@ -1,18 +1,26 @@
 use crate::{NativeScriptVm, ScriptStepOutcome, SessionError, StepOutcome, TransitionSettings};
 use advhd_script::native_shake::ShakeParameters;
-/// Type 3 random translation with finite repetitions.
+/// Random translation with optional coverage scaling.
 /// Draw offsets are scoped to one draw; the native layer is reset afterwards.
 #[derive(Clone)]
 pub struct SceneShake {
     stage: u8,
     amplitude: [f32; 2],
+    kind: u8,
     duration: u32,
     first_tick_cap: Option<u32>,
     elapsed: u32,
-    remaining_repeats: u32,
+    remaining_repeats: i32,
     active: bool,
     waiting: bool,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SceneShakeFrame {
+    Transform { offset: [f32; 2], scale: [f32; 2] },
+    RadialBlur { extent: f32 },
+}
+
 impl SceneShake {
     pub fn new(
         stage: u8,
@@ -20,7 +28,7 @@ impl SceneShake {
         duration: u32,
         first_tick_cap: u32,
     ) -> Result<Self, ShakeValueError> {
-        Self::with_repeats(stage, amplitude, duration, first_tick_cap, 0)
+        Self::with_repeats(stage, amplitude, duration, first_tick_cap, 0, 3)
     }
 
     fn with_repeats(
@@ -28,7 +36,8 @@ impl SceneShake {
         amplitude: [f32; 2],
         duration: u32,
         first_tick_cap: u32,
-        remaining_repeats: u32,
+        remaining_repeats: i32,
+        kind: u8,
     ) -> Result<Self, ShakeValueError> {
         if amplitude.iter().any(|v| !(0.0..2147483648.0).contains(v)) {
             return Err(ShakeValueError);
@@ -36,6 +45,7 @@ impl SceneShake {
         Ok(Self {
             stage,
             amplitude,
+            kind,
             duration: duration.max(1),
             first_tick_cap: Some(first_tick_cap),
             elapsed: 0,
@@ -64,13 +74,15 @@ impl SceneShake {
         }
 
         self.elapsed = self.elapsed.wrapping_add(delta);
-        if self.remaining_repeats > 0 {
+        if self.remaining_repeats != 0 {
             // 428830 wraps strictly past the endpoint. The entire update
             // wraps even if this delta exhausts the remaining repetitions.
             if self.elapsed > self.duration {
                 let wraps = (self.elapsed - 1) / self.duration;
                 self.elapsed -= wraps * self.duration;
-                self.remaining_repeats = self.remaining_repeats.saturating_sub(wraps);
+                if self.remaining_repeats > 0 {
+                    self.remaining_repeats -= wraps.min(self.remaining_repeats as u32) as i32;
+                }
             }
             return false;
         }
@@ -81,7 +93,60 @@ impl SceneShake {
     }
     /// The adapter supplies its random source. Native uses CRT rand at draw time;
     /// deterministic test samples are not claims of matching a live random seed.
-    pub fn draw_offset(&self, stage: u8, mut random: impl FnMut() -> u32) -> Option<[f32; 2]> {
+    pub fn draw_offset(&self, stage: u8, random: impl FnMut() -> u32) -> Option<[f32; 2]> {
+        if self.kind == 2 {
+            return None;
+        }
+        self.random_offset(stage, random).map(|offset| {
+            if self.kind == 4 {
+                offset.map(|v| v.min(0.0))
+            } else {
+                offset
+            }
+        })
+    }
+
+    pub fn uses_frame_effect(&self) -> bool {
+        self.kind != 3
+    }
+
+    pub fn draw_frame(
+        &self,
+        stage: u8,
+        extent: [u32; 2],
+        random: impl FnMut() -> u32,
+    ) -> Option<SceneShakeFrame> {
+        if !self.active || stage != self.stage {
+            return None;
+        }
+        if self.kind == 2 {
+            let p = (f64::from(self.elapsed) / f64::from(self.duration)) as f32;
+            let phase = (p * 2.0).min(2.0 - p * 2.0);
+            let wave = ((f64::from(phase) * std::f64::consts::PI - std::f64::consts::FRAC_PI_2)
+                .sin()
+                + 1.0)
+                * 0.5;
+            let [min, max] = self.amplitude;
+            let extent = min + (f64::from(max - min) * wave) as f32;
+            return Some(SceneShakeFrame::RadialBlur { extent });
+        }
+        let offset = self.random_offset(stage, random)?;
+        if self.kind == 4 {
+            let [width, height] = extent.map(|v| v as f32);
+            let [x, y] = offset;
+            Some(SceneShakeFrame::Transform {
+                offset: [x.min(0.0), y.min(0.0)],
+                scale: [(width + x.abs()) / width, (height + y.abs()) / height],
+            })
+        } else {
+            Some(SceneShakeFrame::Transform {
+                offset,
+                scale: [1.0; 2],
+            })
+        }
+    }
+
+    fn random_offset(&self, stage: u8, mut random: impl FnMut() -> u32) -> Option<[f32; 2]> {
         if !self.active() || stage != self.stage {
             return None;
         }
@@ -146,9 +211,11 @@ impl NativeScriptVm<'_, '_> {
         }
         let p = ShakeParameters::parse(i.operands).expect("validated 67 layout");
         let duration = p.seconds * 1000.0;
+        let zoom = p.kind == 4 && p.stage == 2 && p.repeats == 0;
+        let radial_blur = p.kind == 2 && p.stage == 2 && p.repeats == -1 && p.wait_mode == 0;
         if settings.speed != 0
-            || p.kind != 3
-            || p.repeats < 0
+            || (p.kind != 3 && !zoom && !radial_blur)
+            || (p.repeats < 0 && !radial_blur)
             || !matches!(p.wait_mode, 0 | 2)
             || (p.wait_mode == 2 && p.stage != 2)
             || p.values[2..] != [0.0, 0.0]
@@ -161,7 +228,8 @@ impl NativeScriptVm<'_, '_> {
             [p.values[0], p.values[1]],
             duration as u32,
             settings.first_tick_cap,
-            p.repeats as u32,
+            i32::from(p.repeats),
+            p.kind,
         )
         .map_err(|_| ShakeError::UnsupportedParameters { pc })?;
         shake.waiting = p.wait_mode == 2;

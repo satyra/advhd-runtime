@@ -147,6 +147,31 @@ fn text_checkpoint_precedes_archival_and_all_dispatch_stays_waiting() {
 }
 
 #[test]
+fn clearing_history_keeps_the_read_line_bit() {
+    let mut bytes = body(b"One%K%P", 0);
+    bytes.push(0x17);
+    let program = NativeProgram::decode(&bytes, 8).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![false], 0).unwrap(), 4);
+    let mut text = TextState::default();
+    text.read_lines.insert(vec![83], ReadLines::new(1));
+    let mut host = Host::default();
+    vm.step_text(&mut text, &mut host, &[83]).unwrap();
+    vm.advance_text(vm.pending_text().unwrap(), &mut host)
+        .unwrap();
+    vm.step(|_| None).unwrap();
+    assert_eq!(text.history.records().len(), 1);
+    assert_eq!(
+        vm.step_text(&mut text, &mut host, &[83]).unwrap(),
+        ScriptStepOutcome::TextHistoryCleared
+    );
+    assert!(text.current.is_none());
+    assert!(text.history.records().is_empty());
+    assert!(text.history.previous().is_none());
+    assert!(text.read_lines[&vec![83]].was_read(0).unwrap());
+    assert_eq!(vm.control().flags(), &[true]);
+}
+
+#[test]
 fn empty_page_completes_without_user_input_or_history_entry() {
     let bytes = body(b"%P", 0);
     let program = NativeProgram::decode(&bytes, 8).unwrap();

@@ -11,6 +11,70 @@ fn shake_code(repeats: i16, duration: f32, mode: u8) -> Vec<u8> {
 }
 
 #[test]
+fn repeating_radial_blur_uses_native_extent_and_stops_after_current_cycle() {
+    let mut code = vec![0x67, 2, 2, 0xff, 0xff];
+    for f in [0.06f32, 0.1, 0.15, 0.0, 0.0] {
+        code.extend(f.to_le_bytes());
+    }
+    code.extend([0, 0x68, 0]);
+    let program = NativeProgram::decode(&code, 2).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 8);
+    let settings = TransitionSettings {
+        speed: 0,
+        first_tick_cap: 16,
+    };
+    vm.step_scene_shake(settings).unwrap();
+    for (delta, elapsed, extent) in [
+        (0, 0, 0.1),
+        (15, 15, 0.125),
+        (15, 30, 0.15),
+        (15, 45, 0.125),
+        (15, 60, 0.1),
+        (1, 1, 0.10013695),
+        (119, 60, 0.1),
+    ] {
+        assert!(!vm.advance_scene_shake(delta));
+        let shake = vm.scene_shake().unwrap();
+        assert_eq!(shake.elapsed(), elapsed);
+        assert_eq!(
+            shake.draw_frame(2, [1280, 720], || panic!("radial blur consumed RNG")),
+            Some(SceneShakeFrame::RadialBlur { extent })
+        );
+    }
+    vm.step_scene_shake(settings).unwrap();
+    assert!(vm.advance_scene_shake(1));
+    assert!(!vm.scene_shake().unwrap().active());
+}
+
+#[test]
+fn type_four_scales_from_raw_displacement_and_clamps_positive_translation() {
+    let mut code = shake_code(0, 0.35, 0);
+    code[1] = 4;
+    code[9..13].copy_from_slice(&50.0f32.to_le_bytes());
+    code[13..17].copy_from_slice(&50.0f32.to_le_bytes());
+    let program = NativeProgram::decode(&code, 1).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 8);
+    vm.step_scene_shake(TransitionSettings {
+        speed: 0,
+        first_tick_cap: 16,
+    })
+    .unwrap();
+    let shake = vm.scene_shake().unwrap();
+    for (random, offset, scale) in [
+        ([0, 0], [-25.0, -25.0], [1.019_531_3, 1.0347222]),
+        ([49, 49], [0.0, 0.0], [1.01875, 1.0333333]),
+        ([20, 31], [-5.0, 0.0], [1.003_906_3, 1.0083333]),
+    ] {
+        let mut random = random.into_iter();
+        assert_eq!(
+            shake.draw_frame(2, [1280, 720], || random.next().unwrap()),
+            Some(SceneShakeFrame::Transform { offset, scale })
+        );
+    }
+    assert!(!vm.has_pending_shake_wait());
+}
+
+#[test]
 fn stop_shake_distinguishes_finishing_current_cycle_from_stopping_immediately() {
     for operand in [0, 1, 255] {
         let mut code = shake_code(3, 0.3, 0);

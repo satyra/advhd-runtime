@@ -26,6 +26,7 @@ pub enum CapturedTransition {
     ReverseStaggeredVerticalWipe,
     RolledWave,
     TileReveal,
+    AdditiveFlash,
     RadialShatter,
     ZoomOutCapture,
     ZoomInTarget,
@@ -117,6 +118,34 @@ impl Frame {
         frame
     }
 
+    pub(crate) fn shake(self, effect: Option<advhd_vm::SceneShakeFrame>) -> Self {
+        use advhd_vm::SceneShakeFrame;
+        match effect {
+            Some(SceneShakeFrame::Transform { offset, scale }) => {
+                self.shake_transform(offset, scale)
+            }
+            Some(SceneShakeFrame::RadialBlur { extent }) => {
+                self.radial_blur_blend(&self, 1.0, extent)
+            }
+            None => self,
+        }
+    }
+
+    fn shake_transform(&self, offset: [f32; 2], scale: [f32; 2]) -> Self {
+        if scale == [1.0; 2] {
+            return self.shifted(offset);
+        }
+        let mut frame = Self::black(self.width, self.height);
+        for (y, row) in frame.argb.chunks_exact_mut(self.width as usize).enumerate() {
+            let sy = (y as f32 + 0.5 - offset[1]) / scale[1] - 0.5;
+            for (x, pixel) in row.iter_mut().enumerate() {
+                let sx = (x as f32 + 0.5 - offset[0]) / scale[0] - 0.5;
+                *pixel = pack_rgb(self.bilinear_rgb(sx, sy));
+            }
+        }
+        frame
+    }
+
     pub fn compose_transition(
         &self,
         next: &Self,
@@ -156,6 +185,7 @@ impl Frame {
             }
             CapturedTransition::RolledWave => self.rolled_wave_transition(next, progress),
             CapturedTransition::TileReveal => self.tile_reveal(next, progress),
+            CapturedTransition::AdditiveFlash => self.additive_flash(next, progress),
             CapturedTransition::RadialShatter => self.radial_shatter(next, progress),
             CapturedTransition::ZoomOutCapture => {
                 let capture = self.zoomed(1.0 + 9.0 * progress);
@@ -174,6 +204,21 @@ impl Frame {
                 frame
             }
         }
+    }
+
+    fn additive_flash(&self, next: &Self, progress: f32) -> Self {
+        let (base, overlay, alpha) = if progress < 0.5 {
+            (self, next, progress * 2.0)
+        } else {
+            (next, self, 2.0 - progress * 2.0)
+        };
+        let mut frame = base.clone();
+        for (pixel, &added) in frame.argb.iter_mut().zip(&overlay.argb) {
+            let rgb = unpack_rgb(*pixel);
+            let add = unpack_rgb(added);
+            *pixel = pack_rgb(std::array::from_fn(|i| rgb[i] + add[i] * alpha));
+        }
+        frame
     }
 
     fn radial_shatter(&self, next: &Self, progress: f32) -> Self {
@@ -528,10 +573,14 @@ impl Frame {
         if progress == 0.0 {
             return self.clone();
         }
+        self.radial_blur_blend(next, progress, 1.0 - progress)
+    }
+
+    fn radial_blur_blend(&self, next: &Self, progress: f32, extent: f32) -> Self {
         let width = self.width as usize;
         let cx = (self.width as f32 - 1.0) * 0.5;
         let cy = (self.height as f32 - 1.0) * 0.5;
-        let scales = std::array::from_fn::<_, 15, _>(|i| 1.0 + (1.0 - progress) * i as f32 / 14.0);
+        let scales = std::array::from_fn::<_, 15, _>(|i| 1.0 + extent * i as f32 / 14.0);
         let mut frame = self.clone();
         for (y, row) in frame.argb.chunks_exact_mut(width).enumerate() {
             let ys = scales.map(|scale| cy + (y as f32 - cy) * scale);
@@ -1182,6 +1231,27 @@ mod tests {
         assert_eq!(&reversed.argb[735..738], &[9, 5, 5]);
         assert_eq!(&reversed.argb[751..754], &[9, 5, 9]);
         assert_eq!(&reversed.argb[768..], &[9; 512]);
+    }
+
+    #[test]
+    fn additive_flash_switches_base_at_the_midpoint_and_clamps_rgb() {
+        let mut old = Frame::black(1, 1);
+        old.argb[0] = 0xffc82814u32.cast_signed();
+        let mut next = Frame::black(1, 1);
+        next.argb[0] = 0xff648c50u32.cast_signed();
+        let effect = super::CapturedTransition::AdditiveFlash;
+        for (progress, expected) in [
+            (0.0, 0xffc82814u32),
+            (0.25, 0xfffa6e3c),
+            (0.5, 0xffffb464),
+            (0.75, 0xffc8a05a),
+            (1.0, 0xff648c50),
+        ] {
+            assert_eq!(
+                old.compose_transition(&next, effect, progress).argb,
+                [expected.cast_signed()]
+            );
+        }
     }
 
     #[test]

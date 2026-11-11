@@ -503,4 +503,4 @@ mod audio_stop;
 pub use audio_stop::{AudioStop, AudioStopError, AudioStopHost};
 
 mod scene_shake;
-pub use scene_shake::{SceneShake, ShakeError, ShakeValueError};
+pub use scene_shake::{SceneShake, SceneShakeFrame, ShakeError, ShakeValueError};
