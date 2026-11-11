@@ -123,27 +123,29 @@ pub fn run_opening_scene_probe(
     scope: ProbeScope,
     present: impl FnMut(&advhd_vm::TextSubmission, advhd_vm::TextWait, bool, Frame) -> bool,
 ) -> bool {
-    run_opening_scene_probe_with_bgm(files, scope, present, |_| {})
+    run_opening_scene_probe_with_audio(files, scope, present, |_| {})
 }
 
 #[derive(Clone)]
-pub struct BgmPlayback {
+pub struct AudioPlayback {
+    pub slot: String,
+    pub archive: &'static str,
     pub offset: u64,
     pub length: u64,
     pub looping: bool,
 }
 
 #[derive(Clone)]
-pub enum BgmEvent {
-    Play(BgmPlayback),
-    Stop { fade_ticks: u32 },
+pub enum AudioEvent {
+    Play(AudioPlayback),
+    Stop { slot: String, fade_ticks: u32 },
 }
 
-pub fn run_opening_scene_probe_with_bgm(
+pub fn run_opening_scene_probe_with_audio(
     files: &OpeningFiles,
     scope: ProbeScope,
     mut present: impl FnMut(&advhd_vm::TextSubmission, advhd_vm::TextWait, bool, Frame) -> bool,
-    mut on_bgm: impl FnMut(BgmEvent),
+    mut on_audio: impl FnMut(AudioEvent),
 ) -> bool {
     let ProbeScope {
         include_transition,
@@ -665,7 +667,7 @@ pub fn run_opening_scene_probe_with_bgm(
     let mut audio = include_bgm.then(|| OpeningAudioFixture {
         archive: files.bgm.clone().expect("configured Bgm archive"),
         voice: None,
-        playback: None,
+        playback: Vec::new(),
         se_archive: include_sound.then(|| files.se.clone().expect("configured Se archive")),
         sounds: BTreeMap::new(),
         voice_key: "char".encode_utf16().collect(),
@@ -1010,8 +1012,8 @@ pub fn run_opening_scene_probe_with_bgm(
                 },
             )
             .unwrap();
-            if let Some(event) = audio.playback.take() {
-                on_bgm(event);
+            for event in audio.playback.drain(..) {
+                on_audio(event);
             }
             executed.push(opcode);
             continue;
@@ -1170,15 +1172,19 @@ pub fn run_opening_scene_probe_with_bgm(
                 .unwrap()
                 .associated_name
                 .is_empty()));
-            vm.step_sound(audio.as_mut().unwrap()).unwrap();
+            let audio = audio.as_mut().unwrap();
+            vm.step_sound(audio).unwrap();
+            for event in audio.playback.drain(..) {
+                on_audio(event);
+            }
             executed.push(0x28);
             continue;
         }
         if include_bgm && location.opcode == Some(0x1e) {
             let audio = audio.as_mut().unwrap();
             vm.step_bgm(audio).unwrap();
-            if let Some(playback) = audio.playback.take() {
-                on_bgm(playback);
+            for playback in audio.playback.drain(..) {
+                on_audio(playback);
             }
             executed.push(0x1e);
             continue;
@@ -2034,7 +2040,7 @@ fn read_streamed_resource(path: &Path, name: &str) -> io::Result<(Vec<u8>, u64)>
 // externally evaluated original Lua; this is not a production Lua adapter.
 #[derive(Clone)]
 struct OpeningAudioFixture {
-    playback: Option<BgmEvent>,
+    playback: Vec<AudioEvent>,
     archive: PathBuf,
     voice: Option<(Vec<u16>, Vec<u16>, advhd_audio::PcmVoice)>,
     se_archive: Option<PathBuf>,
@@ -2128,7 +2134,9 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
         let voice =
             advhd_audio::PcmVoice::new(clip, p.control_i16).map_err(|e| format!("{e:?}"))?;
         self.voice = Some((slot.to_vec(), resource.to_vec(), voice));
-        self.playback = Some(BgmEvent::Play(BgmPlayback {
+        self.playback.push(AudioEvent::Play(AudioPlayback {
+            slot: "bgm01".into(),
+            archive: "Bgm.arc",
             offset,
             length: bytes.len() as u64,
             looping: true,
@@ -2168,6 +2176,7 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
     ) -> Result<(), String> {
         if p.configuration_volume != 100
             || p.level != 10
+            || p.repeats != 0
             || p.first_nonzero
             || p.first_ticks != 0
             || p.second_ticks != 0
@@ -2189,10 +2198,11 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
             return Err("sound archive identity mismatch".into());
         }
         let name = String::from_utf16(resource).map_err(|e| e.to_string())?;
-        let bytes = streamed_resource_payload(path, &name).map_err(|e| e.to_string())?;
+        let (bytes, offset) = read_streamed_resource(path, &name).map_err(|e| e.to_string())?;
         let clip = advhd_audio::PcmClip::decode_vorbis(&bytes, 44_100 * 60 * 10)
             .map_err(|e| format!("{e:?}"))?;
         let voice = advhd_audio::PcmVoice::new(clip, p.repeats).map_err(|e| format!("{e:?}"))?;
+        let slot_name = String::from_utf16(slot).map_err(|e| e.to_string())?;
         self.sounds.insert(
             slot.to_vec(),
             FixtureSound {
@@ -2202,6 +2212,13 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
                 associated_value: 0.0,
             },
         );
+        self.playback.push(AudioEvent::Play(AudioPlayback {
+            slot: slot_name,
+            archive: "Se.arc",
+            offset,
+            length: bytes.len() as u64,
+            looping: false,
+        }));
         Ok(())
     }
 }
@@ -2218,10 +2235,19 @@ impl advhd_vm::AudioStopHost for OpeningAudioFixture {
             let (_, _, voice) = self.voice.take().unwrap();
             self.detached_bgm.push((voice, fade));
             if ticks != 0 {
-                self.playback = Some(BgmEvent::Stop { fade_ticks: ticks });
+                self.playback.push(AudioEvent::Stop {
+                    slot: "bgm01".into(),
+                    fade_ticks: ticks,
+                });
             }
         } else if let Some(sound) = self.sounds.remove(slot) {
             self.detached_sounds.push((sound, fade));
+            if ticks != 0 {
+                self.playback.push(AudioEvent::Stop {
+                    slot: String::from_utf16(slot).expect("ASCII fixture slot"),
+                    fade_ticks: ticks,
+                });
+            }
         }
         Ok(())
     }
@@ -2243,11 +2269,25 @@ impl advhd_vm::AudioStopHost for OpeningAudioFixture {
                 return Err("BGM pattern fade is not implemented by this fixture".into());
             }
             self.voice = None;
-            self.playback = Some(BgmEvent::Stop { fade_ticks: 0 });
+            self.playback.push(AudioEvent::Stop {
+                slot: "bgm01".into(),
+                fade_ticks: 0,
+            });
         }
         let names: Vec<_> = self.sounds.keys().filter(|n| matches(n)).cloned().collect();
         for name in names {
             let sound = self.sounds.remove(&name).unwrap();
+            let ticks = match request {
+                advhd_vm::AudioStop::Immediate => Some(0),
+                advhd_vm::AudioStop::Fade { ticks: 0 } => None,
+                advhd_vm::AudioStop::Fade { ticks } => Some(ticks),
+            };
+            if let Some(fade_ticks) = ticks {
+                self.playback.push(AudioEvent::Stop {
+                    slot: String::from_utf16(&name).expect("ASCII fixture slot"),
+                    fade_ticks,
+                });
+            }
             if let advhd_vm::AudioStop::Fade { ticks } = request {
                 // Explicit relative tick origin and unity-volume CPU fixture.
                 // No device acknowledgement or completed fade is invented.

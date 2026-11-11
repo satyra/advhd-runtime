@@ -1,7 +1,7 @@
 # AdvHD Runtime
 
 当前进展（round48）：AdvHD 独立 Android 模拟器已通过十五次点击，推进至第十六句 PC8334。
-Android 开场已接入脚本驱动的 BGM 播放。逐帧转场、设备音效与语音、完整存档和后续剧情仍待接入。
+Android 开场已接入脚本驱动的 BGM 和音效。逐帧转场、具名语音、完整存档和后续剧情仍待接入。
 见[Android入口](platforms/android/README.md)及[十三句基线证据](docs/compatibility/otohime-ws2-round46.md)。
 
 

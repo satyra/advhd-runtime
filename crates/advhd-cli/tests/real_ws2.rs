@@ -1096,16 +1096,26 @@ fn real_opening_sixteen_pages_with_scene() {
 #[test]
 #[ignore = "requires legally supplied original game archives"]
 fn real_opening_normal_mode_fades_bgm_after_page_sixteen() {
-    use advhd_probe::BgmEvent;
+    use advhd_probe::AudioEvent;
     let mut events = Vec::new();
-    assert!(advhd_probe::run_opening_scene_probe_with_bgm(
+    assert!(advhd_probe::run_opening_scene_probe_with_audio(
         &advhd_probe::OpeningFiles::from_env(),
         advhd_probe::ProbeScope::through_opening_bgm_stop(),
         |_, _, can_continue, _| can_continue,
-        |event| events.push(event),
+        |event| match &event {
+            AudioEvent::Play(track) if track.slot == "bgm01" => events.push(event),
+            AudioEvent::Stop { slot, .. } if slot == "bgm01" => events.push(event),
+            _ => {}
+        },
     ));
     assert!(matches!(
         events.as_slice(),
-        [BgmEvent::Play(_), BgmEvent::Stop { fade_ticks: 500 }]
+        [
+            AudioEvent::Play(_),
+            AudioEvent::Stop {
+                fade_ticks: 500,
+                ..
+            }
+        ]
     ));
 }

@@ -53,7 +53,7 @@ class MainActivity : Activity() {
     private fun startOpening(target: Int? = null) {
         handler.removeCallbacks(poll)
         nativeStop()
-        releaseMusic()
+        releaseAudio()
         running = false
         waitId = null
         currentPc = null
@@ -69,48 +69,66 @@ class MainActivity : Activity() {
     }
     private var running = false
     private lateinit var gameRoot: File
-    private var music: MediaPlayer? = null
-    private var musicReady = false
-    private var musicFade: ValueAnimator? = null
-    private var foreground = false
-
-    private fun releaseMusic() {
-        val fade = musicFade
-        musicFade = null
-        fade?.cancel()
-        music?.release()
-        music = null
-        musicReady = false
+    private class AudioVoice(val player: MediaPlayer) {
+        var ready = false
+        var fade: ValueAnimator? = null
     }
 
-    private fun playMusic(event: String) {
+    private val audioSlots = mutableMapOf<String, AudioVoice>()
+    private val audioVoices = mutableSetOf<AudioVoice>()
+    private var foreground = false
+
+    private fun releaseVoice(voice: AudioVoice) {
+        val fade = voice.fade
+        voice.fade = null
+        fade?.cancel()
+        audioSlots.values.remove(voice)
+        audioVoices.remove(voice)
+        voice.player.release()
+    }
+
+    private fun releaseAudio() {
+        audioVoices.toList().forEach(::releaseVoice)
+    }
+
+    private fun playAudio(event: String) {
         val fields = event.split('\t')
-        releaseMusic()
+        val slot = fields[1]
+        val archive = fields[2]
+        val music = archive == "Bgm.arc"
+        if (!music && restorePc != null) return
+        audioSlots[slot]?.let(::releaseVoice)
         val player = MediaPlayer()
-        music = player
+        val voice = AudioVoice(player)
+        audioSlots[slot] = voice
+        audioVoices.add(voice)
         player.setAudioAttributes(AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_GAME)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .setContentType(if (music) AudioAttributes.CONTENT_TYPE_MUSIC else AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build())
-        FileInputStream(File(gameRoot, "Bgm.arc")).use {
-            player.setDataSource(it.fd, fields[1].toLong(), fields[2].toLong())
+        FileInputStream(File(gameRoot, archive)).use {
+            player.setDataSource(it.fd, fields[3].toLong(), fields[4].toLong())
         }
-        player.isLooping = fields[3].toBooleanStrict()
+        player.isLooping = fields[5].toBooleanStrict()
         player.setOnPreparedListener {
-            musicReady = true
+            voice.ready = true
             if (foreground) it.start()
         }
+        player.setOnCompletionListener { releaseVoice(voice) }
         player.setOnErrorListener { _, what, extra ->
-            releaseMusic()
-            status.text = "BGM 播放失败（$what/$extra）"
+            releaseVoice(voice)
+            status.text = "音频播放失败（$what/$extra）"
             true
         }
         player.prepareAsync()
     }
-    private fun stopMusic(fadeMillis: Long) {
-        val player = music ?: return
+
+    private fun stopAudio(event: String) {
+        val fields = event.split('\t')
+        val voice = audioSlots.remove(fields[1]) ?: return
+        val fadeMillis = fields[2].toLong()
         if (fadeMillis == 0L) {
-            releaseMusic()
+            releaseVoice(voice)
             return
         }
         val fade = ValueAnimator.ofFloat(1f, 0f).apply {
@@ -118,18 +136,18 @@ class MainActivity : Activity() {
             interpolator = LinearInterpolator()
             addUpdateListener {
                 val gain = it.animatedValue as Float
-                player.setVolume(gain, gain)
+                voice.player.setVolume(gain, gain)
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
-                    if (musicFade === animation) {
-                        musicFade = null
-                        releaseMusic()
+                    if (voice.fade === animation) {
+                        voice.fade = null
+                        releaseVoice(voice)
                     }
                 }
             })
         }
-        musicFade = fade
+        voice.fade = fade
         fade.start()
         if (!foreground) fade.pause()
     }
@@ -141,8 +159,8 @@ class MainActivity : Activity() {
                 val event = nativePoll()
                 if (event.isNotEmpty()) {
                     when (event.substringBefore('\t')) {
-                        "B" -> playMusic(event)
-                        "F" -> stopMusic(event.substringAfter('\t').toLong())
+                        "A" -> playAudio(event)
+                        "F" -> stopAudio(event)
                         "T" -> {
                             val fields = event.split('\t', limit = 5)
                             val pc = fields[2].toInt()
@@ -166,7 +184,7 @@ class MainActivity : Activity() {
                             saveButton.isEnabled = true
                         }
                         "D", "E" -> {
-                            if (event.startsWith("E")) releaseMusic()
+                            if (event.startsWith("E")) releaseAudio()
                             status.text = event.substringAfter('\t')
                             running = false
                             waitId = null
@@ -181,7 +199,7 @@ class MainActivity : Activity() {
                 running = false
                 waitId = null
                 subtitle.isClickable = false
-                releaseMusic()
+                releaseAudio()
                 nativeStop()
             }
             if (running) handler.postDelayed(this, 50)
@@ -280,19 +298,23 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         foreground = true
-        if (musicReady) music?.start()
-        musicFade?.resume()
+        for (voice in audioVoices.toList()) {
+            if (voice.ready) voice.player.start()
+            voice.fade?.resume()
+        }
     }
 
     override fun onPause() {
         foreground = false
-        musicFade?.pause()
-        if (musicReady) music?.pause()
+        for (voice in audioVoices) {
+            voice.fade?.pause()
+            if (voice.ready) voice.player.pause()
+        }
         super.onPause()
     }
 
     override fun onDestroy() {
-        releaseMusic()
+        releaseAudio()
         running = false
         handler.removeCallbacks(poll)
         nativeStop()

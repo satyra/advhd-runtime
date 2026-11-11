@@ -51,7 +51,7 @@ fn start(root: String) -> Result<(), String> {
         // Assertions belong to the shared regression probe. Catch only at this
         // development worker boundary, and expose failures to the UI explicitly.
         let result = std::panic::catch_unwind(|| {
-            advhd_probe::run_opening_scene_probe_with_bgm(
+            advhd_probe::run_opening_scene_probe_with_audio(
                 &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
                 advhd_probe::ProbeScope::through_opening_bgm_stop(),
                 |text, wait, can_continue, frame| {
@@ -78,10 +78,13 @@ fn start(root: String) -> Result<(), String> {
                 },
                 |bgm| {
                     let event = match bgm {
-                        advhd_probe::BgmEvent::Play(track) => {
-                            format!("B\t{}\t{}\t{}", track.offset, track.length, track.looping)
+                        advhd_probe::AudioEvent::Play(track) => format!(
+                            "A\t{}\t{}\t{}\t{}\t{}",
+                            track.slot, track.archive, track.offset, track.length, track.looping
+                        ),
+                        advhd_probe::AudioEvent::Stop { slot, fade_ticks } => {
+                            format!("F\t{slot}\t{fade_ticks}")
                         }
-                        advhd_probe::BgmEvent::Stop { fade_ticks } => format!("F\t{fade_ticks}"),
                     };
                     let _ = events.send((event, None));
                 },
