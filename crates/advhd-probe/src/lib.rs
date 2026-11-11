@@ -57,6 +57,34 @@ pub struct ProbeScope {
     pub extended_stop: usize,
 }
 impl ProbeScope {
+    pub fn through_white_flash() -> Self {
+        Self {
+            extended_stop: 23883,
+            ..Self::through_tilted_character()
+        }
+    }
+
+    pub fn through_tilted_character() -> Self {
+        Self {
+            extended_stop: 23146,
+            ..Self::through_face_scene()
+        }
+    }
+
+    pub fn through_face_scene() -> Self {
+        Self {
+            extended_stop: 20494,
+            ..Self::through_character_scene()
+        }
+    }
+
+    pub fn through_character_scene() -> Self {
+        Self {
+            extended_stop: 18965,
+            ..Self::through_courtyard()
+        }
+    }
+
     pub fn through_courtyard() -> Self {
         Self {
             extended_stop: 17619,
@@ -1897,6 +1925,38 @@ pub fn run_opening_scene_probe_with_updates(
             ))) => break,
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
+    }
+    if extended_stop == 23883 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert_eq!(text_state.history.records().len(), 84);
+        return true;
+    }
+    if extended_stop == 23146 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert_eq!(text_state.history.records().len(), 82);
+        return true;
+    }
+    if extended_stop == 20494 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert_eq!(text_state.history.records().len(), 69);
+        assert!(text_state
+            .history
+            .records()
+            .back()
+            .unwrap()
+            .checkpoint
+            .as_ref()
+            .unwrap()
+            .face
+            .is_some());
+        assert!(host.face.is_some());
+        return true;
+    }
+    if extended_stop == 18965 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert_eq!(text_state.history.records().len(), 59);
+        assert!(executed.contains(&0x39));
+        return true;
     }
     if extended_stop == 17619 {
         assert_eq!(vm.location().pc, extended_stop);

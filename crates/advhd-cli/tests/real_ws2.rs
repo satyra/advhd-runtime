@@ -1344,3 +1344,100 @@ fn real_opening_continues_through_courtyard() {
     assert_eq!(pages.len(), 54);
     assert_eq!(pages.last(), Some(&17619));
 }
+
+#[test]
+#[ignore = "requires legally supplied original game archives including Voice.arc"]
+fn real_opening_renders_character_parts_after_courtyard() {
+    let mut pages = Vec::new();
+    assert!(advhd_probe::run_opening_probe(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::through_character_scene(),
+        |_, wait, can_continue| {
+            pages.push(wait.next_pc);
+            can_continue
+        },
+    ));
+    assert_eq!(&pages[54..], &[18676, 18729, 18912, 18965]);
+}
+
+#[test]
+#[ignore = "requires legally supplied original archives including Chip5.arc and Voice.arc"]
+fn real_opening_continues_through_face_scene() {
+    let mut pages = Vec::new();
+    assert!(advhd_probe::run_opening_probe(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::through_face_scene(),
+        |_, wait, can_continue| {
+            pages.push(wait.next_pc);
+            can_continue
+        },
+    ));
+    assert_eq!(
+        &pages[58..],
+        &[19090, 19586, 19687, 19790, 19861, 19946, 20202, 20284, 20377, 20494]
+    );
+}
+
+#[test]
+#[ignore = "requires legally supplied original archives including Chip5.arc and Voice.arc"]
+fn real_opening_continues_through_tilted_character() {
+    let mut pages = Vec::new();
+    assert!(advhd_probe::run_opening_probe(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::through_tilted_character(),
+        |_, wait, can_continue| {
+            pages.push(wait.next_pc);
+            can_continue
+        },
+    ));
+    assert_eq!(pages.len(), 81);
+    assert_eq!(pages.last(), Some(&23146));
+}
+
+#[test]
+#[ignore = "requires legally supplied Se.arc"]
+fn real_opening_resolves_original_system_cues() {
+    let files = advhd_probe::OpeningFiles::from_env();
+    let archive = files.se.as_ref().unwrap();
+    let root = archive.parent().unwrap();
+    let data = std::fs::read(archive).unwrap();
+    let arc = advhd_archive::WillV2Archive::parse(&data).unwrap();
+    for (cue, file) in [
+        ("cursor", "SYS01.ogg"),
+        ("cancel", "SYS02.ogg"),
+        ("qsave", "SYS03.ogg"),
+        ("qload", "SYS03.ogg"),
+    ] {
+        let expected = arc
+            .entries()
+            .iter()
+            .find(|entry| entry.name().eq_ignore_ascii_case(file))
+            .unwrap();
+        let track = advhd_probe::opening_system_sound(root, cue).unwrap();
+        assert_eq!(
+            (track.offset, track.length),
+            (
+                expected.payload_offset() as u64,
+                expected.raw_payload().len() as u64
+            )
+        );
+        assert_eq!(track.slot, "systemse");
+        assert!(!track.looping);
+        assert!(expected.raw_payload().starts_with(b"OggS"));
+    }
+}
+
+#[test]
+#[ignore = "requires legally supplied original archives"]
+fn real_opening_continues_through_white_flash() {
+    let mut pages = Vec::new();
+    assert!(advhd_probe::run_opening_probe(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::through_white_flash(),
+        |_, wait, can_continue| {
+            pages.push(wait.next_pc);
+            can_continue
+        },
+    ));
+    assert_eq!(&pages[80..], &[23146, 23648, 23883]);
+}
