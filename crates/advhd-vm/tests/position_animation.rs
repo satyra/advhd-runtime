@@ -57,10 +57,7 @@ fn registration_is_dormant_and_completion_is_emitted_once() {
     assert!(bank.advance(&mut position, 100, 100).is_empty());
     assert_eq!(position, [1.0, 2.0, 3.0]);
     bank.start(&name, 0).unwrap();
-    assert_eq!(
-        bank.start(&name, 0),
-        Err(PositionAnimationError::AlreadyRunning)
-    );
+    bank.start(&name, 0).unwrap();
     assert_eq!(bank.advance(&mut position, 1, 1), [name]);
     assert_eq!(position, [5.0, 7.0, 3.0]);
     assert!(bank.advance(&mut position, 1, 1).is_empty());

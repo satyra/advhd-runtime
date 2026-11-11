@@ -26,6 +26,7 @@ pub enum GraphicKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerEffect {
     Monochrome,
+    Inverse,
     BlurHorizontal,
     BlurVertical,
     BloomHorizontal,
@@ -171,8 +172,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             } else {
                 let id = i16::from_le_bytes(instruction.operands.try_into().unwrap());
                 let effect = match id {
+                    1 => LayerEffect::Inverse,
                     2 => LayerEffect::BlurHorizontal,
                     3 => LayerEffect::BlurVertical,
+                    11 => LayerEffect::ColorCombine,
                     _ => return Err(GraphicsStepError::UnsupportedSceneEffect { pc, id }),
                 };
                 scene.effects.push(effect);

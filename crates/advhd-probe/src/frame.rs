@@ -9,6 +9,20 @@ pub struct Frame {
     pub argb: Vec<i32>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum CapturedTransition {
+    Mosaic,
+    RadialBlur,
+    RotationTrail,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum MaskedTransition {
+    Fade,
+    ZoomTarget,
+    ZoomCapture,
+}
+
 pub(crate) struct LayerTransform {
     pub position: [f32; 2],
     pub scale: [f32; 2],
@@ -16,6 +30,25 @@ pub(crate) struct LayerTransform {
 }
 
 impl Frame {
+    /// Scale the current scene about the center of its logical canvas.
+    pub(crate) fn zoomed(&self, scale: f32) -> Self {
+        if scale == 1.0 {
+            return self.clone();
+        }
+        let mut output = Self::black(self.width, self.height);
+        let width = self.width as usize;
+        let cx = self.width as f32 * 0.5;
+        let cy = self.height as f32 * 0.5;
+        for (y, row) in output.argb.chunks_exact_mut(width).enumerate() {
+            let source_y = (cy + (y as f32 + 0.5 - cy) / scale) as usize;
+            for (x, pixel) in row.iter_mut().enumerate() {
+                let source_x = (cx + (x as f32 + 0.5 - cx) / scale) as usize;
+                *pixel = self.argb[source_y * width + source_x];
+            }
+        }
+        output
+    }
+
     pub(crate) fn shifted(&self, offset: [f32; 2]) -> Self {
         let [dx, dy] = offset.map(|value| value.round() as i64);
         let width = i64::from(self.width);
@@ -31,6 +64,175 @@ impl Frame {
                 frame.argb[start..start + count]
                     .copy_from_slice(&self.argb[source..source + count]);
             }
+        }
+        frame
+    }
+
+    pub fn compose_transition(
+        &self,
+        next: &Self,
+        effect: CapturedTransition,
+        progress: f32,
+    ) -> Self {
+        assert_eq!((self.width, self.height), (next.width, next.height));
+        match effect {
+            CapturedTransition::Mosaic => self.mosaic_transition(next, progress),
+            CapturedTransition::RadialBlur => self.radial_blur_transition(next, progress),
+            CapturedTransition::RotationTrail => self.rotation_trail_transition(next, progress),
+        }
+    }
+
+    /// Effect 25 blends the captured old scene before applying bltBasic P12.
+    fn mosaic_transition(&self, next: &Self, progress: f32) -> Self {
+        let p = f64::from(progress);
+        let phase = std::f64::consts::FRAC_PI_2 * (1.0 - 2.0 * p);
+        let extent = if p < 0.5 {
+            phase.sin()
+        } else {
+            1.0 + (std::f64::consts::PI * (p - 1.0)).sin()
+        } * 32.0;
+        let extent = extent as f32 as u32;
+        let rows = extent + extent % 2;
+        let columns = (rows as f32 * (self.width as f32 / self.height as f32)) as u32;
+        let new_alpha = ((1.0 - (std::f64::consts::PI * p).cos()) * 0.5) as f32;
+        let blended = Self {
+            width: self.width,
+            height: self.height,
+            argb: self
+                .argb
+                .iter()
+                .zip(&next.argb)
+                .map(|(&old, &new)| {
+                    pack_rgb(blend_rgb(unpack_rgb(old), unpack_rgb(new), new_alpha))
+                })
+                .collect(),
+        };
+        let axis = |length: u32, cells: u32| {
+            let size = length as f32;
+            (0..length)
+                .map(|index| {
+                    if cells == 0 {
+                        return 0.0;
+                    }
+                    let cells = cells as f32;
+                    let uv = (cells * index as f32 / size + 0.5 / size).floor() / cells;
+                    uv * size - 0.5
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut frame = Self::black(self.width, self.height);
+        let xs = axis(self.width, columns);
+        let ys = axis(self.height, rows);
+        for (row, y) in frame.argb.chunks_exact_mut(self.width as usize).zip(ys) {
+            for (pixel, &x) in row.iter_mut().zip(&xs) {
+                *pixel = pack_rgb(blended.bilinear_rgb(x, y));
+            }
+        }
+        frame
+    }
+
+    /// Effect 28 draws the old scene, then P14's radially sampled target.
+    fn radial_blur_transition(&self, next: &Self, progress: f32) -> Self {
+        if progress == 0.0 {
+            return self.clone();
+        }
+        let width = self.width as usize;
+        let cx = (self.width as f32 - 1.0) * 0.5;
+        let cy = (self.height as f32 - 1.0) * 0.5;
+        let scales = std::array::from_fn::<_, 15, _>(|i| 1.0 + (1.0 - progress) * i as f32 / 14.0);
+        let mut frame = self.clone();
+        for (y, row) in frame.argb.chunks_exact_mut(width).enumerate() {
+            let ys = scales.map(|scale| cy + (y as f32 - cy) * scale);
+            for (x, pixel) in row.iter_mut().enumerate() {
+                let mut blurred = [0.0; 3];
+                for (scale, y) in scales.into_iter().zip(ys) {
+                    let sample = next.bilinear_rgb(cx + (x as f32 - cx) * scale, y);
+                    for (total, value) in blurred.iter_mut().zip(sample) {
+                        *total += value;
+                    }
+                }
+                *pixel = pack_rgb(blend_rgb(
+                    unpack_rgb(*pixel),
+                    blurred.map(|v| v / 15.0),
+                    progress,
+                ));
+            }
+        }
+        frame
+    }
+
+    /// Effect 30 overlays the same target at -15 through 0 degrees.
+    fn rotation_trail_transition(&self, next: &Self, progress: f32) -> Self {
+        if progress == 0.0 {
+            return self.clone();
+        }
+        if progress == 1.0 {
+            return next.clone();
+        }
+        let rgba = next
+            .argb
+            .iter()
+            .flat_map(|pixel| {
+                let [a, r, g, b] = pixel.to_be_bytes();
+                [r, g, b, a]
+            })
+            .collect::<Vec<_>>();
+        let mut frame = self.clone();
+        for angle in -15..=0 {
+            frame.standard_transformed(
+                [next.width, next.height],
+                &rgba,
+                LayerTransform {
+                    position: [0.0; 2],
+                    scale: [1.0; 2],
+                    z_degrees: angle as f32,
+                },
+                [1.0, 1.0, 1.0, progress],
+                &[],
+                None,
+            );
+        }
+        frame
+    }
+
+    fn bilinear_rgb(&self, x: f32, y: f32) -> [f32; 3] {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let x = x.clamp(0.0, (width - 1) as f32);
+        let y = y.clamp(0.0, (height - 1) as f32);
+        let x0 = x as usize;
+        let y0 = y as usize;
+        let x1 = (x0 + 1).min(width - 1);
+        let y1 = (y0 + 1).min(height - 1);
+        let top = blend_rgb(
+            unpack_rgb(self.argb[y0 * width + x0]),
+            unpack_rgb(self.argb[y0 * width + x1]),
+            x.fract(),
+        );
+        let bottom = blend_rgb(
+            unpack_rgb(self.argb[y1 * width + x0]),
+            unpack_rgb(self.argb[y1 * width + x1]),
+            x.fract(),
+        );
+        blend_rgb(top, bottom, y.fract())
+    }
+
+    pub fn compose_masked_transition(
+        &self,
+        next: &Self,
+        mask_red: &[u8],
+        effect: MaskedTransition,
+        progress: f32,
+    ) -> Self {
+        let mut frame = self.masked_transition(next, mask_red, progress);
+        let (source, weight, scale) = match effect {
+            MaskedTransition::Fade => return frame,
+            MaskedTransition::ZoomTarget => (next, progress, 1.0 + 9.0 * (1.0 - progress)),
+            MaskedTransition::ZoomCapture => (self, 1.0 - progress, 1.0 + 9.0 * progress),
+        };
+        let overlay = source.zoomed(scale);
+        for (base, pixel) in frame.argb.iter_mut().zip(overlay.argb) {
+            *base = pack_rgb(blend_rgb(unpack_rgb(*base), unpack_rgb(pixel), weight));
         }
         frame
     }
@@ -288,6 +490,14 @@ impl Frame {
                     }
                     continue;
                 }
+                LayerEffect::Inverse => {
+                    for [red, green, blue, alpha] in source.as_chunks_mut::<4>().0 {
+                        *red = alpha.saturating_sub(*red);
+                        *green = alpha.saturating_sub(*green);
+                        *blue = alpha.saturating_sub(*blue);
+                    }
+                    continue;
+                }
                 LayerEffect::Monochrome => {
                     for pixel in source.as_chunks_mut::<4>().0 {
                         let luminance = f32::from(pixel[0]) * f32::from_bits(0x3e990afe)
@@ -328,6 +538,20 @@ impl Frame {
     }
 }
 
+fn unpack_rgb(pixel: i32) -> [f32; 3] {
+    let [_, red, green, blue] = pixel.to_be_bytes();
+    [red, green, blue].map(f32::from)
+}
+
+fn pack_rgb(rgb: [f32; 3]) -> i32 {
+    let [red, green, blue] = rgb.map(|v| v.round() as u8);
+    i32::from_be_bytes([255, red, green, blue])
+}
+
+fn blend_rgb(a: [f32; 3], b: [f32; 3], weight: f32) -> [f32; 3] {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * weight)
+}
+
 fn sample_mask_red(mask: &advhd_image::DecodedImage, u: f32, v: f32) -> f32 {
     let w = mask.width() as usize;
     let h = mask.height() as usize;
@@ -364,6 +588,37 @@ mod tests {
                 0xffff0000u32 as i32
             ]
         );
+    }
+
+    #[test]
+    fn masked_zoom_overlays_use_the_native_source_and_opacity() {
+        let mut old = Frame::black(2, 1);
+        old.argb.fill(i32::from_be_bytes([255, 255, 0, 0]));
+        let mut new = Frame::black(2, 1);
+        new.argb.fill(i32::from_be_bytes([255, 0, 0, 255]));
+        let red = old.argb[0];
+        let blue = new.argb[0];
+        let purple = i32::from_be_bytes([255, 128, 0, 128]);
+        let mask = [0, 255];
+        assert_eq!(
+            old.compose_masked_transition(&new, &mask, MaskedTransition::ZoomTarget, 0.5)
+                .argb,
+            [blue, purple]
+        );
+        assert_eq!(
+            old.compose_masked_transition(&new, &mask, MaskedTransition::ZoomCapture, 0.5)
+                .argb,
+            [purple, red]
+        );
+    }
+
+    #[test]
+    fn whole_scene_combine_and_inverse_apply_in_queue_order() {
+        use advhd_vm::LayerEffect::{ColorCombine, Inverse};
+        let mut frame = Frame::black(1, 1);
+        frame.argb[0] = i32::from_be_bytes([255, 80, 150, 230]);
+        frame.scene_effects(&[ColorCombine, Inverse]);
+        assert_eq!(frame.argb, [i32::from_be_bytes([255, 95, 0, 0])]);
     }
 
     #[test]
@@ -407,6 +662,27 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0, 64, 191, 255]
         );
+    }
+
+    #[test]
+    fn mosaic_midpoint_samples_the_blended_upper_left_pixel() {
+        let mut previous = Frame::black(2, 2);
+        previous.argb[0] = i32::from_be_bytes([255, 240, 20, 0]);
+        let mut next = Frame::black(2, 2);
+        next.argb[0] = i32::from_be_bytes([255, 0, 40, 200]);
+        assert_eq!(
+            previous.mosaic_transition(&next, 0.5).argb,
+            [i32::from_be_bytes([255, 120, 30, 100]); 4]
+        );
+    }
+
+    #[test]
+    fn transition_zoom_scales_the_composited_canvas_about_its_center() {
+        let mut source = Frame::black(4, 1);
+        source.argb = vec![1, 2, 3, 4];
+        assert_eq!(source.zoomed(1.0).argb, [1, 2, 3, 4]);
+        assert_eq!(source.zoomed(2.0).argb, [2, 2, 3, 3]);
+        assert_eq!(source.zoomed(10.0).argb, [2, 2, 3, 3]);
     }
 
     #[test]

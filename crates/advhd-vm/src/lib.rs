@@ -60,7 +60,7 @@ pub use scene_capture::{SceneCaptureProgress, SceneCaptureRequest};
 pub use session::{NativeScriptVm, ScriptStepOutcome, SessionError};
 mod message_window;
 mod text_markup;
-pub use text_markup::{TextMarkup, UnsupportedTextMarkup};
+pub use text_markup::{TextMarkup, UnsupportedTextMarkup, XSpan};
 mod speaker;
 pub use speaker::{SpeakerError, SpeakerHost};
 mod read_lines;

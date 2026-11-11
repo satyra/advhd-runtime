@@ -58,13 +58,14 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
         // Android restores via script replay and does not retain decoded scenes in history.
         let scope = advhd_probe::ProbeScope {
             retain_history_checkpoints: false,
-            ..advhd_probe::ProbeScope::through_layer_mask_sequence()
+            ..advhd_probe::ProbeScope::through_composited_transitions()
         };
         let end_pc = scope.extended_stop;
         let foreground = Cell::new(initially_foreground);
         let replaying = Cell::new(restore_to > 0);
         let mut captured = None;
         let mut masked_transition = None;
+        let mut captured_transition = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             advhd_probe::run_opening_scene_probe_with_lazy_frames(
                 &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
@@ -72,6 +73,17 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
                 |text, wait, can_continue, render| {
                     if wait.next_pc == restore_to as usize {
                         replaying.set(false);
+                    }
+                    if !replaying.get()
+                        && !text.markup.x_spans.is_empty()
+                        && events
+                            .send((
+                                format!("S\tPC {} XS {:?}", wait.from, text.markup.x_spans),
+                                None,
+                            ))
+                            .is_err()
+                    {
+                        return false;
                     }
                     let body = String::from_utf16(&text.markup.text).expect("validated text");
                     if events
@@ -127,7 +139,12 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
                         advhd_probe::SceneUpdate::Motion { pc, render } => {
                             events.send((format!("M\t{pc}"), Some(render()))).is_ok()
                         }
-                        advhd_probe::SceneUpdate::MaskedStart { pc, mask, render } => {
+                        advhd_probe::SceneUpdate::MaskedStart {
+                            pc,
+                            effect,
+                            mask,
+                            render,
+                        } => {
                             let previous =
                                 captured.take().expect("masked transition requires capture");
                             assert_eq!(
@@ -142,7 +159,7 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
                                 .map(|pixel| pixel[0])
                                 .collect::<Vec<_>>();
                             let initial = previous.clone();
-                            masked_transition = Some((previous, render(), mask_red));
+                            masked_transition = Some((effect, previous, render(), mask_red));
                             events
                                 .send((format!("V\t{pc}\t0\t0"), Some(initial)))
                                 .is_ok()
@@ -156,12 +173,43 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
                                 masked_transition
                                     .take()
                                     .expect("masked transition started")
-                                    .1
+                                    .2
                             } else {
-                                let (previous, next, mask) = masked_transition
+                                let (effect, previous, next, mask) = masked_transition
                                     .as_ref()
                                     .expect("masked transition started");
-                                previous.masked_transition(next, mask, progress)
+                                previous.compose_masked_transition(next, mask, *effect, progress)
+                            };
+                            events.send((format!("M\t{pc}"), Some(frame))).is_ok()
+                        }
+                        advhd_probe::SceneUpdate::CapturedTransitionStart {
+                            pc,
+                            effect,
+                            render,
+                        } => {
+                            let previous = captured.take().expect("transition requires capture");
+                            let next = render();
+                            let initial = previous.compose_transition(&next, effect, 0.0);
+                            captured_transition = Some((effect, previous, next));
+                            events
+                                .send((format!("V\t{pc}\t0\t0"), Some(initial)))
+                                .is_ok()
+                        }
+                        advhd_probe::SceneUpdate::CapturedTransitionProgress {
+                            pc,
+                            progress,
+                            complete,
+                        } => {
+                            let frame = if complete {
+                                captured_transition
+                                    .take()
+                                    .expect("captured transition started")
+                                    .2
+                            } else {
+                                let (effect, previous, next) = captured_transition
+                                    .as_ref()
+                                    .expect("captured transition started");
+                                previous.compose_transition(next, *effect, progress)
                             };
                             events.send((format!("M\t{pc}"), Some(frame))).is_ok()
                         }

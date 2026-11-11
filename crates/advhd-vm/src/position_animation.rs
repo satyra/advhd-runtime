@@ -214,7 +214,10 @@ impl PositionAnimationBank {
         if animation.running
             && (replays != 0
                 || animation.remaining_replays != 0
-                || animation.channels.values().all(|track| track.started))
+                || animation
+                    .channels
+                    .values()
+                    .any(|track| track.looping.is_some()))
         {
             return Err(PositionAnimationError::AlreadyRunning);
         }
@@ -338,6 +341,9 @@ mod tests {
             0,
         )
         .unwrap();
+        // The native zero-override start succeeds for already active channels
+        // and leaves their running segment at its current time.
+        bank.start(&name, 0).unwrap();
         assert!(bank.advance(&mut position, 600, 16).is_empty());
         assert_eq!(position[0], 100.0);
         assert!(bank.advance(&mut position, 100, 16).is_empty());

@@ -1,4 +1,4 @@
-//! Verified plain-text/K/P/newline subset of native 4096F0.
+//! Verified text and span subset of native 4096F0.
 //! Parsing controls does not submit a text object or register a VM wait.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextMarkup {
@@ -6,6 +6,13 @@ pub struct TextMarkup {
     pub input_wait: bool,
     /// Native text-object +58, kept separate from wait selector +64.
     pub page_marker: bool,
+    pub x_spans: Vec<XSpan>,
+}
+/// Native text object +0x3C. Positions count displayed UTF-16 units.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XSpan {
+    pub value: u8,
+    pub range: std::ops::Range<usize>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnsupportedTextMarkup {
@@ -18,8 +25,10 @@ impl TextMarkup {
             text: Vec::new(),
             input_wait: false,
             page_marker: false,
+            x_spans: Vec::new(),
         };
         let mut i = 0;
+        let mut x_span = None;
         while i < source.len() {
             let c = source[i];
             if c == b'%' as u16 || c == b'\\' as u16 {
@@ -27,6 +36,38 @@ impl TextMarkup {
                     (37, Some(75)) => result.input_wait = true,
                     (37, Some(80 | 112)) => result.page_marker = true,
                     (37, Some(78)) | (92, Some(110)) => result.text.push(10),
+                    (37, Some(88)) => {
+                        let error = UnsupportedTextMarkup {
+                            utf16_offset: i,
+                            unit: c,
+                        };
+                        match source.get(i + 2) {
+                            Some(83) if x_span.is_none() => {
+                                let [first, second] = source
+                                    .get(i + 3..i + 5)
+                                    .and_then(|digits| <[u16; 2]>::try_from(digits).ok())
+                                    .ok_or(error)?;
+                                if !(48..=57).contains(&first) || !(48..=57).contains(&second) {
+                                    return Err(error);
+                                }
+                                let value = ((first - 48) * 10 + second - 48) as u8;
+                                x_span = Some((i, result.text.len(), value));
+                                i += 5;
+                            }
+                            Some(69) => {
+                                let (_, start, value) = x_span.take().ok_or(error)?;
+                                if value != 0 {
+                                    result.x_spans.push(XSpan {
+                                        value,
+                                        range: start..result.text.len(),
+                                    });
+                                }
+                                i += 3;
+                            }
+                            _ => return Err(error),
+                        }
+                        continue;
+                    }
                     _ => {
                         return Err(UnsupportedTextMarkup {
                             utf16_offset: i,
@@ -39,6 +80,12 @@ impl TextMarkup {
                 result.text.push(c);
                 i += 1;
             }
+        }
+        if let Some((utf16_offset, _, _)) = x_span {
+            return Err(UnsupportedTextMarkup {
+                utf16_offset,
+                unit: 37,
+            });
         }
         Ok(result)
     }
@@ -73,6 +120,25 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn native_x_span_preserves_value_and_visible_utf16_range() {
+        let parse = |text: &str| TextMarkup::parse(&text.encode_utf16().collect::<Vec<_>>());
+        let result = parse("A%XS21𠮷B%XEC%K%P").unwrap();
+        assert_eq!(String::from_utf16(&result.text).unwrap(), "A𠮷BC");
+        assert_eq!(
+            result.x_spans,
+            [XSpan {
+                value: 21,
+                range: 1..4
+            }]
+        );
+        assert!(result.input_wait && result.page_marker);
+        assert!(parse("%XS00A%XE").unwrap().x_spans.is_empty());
+        for bad in ["%XS21A", "%XE", "%XS2%XE", "%XS1A%XE", "%XS21%XS12B%XE%XE"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn unsupported_controls_are_not_discarded() {
         for source in ["%", "%O", "%V", "%K%O", "%TS123", "\\d"] {

@@ -481,6 +481,7 @@ class MainActivity : Activity() {
                         "A" -> playAudio(event)
                         "N" -> { speaker.text = event.substringAfter('\t'); speaker.visibility = if (dialogueHidden || speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE }
                         "F" -> stopAudio(event)
+                        "S" -> android.util.Log.i("AdvHDText", "Native span preserved, presentation pending: " + event.substringAfter('\t'))
                         "H" -> dialogueHistory.add(event.substringAfter('\t'))
                         "C" -> capturedFrame = nativeBitmap(nativeTakeFrame())
                         "M" -> {

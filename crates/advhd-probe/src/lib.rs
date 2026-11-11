@@ -4,7 +4,7 @@ mod blur;
 mod frame;
 use advhd_archive::WillV2Archive;
 use advhd_script::{Decoder, Footer8Envelope, Profile};
-pub use frame::Frame;
+pub use frame::{CapturedTransition, Frame, MaskedTransition};
 use std::{
     collections::BTreeMap,
     env,
@@ -58,9 +58,16 @@ pub struct ProbeScope {
     pub retain_history_checkpoints: bool,
 }
 impl ProbeScope {
+    pub fn through_composited_transitions() -> Self {
+        Self {
+            extended_stop: 0x2c886,
+            ..Self::through_layer_mask_sequence()
+        }
+    }
+
     pub fn through_layer_mask_sequence() -> Self {
         Self {
-            extended_stop: 0x1fd24,
+            extended_stop: 0x214d3,
             ..Self::through_scene_shake_sequence()
         }
     }
@@ -423,10 +430,21 @@ pub enum SceneUpdate<'a> {
     },
     MaskedStart {
         pc: usize,
+        effect: MaskedTransition,
         mask: &'a advhd_image::DecodedImage,
         render: &'a dyn Fn() -> Frame,
     },
     MaskedProgress {
+        pc: usize,
+        progress: f32,
+        complete: bool,
+    },
+    CapturedTransitionStart {
+        pc: usize,
+        effect: CapturedTransition,
+        render: &'a dyn Fn() -> Frame,
+    },
+    CapturedTransitionProgress {
         pc: usize,
         progress: f32,
         complete: bool,
@@ -590,6 +608,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         selected_effect: Option<(u16, u8)>,
         special_resets: usize,
         next_archive: Option<PathBuf>,
+        sd_archive: PathBuf,
         background_archive: PathBuf,
         character_archive: PathBuf,
         mask_archive: PathBuf,
@@ -602,6 +621,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             for path in [
                 Some(&self.background_archive),
                 Some(&self.character_archive),
+                Some(&self.sd_archive),
                 self.next_archive.as_ref(),
             ]
             .into_iter()
@@ -638,6 +658,18 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 self.next_archive
                     .as_ref()
                     .ok_or("next archive is not configured")?
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .collect()
+            } else if p
+                .resource_name
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"ev_s"))
+            {
+                // Original getGraphicsArcFileName routes ev_s to Chip9.arc.
+                self.sd_archive
                     .file_name()
                     .unwrap()
                     .to_string_lossy()
@@ -909,10 +941,16 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             // Live scene table and constructor (EDI = scene + 0x24) agree:
             // 0 -> 5160C0, 22 -> 5196F0, 38 -> 51CDB0; live table also has
             // 37 -> 51CC20 and 39 -> 51CF40. Controller state only, no pixels.
-            matches!(index, 0 | 7 | 22 | 37 | 38 | 39 | 100)
+            matches!(
+                index,
+                0 | 7 | 15 | 22 | 25 | 28 | 30 | 37 | 38 | 39 | 100..=102
+            )
         }
         fn select_transition(&mut self, index: u16, style: u8) -> Result<(), String> {
-            if !matches!((index, style), (0 | 7 | 22 | 37 | 38 | 39 | 100, 0)) {
+            if !matches!(
+                (index, style),
+                (0 | 7 | 15 | 22 | 25 | 28 | 30 | 37 | 38 | 39 | 100..=102, 0)
+            ) {
                 return Err("unverified fixture effect/style".into());
             }
             if index == 100 && self.mask.is_none() {
@@ -1103,6 +1141,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         } else {
             None
         },
+        sd_archive: graphics_path.with_file_name("Chip9.arc"),
         mask_archive: graphics_path.with_file_name("Chip1.arc"),
         face_archive: graphics_path.with_file_name("Chip5.arc"),
         face: None,
@@ -1113,8 +1152,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let mut scene: SceneState<StandardGraphic<ImagePayload>, ()> = Default::default();
     // Explicit initial-state fixture, not a save-state importer. The observed
     // prefix writes its numeric inputs before using them. Capture is injected.
+    // This profile follows the four original getVariableSize return values.
     let mut vm = NativeScriptVm::new(
-        NativeControlVm::with_numbers(&program, vec![false; 2048], vec![0.0; 64], 0).unwrap(),
+        NativeControlVm::with_numbers(&program, vec![false; 1000 + 3000], vec![0.0; 200 + 100], 0)
+            .unwrap(),
         8,
     );
     let mut audio = include_bgm.then(|| OpeningAudioFixture {
@@ -1490,7 +1531,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             };
             let result = vm
                 .step_text(&mut text_state, &mut text_host, &script_units)
-                .unwrap();
+                .unwrap_or_else(|error| panic!("text at {location:?}: {error:?}"));
             if result == ScriptStepOutcome::TextArchived {
                 let record = text_state.history.records().back().unwrap();
                 let markup =
@@ -1978,26 +2019,67 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 speed: 0,
                 first_tick_cap: 16,
             };
-            let result = vm.step_transition(&mut host, settings).unwrap();
             let transition_parameters = advhd_script::native_effects::TransitionParameters::parse(
                 opening_instructions[&location.pc].operands,
             )
             .unwrap();
-            let masked = pacing_scene
+            let zoom = transition_parameters.effective_index() == 15;
+            let captured_effect = match transition_parameters.effective_index() {
+                25 => Some(CapturedTransition::Mosaic),
+                28 => Some(CapturedTransition::RadialBlur),
+                30 => Some(CapturedTransition::RotationTrail),
+                _ => None,
+            };
+            if zoom || captured_effect.is_some() {
+                assert!(
+                    pacing_scene
+                        && !vm.parallel_active()
+                        && transition_parameters.mode == 2
+                        && transition_parameters.secondary == 0.0
+                        && transition_parameters.style == 0,
+                    "unverified composed transition at {location:?}: {transition_parameters:?}"
+                );
+            }
+            let result = vm.step_transition(&mut host, settings).unwrap();
+            let masked_effect = if pacing_scene
                 && !vm.parallel_active()
-                && transition_parameters.effective_index() == 100
                 && transition_parameters.mode != 0
                 && matches!(
                     result,
                     ScriptStepOutcome::TransitionDispatched { started: true, .. }
-                );
+                ) {
+                match transition_parameters.effective_index() {
+                    100 => Some(MaskedTransition::Fade),
+                    101 => Some(MaskedTransition::ZoomTarget),
+                    102 => Some(MaskedTransition::ZoomCapture),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             if pacing_scene {
-                let render =
-                    || render_scene(&scene, &noise_effects, host.face.as_deref(), location.pc);
-                if masked {
+                let render = || {
+                    let frame =
+                        render_scene(&scene, &noise_effects, host.face.as_deref(), location.pc);
+                    if zoom {
+                        frame.zoomed(10.0)
+                    } else {
+                        frame
+                    }
+                };
+                if let Some(effect) = masked_effect {
                     if !update(SceneUpdate::MaskedStart {
                         pc: location.pc,
+                        effect,
                         mask: host.mask.as_deref().unwrap(),
+                        render: &render,
+                    }) {
+                        return false;
+                    }
+                } else if let Some(effect) = captured_effect {
+                    if !update(SceneUpdate::CapturedTransitionStart {
+                        pc: location.pc,
+                        effect,
                         render: &render,
                     }) {
                         return false;
@@ -2092,7 +2174,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     return false;
                 }
                 let tick = vm.advance_transition(16);
-                if masked
+                if masked_effect.is_some()
                     && (tick_index % 4 == 3 || tick.completion_event)
                     && !update(SceneUpdate::MaskedProgress {
                         pc: location.pc,
@@ -2101,6 +2183,29 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     })
                 {
                     return false;
+                }
+                if captured_effect.is_some()
+                    && (tick_index % 4 == 3 || tick.completion_event)
+                    && !update(SceneUpdate::CapturedTransitionProgress {
+                        pc: location.pc,
+                        progress: vm.transition_progress().unwrap_or(1.0),
+                        complete: tick.completion_event,
+                    })
+                {
+                    return false;
+                }
+                if zoom && (tick_index % 4 == 3 || tick.completion_event) {
+                    let scale = 1.0 + 9.0 * (1.0 - vm.transition_progress().unwrap_or(1.0));
+                    let render = || {
+                        render_scene(&scene, &noise_effects, host.face.as_deref(), location.pc)
+                            .zoomed(scale)
+                    };
+                    if !update(SceneUpdate::Motion {
+                        pc: location.pc,
+                        render: &render,
+                    }) {
+                        return false;
+                    }
                 }
                 if tick.completion_event {
                     completed = true;
@@ -2273,7 +2378,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
     }
-    if matches!(extended_stop, 0x13c57 | 0x1fd24) {
+    if matches!(extended_stop, 0x13c57 | 0x214d3 | 0x269b8 | 0x2c886) {
         assert_eq!(vm.location().pc, extended_stop);
         assert_eq!(text_state.history.records().len(), 250);
         return true;
