@@ -304,6 +304,30 @@ fn camera_zoom_wait_uses_camera_event_and_scale_reset() {
 }
 
 #[test]
+fn camera_mode_zero_starts_without_registering_a_wait() {
+    let mut bytes = register(b"skybox", 2, 0, [0.03, 0.03, 0.0, 0.0], 3.5, 0.0);
+    bytes.drain(1..3);
+    bytes[0] = 0x98;
+    let mut start = start(b"skybox", 0, 0);
+    start.drain(1..3);
+    start[0] = 0x99;
+    bytes.extend(start);
+    let program = NativeProgram::decode(&bytes, 8).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+    let mut scene = scene();
+    vm.step_camera_animation(&mut scene, wide).unwrap();
+    vm.step_camera_animation(&mut scene, wide).unwrap();
+    assert_eq!(vm.control().pc(), bytes.len());
+    assert!(!vm.has_pending_animation_wait());
+    assert!(scene.camera_animation_running());
+    assert_eq!(vm.advance_animations(&mut scene, 800, 800, -1), 0);
+    assert!(scene.camera_scale()[0] > 1.0);
+    assert_eq!(vm.advance_animations(&mut scene, 2700, 16, -1), 1);
+    assert_eq!(scene.camera_scale(), [1.03, 1.03]);
+    assert!(!scene.camera_animation_running());
+}
+
+#[test]
 fn zero_history_limit_preserves_disabled_history_nonzero_stops() {
     for limit in [0i16, 1, -1] {
         let mut bytes = b"\x57a\0".to_vec();

@@ -1688,9 +1688,16 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         return false;
                     }
                     let rain_moved = noise_effects.advance(16);
+                    let camera_moved = scene.camera_animation_running();
+                    if camera_moved {
+                        vm.advance_animations(&mut scene, 16, 16, -1);
+                        vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                            .unwrap();
+                    }
                     idle_effect_ticks = idle_effect_ticks.wrapping_add(1);
-                    if rain_moved
-                        && idle_effect_ticks.is_multiple_of(4)
+                    if (rain_moved || camera_moved)
+                        && (idle_effect_ticks.is_multiple_of(4)
+                            || (camera_moved && !scene.camera_animation_running()))
                         && !vm
                             .scene_shake()
                             .is_some_and(|s| s.uses_frame_effect() && s.active())
@@ -1991,7 +1998,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             let parallel_wait = can_continue
                 && (vm.parallel_active()
                     || shake.is_some()
-                    || (pacing_scene && noise_effects.has_rain()));
+                    || (pacing_scene
+                        && (noise_effects.has_rain() || scene.camera_animation_running())));
             if parallel_wait && !update(SceneUpdate::ParallelTextVisible { id: wait.id }) {
                 return false;
             }
@@ -2993,9 +3001,15 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                             && async_scene_transition.is_none()
                             && (finished != 0
                                 || ((tick % 4 == 3 || batch_ready)
-                                    && scene.layer_order().iter().any(|name| {
-                                        scene.layer(name).unwrap().payload.animations.is_running()
-                                    })))
+                                    && (scene.camera_animation_running()
+                                        || scene.layer_order().iter().any(|name| {
+                                            scene
+                                                .layer(name)
+                                                .unwrap()
+                                                .payload
+                                                .animations
+                                                .is_running()
+                                        }))))
                         {
                             let render = || {
                                 render_scene(

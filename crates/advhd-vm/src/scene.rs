@@ -80,6 +80,10 @@ impl<L, E> SceneState<L, E> {
     pub fn camera_scale(&self) -> [f32; 2] {
         [self.camera_vectors[2][0], self.camera_vectors[2][1]]
     }
+
+    pub fn camera_animation_running(&self) -> bool {
+        self.camera_animations.is_running()
+    }
     pub fn events(&self) -> &[NamedSceneEvent<E>] {
         &self.events
     }

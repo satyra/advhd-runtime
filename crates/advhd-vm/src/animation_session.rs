@@ -42,7 +42,7 @@ pub enum AnimationError<E> {
 }
 
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
-    /// Scene transform group 2 and its verified blocking start.
+    /// Scene transform group 2 and its verified immediate or blocking start.
     pub fn step_camera_animation<P, S, E>(
         &mut self,
         scene: &mut SceneState<StandardGraphic<P>, S>,
@@ -130,7 +130,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 let p = AnimationWaitParameters::parse_scene(instruction.operands)
                     .expect("validated 99 layout");
                 if p.repeat_override != 0
-                    || p.wait_mode != 2
+                    || !matches!(p.wait_mode, 0 | 2)
                     || p.flag != 0
                     || !p.callback.is_empty()
                 {
@@ -141,6 +141,14 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     .camera_animations
                     .start(&name, 0)
                     .map_err(|error| AnimationError::Bank { pc, error })?;
+                if p.wait_mode == 0 {
+                    self.control.pc = instruction.next_pc;
+                    return Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+                        from: pc,
+                        to: instruction.next_pc,
+                        opcode: 0x99,
+                    }));
+                }
                 self.animations.same_batch_waits.push(AnimationKey {
                     layer: CAMERA_EVENT_NAME.to_vec(),
                     animation: name,
