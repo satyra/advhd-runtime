@@ -1228,11 +1228,35 @@ fn real_opening_title_prefix_preserves_blur_queue_and_delayed_sound() {
 #[test]
 #[ignore = "requires legally supplied original game archives including Voice.arc"]
 fn real_opening_first_parallel_title_releases_child() {
-    assert!(advhd_probe::run_opening_probe(
+    use advhd_probe::SceneUpdate;
+    let mut title_frames = Vec::new();
+    let mut ticks = 0;
+    assert!(advhd_probe::run_opening_scene_probe_with_updates(
         &advhd_probe::OpeningFiles::from_env(),
         advhd_probe::ProbeScope::after_first_parallel_title(),
-        |_, _, can_continue| can_continue,
+        |_, _, can_continue, _| can_continue,
+        |_| {},
+        |event| {
+            match event {
+                SceneUpdate::Picture { pc, render, .. }
+                    if matches!(pc, 10962 | 11070 | 11176 | 11599) =>
+                {
+                    let frame = render();
+                    assert_eq!((frame.width, frame.height), (1280, 720));
+                    assert!(frame
+                        .argb
+                        .iter()
+                        .any(|&pixel| pixel != 0xff000000_u32 as i32));
+                    title_frames.push(pc);
+                }
+                SceneUpdate::Tick(delta) => ticks += delta,
+                _ => {}
+            }
+            true
+        },
     ));
+    assert_eq!(title_frames, [10962, 11070, 11176, 11599]);
+    assert!(ticks >= 2800);
 }
 
 #[test]

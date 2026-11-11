@@ -61,3 +61,42 @@ pub fn graphics_creation_effect(native_result: i32) -> GraphicsCreationEffect {
         std::cmp::Ordering::Greater => GraphicsCreationEffect::CancelLayerEvents,
     }
 }
+
+/// Opcode 39 selects signed record positions in a type-2 PNA layer.
+pub struct CharacterPartParameters<'a> {
+    pub layer_name: &'a [u8],
+    pub mode: u8,
+    pub visible: u8,
+    indices: &'a [u8],
+}
+
+impl<'a> CharacterPartParameters<'a> {
+    pub fn parse(operands: &'a [u8]) -> Result<Self, GraphicsParameterError> {
+        let end = operands
+            .iter()
+            .position(|&byte| byte == 0)
+            .ok_or(GraphicsParameterError::MissingLayerTerminator)?;
+        let tail = &operands[end + 1..];
+        let [mode, visible, count, indices @ ..] = tail else {
+            return Err(GraphicsParameterError::InvalidTrailingLength { actual: tail.len() });
+        };
+        if indices.len() != usize::from(*count) * 2 {
+            return Err(GraphicsParameterError::InvalidTrailingLength { actual: tail.len() });
+        }
+        Ok(Self {
+            layer_name: &operands[..end],
+            mode: *mode,
+            visible: *visible,
+            indices,
+        })
+    }
+
+    pub fn indices(&self) -> impl Iterator<Item = i16> + '_ {
+        self.indices
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(i16::from_le_bytes)
+    }
+}

@@ -209,6 +209,28 @@ pub struct AudioPlayback {
     pub delay_ticks: u32,
 }
 
+/// Sample LegacyGame g_SysSEName and its systemse route.
+pub fn opening_system_sound(root: &Path, cue: &str) -> Result<AudioPlayback, String> {
+    let name = match cue {
+        "cursor" => "SYS01.ogg",
+        "cancel" | "error" => "SYS02.ogg",
+        "ok" | "qsave" | "qload" => "SYS03.ogg",
+        _ => return Err(format!("unknown system sound cue: {cue}")),
+    };
+    let (payload, offset) =
+        read_streamed_resource(&root.join("Se.arc"), name).map_err(|error| error.to_string())?;
+    Ok(AudioPlayback {
+        slot: "systemse".into(),
+        archive: "Se.arc",
+        offset,
+        length: payload.len() as u64,
+        looping: false,
+        base_volume: 1000,
+        fade_in_ticks: 0,
+        delay_ticks: 0,
+    })
+}
+
 #[derive(Clone)]
 pub enum AudioEvent {
     Play(AudioPlayback),
@@ -220,8 +242,38 @@ pub enum AudioEvent {
 pub fn run_opening_scene_probe_with_audio(
     files: &OpeningFiles,
     scope: ProbeScope,
+    present: impl FnMut(&advhd_vm::TextSubmission, advhd_vm::TextWait, bool, Frame) -> bool,
+    on_audio: impl FnMut(AudioEvent),
+) -> bool {
+    run_opening_scene_probe_with_updates(files, scope, present, on_audio, |_| true)
+}
+
+/// Scene frames are composed only when requested by the host. Hosts may
+/// suppress intermediate pictures and pacing during checkpoint replay.
+pub enum SceneUpdate<'a> {
+    Capture {
+        render: &'a dyn Fn() -> Frame,
+    },
+    Picture {
+        pc: usize,
+        fade: Option<SceneFade>,
+        render: &'a dyn Fn() -> Frame,
+    },
+    Tick(u32),
+}
+
+#[derive(Clone, Copy)]
+pub struct SceneFade {
+    pub duration_ticks: u32,
+    pub delay_ticks: u32,
+}
+
+pub fn run_opening_scene_probe_with_updates(
+    files: &OpeningFiles,
+    scope: ProbeScope,
     mut present: impl FnMut(&advhd_vm::TextSubmission, advhd_vm::TextWait, bool, Frame) -> bool,
     mut on_audio: impl FnMut(AudioEvent),
+    mut update: impl FnMut(SceneUpdate<'_>) -> bool,
 ) -> bool {
     let ProbeScope {
         include_transition,
@@ -239,6 +291,11 @@ pub fn run_opening_scene_probe_with_audio(
     #[derive(Clone)]
     enum ImagePayload {
         Standard(Rc<advhd_image::DecodedImage>),
+        PnaCharacter {
+            canvas: (u32, u32),
+            source: Rc<[u8]>,
+            composite: Option<Rc<advhd_image::DecodedImage>>,
+        },
         Pna {
             canvas: (u32, u32),
             images: Vec<advhd_image::DecodedImage>,
@@ -249,9 +306,68 @@ pub fn run_opening_scene_probe_with_audio(
         fn size(&self) -> (u32, u32) {
             match self {
                 Self::Standard(p) => (p.width(), p.height()),
-                Self::Pna { canvas, .. } => *canvas,
+                Self::Pna { canvas, .. } | Self::PnaCharacter { canvas, .. } => *canvas,
             }
         }
+    }
+    fn render_scene(
+        scene: &SceneState<StandardGraphic<ImagePayload>, ()>,
+        noise_effects: &BTreeMap<Vec<u16>, noise::NoiseEffect>,
+        face: Option<&advhd_image::DecodedImage>,
+        pc: usize,
+    ) -> Frame {
+        // Logical canvas is this sample's verified game configuration, not
+        // the device's screen size. Android scales the completed canvas.
+        let mut frame = Frame::black(1280, 720);
+        for name in scene.layer_order() {
+            let g = &scene.layer(name).unwrap().payload;
+            if !g.enabled {
+                continue;
+            }
+            assert_eq!(&g.vectors[1][..2], &[0.0; 2], "3D rotation unsupported");
+            let image = match &g.payload {
+                ImagePayload::Standard(image)
+                | ImagePayload::PnaCharacter {
+                    composite: Some(image),
+                    ..
+                } => image,
+                ImagePayload::PnaCharacter {
+                    composite: None, ..
+                } => continue,
+                _ => panic!(
+                    "PNA animation still-frame presentation unsupported at PC {}",
+                    pc
+                ),
+            };
+            frame.standard_transformed(
+                [image.width(), image.height()],
+                image.rgba(),
+                crate::frame::LayerTransform {
+                    position: [g.vectors[0][0], g.vectors[0][1]],
+                    scale: [g.vectors[2][0], g.vectors[2][1]],
+                    z_degrees: g.vectors[1][2],
+                },
+                g.color,
+                &g.effects,
+            );
+            for effect in noise_effects.values() {
+                if &effect.first_layer == name {
+                    assert_eq!(effect.first_layer, effect.second_layer);
+                    frame.film_noise(effect);
+                }
+            }
+        }
+        if let Some(face) = face {
+            frame.standard(
+                [face.width(), face.height()],
+                face.rgba(),
+                [0.0, 451.0],
+                [1.0; 2],
+                [1.0; 4],
+                &[],
+            );
+        }
+        frame
     }
     struct Host<'a> {
         archive: WillV2Archive<'a>,
@@ -266,6 +382,8 @@ pub fn run_opening_scene_probe_with_audio(
         background_archive: PathBuf,
         character_archive: PathBuf,
         mask_archive: PathBuf,
+        face_archive: PathBuf,
+        face: Option<Rc<advhd_image::DecodedImage>>,
         mask: Option<Rc<advhd_image::DecodedImage>>,
     }
     impl Host<'_> {
@@ -414,17 +532,23 @@ pub fn run_opening_scene_probe_with_audio(
             _layer: &[u16],
             resource: &[u16],
         ) -> Result<GraphicIdentity, String> {
-            // Route from the original getGraphicsArcFileName configuration;
-            // This fixture implements the observed `an` prefix route only.
-            if !String::from_utf16(resource)
+            let resource_name = String::from_utf16(resource)
                 .map_err(|e| e.to_string())?
-                .to_ascii_lowercase()
-                .starts_with("an")
-            {
+                .to_ascii_lowercase();
+            let archive = if resource_name.starts_with("st") {
+                self.character_archive
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .collect()
+            } else if resource_name.starts_with("an") {
+                self.archive_name.clone()
+            } else {
                 return Err("unverified PNA archive route".into());
-            }
+            };
             Ok(GraphicIdentity {
-                archive: self.archive_name.clone(),
+                archive,
                 resource: resource.to_vec(),
             })
         }
@@ -435,6 +559,18 @@ pub fn run_opening_scene_probe_with_audio(
             _: u8,
         ) -> Result<Self::Payload, String> {
             let name = String::from_utf16(&id.resource).map_err(|e| e.to_string())?;
+            if id.archive != self.archive_name {
+                let path = self.external_archive(id)?;
+                let source: Rc<[u8]> = streamed_resource_payload(path, &name)
+                    .map_err(|e| e.to_string())?
+                    .into();
+                let pna = advhd_image::Pna::parse(&source).map_err(|e| e.to_string())?;
+                return Ok(ImagePayload::PnaCharacter {
+                    canvas: pna.canvas_size(),
+                    source,
+                    composite: None,
+                });
+            }
             let entries: Vec<_> = self
                 .archive
                 .entries()
@@ -460,6 +596,44 @@ pub fn run_opening_scene_probe_with_audio(
                 canvas: pna.canvas_size(),
                 images,
                 prepared: Vec::new(),
+            })
+        }
+    }
+    impl FaceHost for Host<'_> {
+        type Error = String;
+
+        fn apply_face(&mut self, resource: Option<&str>) -> Result<(), String> {
+            self.face = if let Some(resource) = resource {
+                let data = streamed_resource_payload(&self.face_archive, resource)
+                    .map_err(|e| e.to_string())?;
+                Some(Rc::new(decode_sample_png(&data)?))
+            } else {
+                None
+            };
+            Ok(())
+        }
+    }
+    impl PnaCharacterHost for Host<'_> {
+        fn prepare_character_parts(
+            &mut self,
+            identity: &GraphicIdentity,
+            payload: &ImagePayload,
+            indices: &[i16],
+        ) -> Result<ImagePayload, String> {
+            let ImagePayload::PnaCharacter { canvas, source, .. } = payload else {
+                return Err("character part selection requires a static PNA".into());
+            };
+            let pna = advhd_image::Pna::parse(source).map_err(|error| error.to_string())?;
+            let composite = Rc::new(
+                pna.composite_character(indices, Default::default())
+                    .map_err(|error| format!("{error:?}"))?,
+            );
+            self.cached_images
+                .insert(identity.resource.clone(), composite.clone());
+            Ok(ImagePayload::PnaCharacter {
+                canvas: *canvas,
+                source: source.clone(),
+                composite: Some(composite),
             })
         }
     }
@@ -533,10 +707,10 @@ pub fn run_opening_scene_probe_with_audio(
             // Live scene table and constructor (EDI = scene + 0x24) agree:
             // 0 -> 5160C0, 22 -> 5196F0, 38 -> 51CDB0; live table also has
             // 37 -> 51CC20 and 39 -> 51CF40. Controller state only, no pixels.
-            matches!(index, 0 | 22 | 37 | 38 | 39 | 100)
+            matches!(index, 0 | 7 | 22 | 37 | 38 | 39 | 100)
         }
         fn select_transition(&mut self, index: u16, style: u8) -> Result<(), String> {
-            if !matches!((index, style), (0 | 22 | 37 | 38 | 39 | 100, 0)) {
+            if !matches!((index, style), (0 | 7 | 22 | 37 | 38 | 39 | 100, 0)) {
                 return Err("unverified fixture effect/style".into());
             }
             if index == 100 && self.mask.is_none() {
@@ -729,6 +903,8 @@ pub fn run_opening_scene_probe_with_audio(
             None
         },
         mask_archive: graphics_path.with_file_name("Chip1.arc"),
+        face_archive: graphics_path.with_file_name("Chip5.arc"),
+        face: None,
         background_archive: graphics_path.with_file_name("Chip3.arc"),
         character_archive: graphics_path.with_file_name("Chip4.arc"),
         mask: None,
@@ -825,6 +1001,7 @@ pub fn run_opening_scene_probe_with_audio(
         message: MessageComponent,
         captured_scene: Vec<GraphicIdentity>,
         transition_mask: Option<Rc<advhd_image::DecodedImage>>,
+        face: Option<Rc<advhd_image::DecodedImage>>,
         capture_present: bool,
         selected_effect: Option<(u16, u8)>,
         special_resets: usize,
@@ -860,6 +1037,7 @@ pub fn run_opening_scene_probe_with_audio(
                 message,
                 captured_scene: self.graphics.scene_snapshot.clone(),
                 transition_mask: self.graphics.mask.clone(),
+                face: self.graphics.face.clone(),
                 capture_present: self.graphics.injected_capture,
                 selected_effect: self.graphics.selected_effect,
                 special_resets: self.graphics.special_resets,
@@ -999,10 +1177,14 @@ pub fn run_opening_scene_probe_with_audio(
     let mut unsealed_animation_batch = false;
     let mut parallel_boundary = false;
     let mut parallel_clock_started = false;
+    let mut pacing_scene = false;
     for _ in 0..2000 {
         if parallel_boundary {
             vm.observe_parallel_batch().unwrap();
             if parallel_clock_started {
+                if pacing_scene && !update(SceneUpdate::Tick(16)) {
+                    return false;
+                }
                 vm.advance_timers(16);
                 vm.consume_timer_events();
                 vm.advance_animations(&mut scene, 16, 16, -1);
@@ -1113,36 +1295,7 @@ pub fn run_opening_scene_probe_with_audio(
             executed.push(0x14);
             let wait = vm.pending_text().unwrap();
             let can_continue = wait.next_pc < extended_stop;
-            // Logical canvas is this sample's verified game configuration, not
-            // the device's screen size. Android scales the completed canvas.
-            let mut frame = Frame::black(1280, 720);
-            for name in scene.layer_order() {
-                let g = &scene.layer(name).unwrap().payload;
-                if !g.enabled {
-                    continue;
-                }
-                assert_eq!(g.vectors[1], [0.0; 3], "still-frame rotation unsupported");
-                let ImagePayload::Standard(image) = &g.payload else {
-                    panic!(
-                        "PNA still-frame presentation unsupported at PC {}",
-                        wait.from
-                    );
-                };
-                frame.standard(
-                    [image.width(), image.height()],
-                    image.rgba(),
-                    [g.vectors[0][0], g.vectors[0][1]],
-                    [g.vectors[2][0], g.vectors[2][1]],
-                    g.color,
-                    &g.effects,
-                );
-                for effect in noise_effects.values() {
-                    if &effect.first_layer == name {
-                        assert_eq!(effect.first_layer, effect.second_layer);
-                        frame.film_noise(effect);
-                    }
-                }
-            }
+            let frame = render_scene(&scene, &noise_effects, host.face.as_deref(), wait.from);
             let advance = present(
                 text_state.current.as_ref().unwrap(),
                 wait,
@@ -1157,6 +1310,11 @@ pub fn run_opening_scene_probe_with_audio(
             } else {
                 assert!(!advance, "input beyond bounded probe");
             }
+            continue;
+        }
+        if location.opcode == Some(0x32) {
+            vm.step_face(&mut host).unwrap();
+            executed.push(0x32);
             continue;
         }
         if location.opcode == Some(0xe6) {
@@ -1331,6 +1489,19 @@ pub fn run_opening_scene_probe_with_audio(
             executed.push(0x51);
             continue;
         }
+        if include_pna && location.opcode == Some(0x39) {
+            vm.step_character_parts(
+                &mut scene,
+                &mut host,
+                GraphicsHostState {
+                    capture_object_present: true,
+                    notification_enabled: true,
+                },
+            )
+            .unwrap();
+            executed.push(0x39);
+            continue;
+        }
         if include_pna && location.opcode == Some(0x34) {
             vm.step_pna_graphics(
                 &mut scene,
@@ -1437,6 +1608,9 @@ pub fn run_opening_scene_probe_with_audio(
                 );
                 let mut completed = false;
                 for _ in 0..1000 {
+                    if pacing_scene && !update(SceneUpdate::Tick(16)) {
+                        return false;
+                    }
                     let count = vm.advance_animations(&mut scene, 16, 16, -1);
                     if vm.advance_transition(16).completion_event {
                         assert!(vm.consume_transition_completion(&mut host, true));
@@ -1467,6 +1641,9 @@ pub fn run_opening_scene_probe_with_audio(
             continue;
         }
         if include_transition && location.opcode == Some(0x65) {
+            pacing_scene =
+                location.origin == Some(script_identity.as_str()) && location.pc >= 10269;
+
             host.scene_snapshot = scene
                 .layer_order()
                 .iter()
@@ -1482,6 +1659,36 @@ pub fn run_opening_scene_probe_with_audio(
                 opening_instructions[&location.pc].operands,
             )
             .unwrap();
+            if pacing_scene {
+                let render =
+                    || render_scene(&scene, &noise_effects, host.face.as_deref(), location.pc);
+                let fade = if transition_parameters.effective_index() == 0
+                    && matches!(
+                        result,
+                        ScriptStepOutcome::TransitionDispatched { started: true, .. }
+                    ) {
+                    match transition_parameters.timing_plan(settings.speed).unwrap() {
+                        advhd_script::native_effects::TimingPlan::Start {
+                            primary_ticks,
+                            secondary_ticks,
+                        } => Some(SceneFade {
+                            duration_ticks: primary_ticks.max(1),
+                            delay_ticks: secondary_ticks,
+                        }),
+                        advhd_script::native_effects::TimingPlan::Clear => None,
+                    }
+                } else {
+                    None
+                };
+                if !update(SceneUpdate::Picture {
+                    pc: location.pc,
+                    fade,
+                    render: &render,
+                }) {
+                    return false;
+                }
+            }
+
             if vm.parallel_active() {
                 assert!(matches!(
                     result,
@@ -1539,6 +1746,9 @@ pub fn run_opening_scene_probe_with_audio(
             assert!(!vm.consume_transition_completion(&mut host, true));
             let mut completed = false;
             for _ in 0..1000 {
+                if pacing_scene && !update(SceneUpdate::Tick(16)) {
+                    return false;
+                }
                 let tick = vm.advance_transition(16);
                 if tick.completion_event {
                     completed = true;
@@ -1585,6 +1795,9 @@ pub fn run_opening_scene_probe_with_audio(
                 if extended_stop > 1207 {
                     let mut completed = false;
                     for _ in 0..1000 {
+                        if pacing_scene && !update(SceneUpdate::Tick(16)) {
+                            return false;
+                        }
                         if vm.advance_scene_shake(16) {
                             shake_completions += 1;
                         }
@@ -1664,6 +1877,13 @@ pub fn run_opening_scene_probe_with_audio(
                 let instruction = opening_instructions[&location.pc];
                 assert_eq!(instruction.opcode, 0x64);
                 assert_eq!(instruction.operands, [0]);
+                if location.origin == Some(script_identity.as_str()) && location.pc >= 10269 {
+                    let render =
+                        || render_scene(&scene, &noise_effects, host.face.as_deref(), location.pc);
+                    if !update(SceneUpdate::Capture { render: &render }) {
+                        return false;
+                    }
+                }
                 host.injected_capture = true;
                 vm.scene_captured(request.id).unwrap(); // test-only injected completion
                 executed.push(0x64);

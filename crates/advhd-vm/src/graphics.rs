@@ -93,6 +93,16 @@ pub trait PnaGraphicsHost: GraphicsHost {
     ) -> Result<Self::Payload, Self::Error>;
 }
 
+/// Replace the visible PNA leaf set after all requested assets are prepared.
+pub trait PnaCharacterHost: PnaGraphicsHost {
+    fn prepare_character_parts(
+        &mut self,
+        identity: &GraphicIdentity,
+        payload: &Self::Payload,
+        indices: &[i16],
+    ) -> Result<Self::Payload, Self::Error>;
+}
+
 struct GraphicRequest {
     resolved: ResolvedGraphic,
     kind: GraphicKind,
@@ -116,6 +126,7 @@ pub enum GraphicsStepError<E> {
     Host(E),
     Name(crate::NamedStringError),
     UnsupportedLayerEffect { pc: usize, id: i16 },
+    UnsupportedCharacterParts { pc: usize, mode: u8, visible: u8 },
 }
 
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
@@ -238,6 +249,55 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             },
             H::create_pna,
         )
+    }
+
+    pub fn step_character_parts<H: PnaCharacterHost, E>(
+        &mut self,
+        scene: &mut SceneState<StandardGraphic<H::Payload>, E>,
+        host: &mut H,
+        state: GraphicsHostState,
+    ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
+        use advhd_script::native_graphics::CharacterPartParameters;
+        if self.parallel_wait_pending() || self.location().opcode != Some(0x39) {
+            return self.step_with_graphics(scene, host, state, |_| None);
+        }
+        let pc = self.control.pc;
+        let index = self
+            .control
+            .program
+            .index(pc)
+            .map_err(|error| GraphicsStepError::Session(SessionError::Control(error)))?;
+        let instruction = self.control.program.instructions[index];
+        let parameters = CharacterPartParameters::parse(instruction.operands)
+            .expect("profile decoder validated opcode 39 operands");
+        let name = host
+            .decode_layer_name(parameters.layer_name)
+            .map_err(GraphicsStepError::Host)?;
+        if let Some(layer) = scene.layers.get_mut(&name) {
+            if layer.payload.kind == GraphicKind::Pna {
+                if parameters.mode != 2 || parameters.visible != 1 {
+                    return Err(GraphicsStepError::UnsupportedCharacterParts {
+                        pc,
+                        mode: parameters.mode,
+                        visible: parameters.visible,
+                    });
+                }
+                let indices: Vec<_> = parameters.indices().collect();
+                layer.payload.payload = host
+                    .prepare_character_parts(
+                        &layer.payload.identity,
+                        &layer.payload.payload,
+                        &indices,
+                    )
+                    .map_err(GraphicsStepError::Host)?;
+            }
+        }
+        self.control.pc = instruction.next_pc;
+        Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+            from: pc,
+            to: instruction.next_pc,
+            opcode: 0x39,
+        }))
     }
 
     fn apply_graphic<H: GraphicsHost, E>(

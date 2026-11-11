@@ -1,12 +1,17 @@
 //! CPU still-frame reference for the development probe. No platform APIs.
-//! Only positive, unrotated standard images are supported; this is not a
-//! transition/PNA renderer. Sampling is nearest-neighbour, not D3D filtering.
+//! Positive scale and planar rotation with nearest-neighbour CPU sampling.
 
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     /// Opaque 0xAARRGGBB pixels in top-to-bottom order.
     pub argb: Vec<i32>,
+}
+
+pub(crate) struct LayerTransform {
+    pub position: [f32; 2],
+    pub scale: [f32; 2],
+    pub z_degrees: f32,
 }
 
 impl Frame {
@@ -55,6 +60,32 @@ impl Frame {
         color: [f32; 4],
         effects: &[advhd_vm::LayerEffect],
     ) {
+        self.standard_transformed(
+            size,
+            rgba,
+            LayerTransform {
+                position,
+                scale,
+                z_degrees: 0.0,
+            },
+            color,
+            effects,
+        );
+    }
+
+    pub(crate) fn standard_transformed(
+        &mut self,
+        size: [u32; 2],
+        rgba: &[u8],
+        transform: LayerTransform,
+        color: [f32; 4],
+        effects: &[advhd_vm::LayerEffect],
+    ) {
+        let LayerTransform {
+            position,
+            scale,
+            z_degrees,
+        } = transform;
         let [w, h] = size;
         assert!(w > 0 && h > 0);
         assert_eq!(rgba.len() as u64, u64::from(w) * u64::from(h) * 4);
@@ -63,6 +94,10 @@ impl Frame {
         assert!(color.iter().all(|value| value.is_finite()));
         let left = position[0] + w as f32 * 0.5 * (1.0 - scale[0]);
         let top = position[1] + h as f32 * 0.5 * (1.0 - scale[1]);
+        let centre = [w as f32 * 0.5, h as f32 * 0.5];
+        assert!(z_degrees.is_finite());
+        // Native 48B647 multiplies degrees by this f32 radians coefficient.
+        let (sin, cos) = (z_degrees * f32::from_bits(0x3c8efa35)).sin_cos();
         let postprocess = effects
             .iter()
             .any(|effect| *effect != advhd_vm::LayerEffect::Monochrome);
@@ -72,13 +107,22 @@ impl Frame {
             Vec::new()
         };
         for y in 0..self.height {
-            let sy = ((y as f32 + 0.5 - top) / scale[1]).floor();
-            if sy < 0.0 || sy >= h as f32 {
+            let unrotated_y = ((y as f32 + 0.5 - top) / scale[1]).floor();
+            if z_degrees == 0.0 && !(0.0..h as f32).contains(&unrotated_y) {
                 continue;
             }
             for x in 0..self.width {
-                let sx = ((x as f32 + 0.5 - left) / scale[0]).floor();
-                if sx < 0.0 || sx >= w as f32 {
+                let (sx, sy) = if z_degrees == 0.0 {
+                    (((x as f32 + 0.5 - left) / scale[0]).floor(), unrotated_y)
+                } else {
+                    let dx = (x as f32 + 0.5 - position[0] - centre[0]) / scale[0];
+                    let dy = (y as f32 + 0.5 - position[1] - centre[1]) / scale[1];
+                    (
+                        (centre[0] + cos * dx - sin * dy).floor(),
+                        (centre[1] + sin * dx + cos * dy).floor(),
+                    )
+                };
+                if !(0.0..w as f32).contains(&sx) || !(0.0..h as f32).contains(&sy) {
                     continue;
                 }
                 let src = &rgba[((sy as usize * w as usize + sx as usize) * 4)..][..4];
@@ -199,6 +243,26 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn positive_z_rotation_moves_right_of_centre_up() {
+        let mut frame = Frame::black(3, 3);
+        let mut rgba = [0; 36];
+        rgba[20..24].copy_from_slice(&[255, 0, 0, 255]);
+        frame.standard_transformed(
+            [3, 3],
+            &rgba,
+            LayerTransform {
+                position: [0.0; 2],
+                scale: [1.0; 2],
+                z_degrees: 90.0,
+            },
+            [1.0; 4],
+            &[],
+        );
+        assert_eq!(frame.argb[1], 0xffff0000_u32 as i32);
+        assert_eq!(frame.argb[5], 0xff000000_u32 as i32);
+    }
+
     #[test]
     fn blur_uses_transparent_layer_target_before_scene_blend() {
         use advhd_vm::LayerEffect::{BlurHorizontal, BlurVertical};

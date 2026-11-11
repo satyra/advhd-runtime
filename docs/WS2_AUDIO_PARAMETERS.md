@@ -188,3 +188,10 @@ Rust测试嵌入原代码输出的整数和f32位模式，不以另一份手写�
 `round57-sound-loop-tags.py/.json` 记录长度和散列。因此SEZ075的control_u8=1
 在本样本上不引入标签循环区间，现有PcmVoice的整段-1循环可复用。
 这不放开带标签的资源或control_u8=2的起始seek行为。
+
+
+## Android 快存、快读与取消音效
+
+LegacyGame.local.luac root PC128–135 构建 g_SysSEName，cursor 为 SYS01.ogg，cancel/error 为 SYS02.ogg，ok/qsave/qload 为 SYS03.ogg。child89 的快存以 systemse 槽、getSoundArcFileName 的返回值、qsave 文件与 getSoundVolume 的整数调用 SndPlay。原 ArcFileName.local.lua 对三文件的 systemse 路由均返回 Se.arc。
+
+Android 宿主以独立 systemse 槽播放对应原文件的档案片段，快存、读档及覆盖对话取消已接线。当前使用探针的单位音量，并保留已有剧情音轨和重放声音过滤。原光标移动、原 UI 动画及游戏配置音量仍需要接入。

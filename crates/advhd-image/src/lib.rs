@@ -1,6 +1,8 @@
 //! Read-only PNAP metadata, embedded image bytes, and raw PNG pixel decoding.
 
+mod character;
 mod parse;
+pub use character::CharacterImageError;
 mod png_decode;
 
 pub use png_decode::{

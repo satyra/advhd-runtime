@@ -1,18 +1,21 @@
 use jni::{
     objects::{JObject, JString},
-    sys::{jintArray, jlong, jstring},
+    sys::{jboolean, jint, jintArray, jlong, jstring},
     JNIEnv,
 };
 use std::{
+    cell::Cell,
     path::Path,
     sync::{
-        mpsc::{self, Receiver, Sender, TryRecvError},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
         Mutex, OnceLock,
     },
+    time::{Duration, Instant},
 };
 
 enum Input {
     Advance(u64),
+    Foreground(bool),
     Cancel,
 }
 struct Session {
@@ -25,7 +28,7 @@ fn session() -> &'static Mutex<Option<Session>> {
     SESSION.get_or_init(|| Mutex::new(None))
 }
 
-fn start(root: String) -> Result<(), String> {
+fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(), String> {
     let mut current = session().lock().map_err(|e| e.to_string())?;
     if current.is_some() {
         return Err("Session already running; close this activity before restarting".into());
@@ -51,11 +54,18 @@ fn start(root: String) -> Result<(), String> {
     std::thread::spawn(move || {
         // Assertions belong to the shared regression probe. Catch only at this
         // development worker boundary, and expose failures to the UI explicitly.
-        let result = std::panic::catch_unwind(|| {
-            advhd_probe::run_opening_scene_probe_with_audio(
+        let scope = advhd_probe::ProbeScope::through_tilted_character();
+        let end_pc = scope.extended_stop;
+        let foreground = Cell::new(initially_foreground);
+        let replaying = Cell::new(restore_to > 0);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            advhd_probe::run_opening_scene_probe_with_updates(
                 &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
-                advhd_probe::ProbeScope::through_courtyard(),
+                scope,
                 |text, wait, can_continue, frame| {
+                    if wait.next_pc == restore_to as usize {
+                        replaying.set(false);
+                    }
                     let body = String::from_utf16(&text.markup.text).expect("validated text");
                     if events
                         .send((
@@ -73,23 +83,14 @@ fn start(root: String) -> Result<(), String> {
                         match input.recv() {
                             Ok(Input::Advance(id)) if id == wait.id => return true,
                             Ok(Input::Advance(_)) => continue,
+                            Ok(Input::Foreground(value)) => foreground.set(value),
                             Ok(Input::Cancel) | Err(_) => return false,
                         }
                     }
                 },
                 |bgm| {
                     let event = match bgm {
-                        advhd_probe::AudioEvent::Play(track) => format!(
-                            "A\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                            track.slot,
-                            track.archive,
-                            track.offset,
-                            track.length,
-                            track.looping,
-                            track.base_volume,
-                            track.fade_in_ticks,
-                            track.delay_ticks
-                        ),
+                        advhd_probe::AudioEvent::Play(track) => audio_play_event(track),
                         advhd_probe::AudioEvent::Stop { slot, fade_ticks } => {
                             format!("F\t{slot}\t{fade_ticks}")
                         }
@@ -98,10 +99,31 @@ fn start(root: String) -> Result<(), String> {
                     };
                     let _ = events.send((event, None));
                 },
+                |update| {
+                    if replaying.get() {
+                        return true;
+                    }
+                    match update {
+                        advhd_probe::SceneUpdate::Capture { render } => {
+                            events.send(("C".into(), Some(render()))).is_ok()
+                        }
+                        advhd_probe::SceneUpdate::Picture { pc, fade, render } => {
+                            let (duration, delay) = fade
+                                .map(|fade| (fade.duration_ticks, fade.delay_ticks))
+                                .unwrap_or_default();
+                            events
+                                .send((format!("V\t{pc}\t{duration}\t{delay}"), Some(render())))
+                                .is_ok()
+                        }
+                        advhd_probe::SceneUpdate::Tick(delta) => {
+                            wait_scene_tick(&input, &foreground, delta)
+                        }
+                    }
+                },
             )
-        });
+        }));
         let outcome = match result {
-            Ok(true) => "D\t已到达第五十四句".into(),
+            Ok(true) => format!("D\t已到达 PC{end_pc}"),
             Ok(false) => "D\t已停止".into(),
             Err(error) => format!(
                 "E\tProbe failed: {}",
@@ -123,6 +145,83 @@ fn start(root: String) -> Result<(), String> {
     Ok(())
 }
 
+fn wait_scene_tick(input: &Receiver<Input>, foreground: &Cell<bool>, ticks: u32) -> bool {
+    let mut remaining = Duration::from_millis(u64::from(ticks));
+    loop {
+        let message = if foreground.get() {
+            let started = Instant::now();
+            let result = input.recv_timeout(remaining);
+            remaining = remaining.saturating_sub(started.elapsed());
+            match result {
+                Ok(message) => message,
+                Err(RecvTimeoutError::Timeout) => return true,
+                Err(RecvTimeoutError::Disconnected) => return false,
+            }
+        } else {
+            match input.recv() {
+                Ok(message) => message,
+                Err(_) => return false,
+            }
+        };
+        match message {
+            Input::Cancel => return false,
+            Input::Foreground(value) => foreground.set(value),
+            Input::Advance(_) => {}
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeForeground(
+    _: JNIEnv,
+    _: JObject,
+    foreground: jboolean,
+) {
+    if let Ok(current) = session().lock() {
+        if let Some(session) = &*current {
+            let _ = session.input.send(Input::Foreground(foreground != 0));
+        }
+    }
+}
+
+fn audio_play_event(track: advhd_probe::AudioPlayback) -> String {
+    format!(
+        "A\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        track.slot,
+        track.archive,
+        track.offset,
+        track.length,
+        track.looping,
+        track.base_volume,
+        track.fade_in_ticks,
+        track.delay_ticks
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeSystemSound(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    cue: JString,
+) -> jstring {
+    let result = (|| -> Result<jstring, String> {
+        let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
+        let cue = String::from(env.get_string(&cue).map_err(|e| e.to_string())?);
+        let track = advhd_probe::opening_system_sound(Path::new(&root), &cue)?;
+        env.new_string(audio_play_event(track))
+            .map(|s| s.into_raw())
+            .map_err(|e| e.to_string())
+    })();
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 fn throw(env: &mut JNIEnv<'_>, message: String) {
     // If allocating the Java exception fails, JNI already leaves an exception
     // pending. Never unwind through the JNI ABI.
@@ -133,12 +232,14 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
     mut env: JNIEnv,
     _: JObject,
     root: JString,
+    restore_to: jint,
+    foreground: jboolean,
 ) {
     let result = env
         .get_string(&root)
         .map(String::from)
         .map_err(|e| e.to_string())
-        .and_then(start);
+        .and_then(|root| start(root, restore_to, foreground != 0));
     if let Err(e) = result {
         throw(&mut env, e);
     }
@@ -173,7 +274,7 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativePoll(
         }
     }
 }
-/// Consume the frame paired with the most recent text event. Header: width,
+/// Consume the frame paired with the most recent visual or text event. Header: width,
 /// height; remaining integers are opaque ARGB. No commercial resources in APK.
 #[no_mangle]
 pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeTakeFrame(

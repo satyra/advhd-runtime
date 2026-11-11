@@ -51,3 +51,10 @@ Rust回归 `real_co_01_name_lc_uses_parsed_length_and_center_but_caches_raw_cont
 CO_01 PC14810 的 0x14 记录行号 34、声音匹配键 char、48 字节 NUL 终止前的 GBK 正文和末字节 FF，结构后继为 PC14870。正文含 %P 而无 %K。原 457860 的空姓名、无声音关联、E0=0 和 E0=1 两组隔离探针都写入第 34 位，调用 SetMessageColor、4C6720 和 4C6AD0。原处理器跳过可见文字提交与输入注册，返回 0。原 44B0F0 走空覆盖树清理路径。配置、声音查询与历史调用参数边界为替身，探针使用合成文本，不分发原正文。
 
 Rust 保存归档检查点和已读位，保留上一个可见文本记录，无需点击即可执行 PC14870 的 3 秒计时。Android 将条目纳入回看。正常点击文本的历史、显示和等待行为保留。原版的道具图片转场动画仍需设备渲染接入。
+
+
+## 对话头像 32
+
+CO_01 PC18968、20074、20380 各带一个 NUL 结束的 ASCII 名称，分别为 FC01_02CA_AA20、FC01_02CA_AA15、FC01_02CA_AA16。PC19093、20205、20497 是空串。没有其他操作数。原 45B5D0 分离路径和基名，非空名称追加 .png，再比较 engine+160 的缓存。相同值跳过回调。47BF20 调用 Lua faceRead，空资源以 .png 标记传入。Rust 支持这组无路径、无扩展名的实际名称和空串，保留独立头像缓存。
+
+LegacyGame.local.luac root PC621 绑定 faceRead 为 child75（偏移 98815）。非空分支调用 getGraphicsArcFileName，插入 system/MsgFace 标准层，按 g_MSWFacePos 设置位置，再调整 Txt01 的顺序。root PC176–179 设置 x=0、y=451。空标记调用 removeLayer。实际执行 ArcFileName.local.lua 得到 Chip5.arc，首条原头像为 227×269 PNG。Rust 用同一坐标把头像绘制在对话文字下面，空串移除，仅支持此处已确认的布局。

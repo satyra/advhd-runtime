@@ -28,20 +28,26 @@ import java.io.FileInputStream
  */
 class MainActivity : Activity() {
     companion object { init { System.loadLibrary("advhd_android_probe") } }
-    private external fun nativeStart(root: String)
+    private external fun nativeStart(root: String, restoreTo: Int, foreground: Boolean)
+    private external fun nativeForeground(foreground: Boolean)
     private external fun nativePoll(): String
     private external fun nativeTakeFrame(): IntArray
     private external fun nativeAdvance(id: Long)
     private external fun nativeStop()
+    private external fun nativeSystemSound(root: String, cue: String): String
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var status: TextView
     private lateinit var subtitle: TextView
     private lateinit var speaker: TextView
     private lateinit var background: ImageView
+    private lateinit var transitionOverlay: ImageView
+    private var capturedFrame: Bitmap? = null
+    private var crossfade: ValueAnimator? = null
     private lateinit var saveButton: Button
     private lateinit var loadButton: Button
     private var waitId: Long? = null
     private var currentPc: Int? = null
+    private var dialogueHidden = false
     private var restorePc: Int? = null
     private val dialogueHistory = mutableListOf<String>()
     private val restoredSounds = mutableMapOf<String, String>()
@@ -50,7 +56,8 @@ class MainActivity : Activity() {
     private fun sampleIdentity(pc: Int): String =
         (listOf("AdvHD.cmv", "Chip1.arc", "Chip2.arc", "Chip3.arc", "Chip4.arc",
             "Chip7.arc", "Rio.arc", "Bgm.arc", "Se.arc") +
-            if (pc >= 9435) listOf("Voice.arc") else emptyList()).joinToString(":") {
+            (if (pc >= 9435) listOf("Voice.arc") else emptyList()) +
+            (if (pc >= 19090) listOf("Chip5.arc") else emptyList())).joinToString(":") {
             val file = File(gameRoot, it)
             "${file.length()}@${file.lastModified()}"
         }
@@ -119,6 +126,16 @@ class MainActivity : Activity() {
         if (playback == Playback.ReadOnly && !displayedWasSeen) playback = Playback.Manual
     }
 
+    private fun playSystemCue(cue: String) {
+        try {
+            playAudio(nativeSystemSound(gameRoot.absolutePath, cue), systemCue = true)
+        } catch (e: IllegalStateException) {
+            status.text = "界面音效失败：${e.message}"
+        } catch (e: java.io.IOException) {
+            status.text = "界面音效失败：${e.message}"
+        }
+    }
+
     private fun checkpointKey(slot: Int, field: String): String =
         if (slot == 1) field else "slot_${slot}_$field"
 
@@ -133,6 +150,7 @@ class MainActivity : Activity() {
             .commit()
         loadButton.isEnabled = checkpointPc(1) != null
         status.text = if (saved) "已存档 · PC $pc" else "写入存档失败"
+        playSystemCue(if (saved) "qsave" else "error")
     }
 
     private fun loadCheckpoint(slot: Int) {
@@ -143,6 +161,7 @@ class MainActivity : Activity() {
         }
         try {
             startOpening(pc)
+            playSystemCue("qload")
         } catch (e: IllegalStateException) {
             status.text = "读档失败：${e.message}"
         }
@@ -166,7 +185,7 @@ class MainActivity : Activity() {
                     AlertDialog.Builder(this@MainActivity)
                         .setMessage("覆盖存档 $slot？")
                         .setPositiveButton("覆盖") { _, _ -> saveCheckpoint(slot) }
-                        .setNegativeButton("取消", null)
+                        .setNegativeButton("取消") { _, _ -> playSystemCue("cancel") }
                         .show()
                 } else if (save) {
                     saveCheckpoint(slot)
@@ -187,12 +206,15 @@ class MainActivity : Activity() {
         running = false
         waitId = null
         currentPc = null
+        dialogueHidden = false
         restorePc = null
         dialogueHistory.clear()
         restoredSounds.clear()
         subtitle.isClickable = false
         saveButton.isEnabled = false
         background.setImageDrawable(null)
+        clearCrossfade()
+        capturedFrame = null
         subtitle.text = ""
         subtitle.visibility = android.view.View.VISIBLE
         speaker.text = ""
@@ -208,7 +230,7 @@ class MainActivity : Activity() {
         } else {
             mutableSetOf()
         }
-        nativeStart(gameRoot.absolutePath)
+        nativeStart(gameRoot.absolutePath, target ?: 0, foreground)
         running = true
         status.text = if (target == null) "正在开始游戏…" else "正在恢复存档…"
         handler.post(poll)
@@ -239,12 +261,12 @@ class MainActivity : Activity() {
         audioVoices.toList().forEach(::releaseVoice)
     }
 
-    private fun playAudio(event: String) {
+    private fun playAudio(event: String, systemCue: Boolean = false) {
         val fields = event.split('\t')
         val slot = fields[1]
         val archive = fields[2]
         val music = archive == "Bgm.arc"
-        if (!music && restorePc != null) {
+        if (!systemCue && !music && restorePc != null) {
             if (archive == "Voice.arc" || fields[5].toBooleanStrict()) restoredSounds[slot] = event
             return
         }
@@ -333,6 +355,45 @@ class MainActivity : Activity() {
         if (!foreground) fade.pause()
     }
 
+    private fun nativeBitmap(pixels: IntArray): Bitmap =
+        Bitmap.createBitmap(pixels, 2, pixels[0], pixels[0], pixels[1], Bitmap.Config.ARGB_8888)
+
+    private fun applyNativeFrame(): Int {
+        val pixels = nativeTakeFrame()
+        background.setImageBitmap(nativeBitmap(pixels))
+        return pixels.contentHashCode()
+    }
+
+    private fun clearCrossfade() {
+        val active = crossfade
+        crossfade = null
+        active?.cancel()
+        transitionOverlay.setImageDrawable(null)
+    }
+
+    private fun startCrossfade(duration: Long, delay: Long) {
+        val capture = checkNotNull(capturedFrame) { "转场缺少捕获画面" }
+        transitionOverlay.setImageBitmap(capture)
+        transitionOverlay.alpha = 1f
+        val animator = ValueAnimator.ofFloat(1f, 0f).apply {
+            this.duration = duration
+            startDelay = delay
+            interpolator = LinearInterpolator()
+            addUpdateListener { transitionOverlay.alpha = it.animatedValue as Float }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (crossfade === animation) {
+                        crossfade = null
+                        transitionOverlay.setImageDrawable(null)
+                    }
+                }
+            })
+        }
+        crossfade = animator
+        animator.start()
+        if (!foreground) animator.pause()
+    }
+
     private val poll = object : Runnable {
         override fun run() {
             if (!running) return
@@ -341,9 +402,21 @@ class MainActivity : Activity() {
                 if (event.isNotEmpty()) {
                     when (event.substringBefore('\t')) {
                         "A" -> playAudio(event)
-                        "N" -> { speaker.text = event.substringAfter('\t'); speaker.visibility = if (subtitle.visibility != android.view.View.VISIBLE) android.view.View.INVISIBLE else if (speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE }
+                        "N" -> { speaker.text = event.substringAfter('\t'); speaker.visibility = if (dialogueHidden || speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE }
                         "F" -> stopAudio(event)
                         "H" -> dialogueHistory.add(event.substringAfter('\t'))
+                        "C" -> capturedFrame = nativeBitmap(nativeTakeFrame())
+                        "V" -> {
+                            val fields = event.split('\t')
+                            clearCrossfade()
+                            applyNativeFrame()
+                            val duration = fields[2].toLong()
+                            if (duration != 0L) startCrossfade(duration, fields[3].toLong())
+                            subtitle.text = ""
+                            subtitle.visibility = android.view.View.INVISIBLE
+                            speaker.visibility = android.view.View.GONE
+                            status.text = "演出 · PC ${fields[1]}"
+                        }
                         "T" -> {
                             val fields = event.split('\t', limit = 5)
                             val pc = fields[2].toInt()
@@ -359,16 +432,18 @@ class MainActivity : Activity() {
                             restorePc = null
                             val pendingSounds = restoredSounds.values.toList()
                             restoredSounds.clear()
-                            pendingSounds.forEach(::playAudio)
+                            pendingSounds.forEach { playAudio(it) }
                             currentPc = pc
                             noteDisplayedPage(pc)
-                            val pixels = nativeTakeFrame()
-                            val image = Bitmap.createBitmap(pixels, 2, pixels[0], pixels[0], pixels[1], Bitmap.Config.ARGB_8888)
-                            background.setImageBitmap(image)
+                            clearCrossfade()
+                            val pixelHash = applyNativeFrame()
+                            android.util.Log.d("AdvHDFrame", "pc=$pc pixels=$pixelHash")
                             subtitle.text = fields[4]
+                            subtitle.visibility = if (dialogueHidden) android.view.View.INVISIBLE else android.view.View.VISIBLE
+                            speaker.visibility = if (dialogueHidden || speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
                             waitId = if (fields[3].toBooleanStrict()) fields[1].toLong() else null
                             status.text = "真实脚本 · PC ${fields[2]} · " +
-                                if (waitId != null) "点击字幕继续" else "第五十四句已显示"
+                                if (waitId != null) "点击字幕继续" else "当前片段已结束"
                             subtitle.isClickable = waitId != null
                             saveButton.isEnabled = true
                             scheduleAutomaticAdvance()
@@ -416,11 +491,13 @@ class MainActivity : Activity() {
         saveButton = Button(this).apply {
             text = "存档"
             isEnabled = false
+            isSoundEffectsEnabled = false
             setOnClickListener { saveCheckpoint(1) }
         }
         loadButton = Button(this).apply {
             text = "读档"
             isEnabled = checkpointPc(1) != null
+            isSoundEffectsEnabled = false
             setOnClickListener { loadCheckpoint(1) }
         }
         val slots = Button(this).apply {
@@ -440,7 +517,7 @@ class MainActivity : Activity() {
                                 add("停止自动播放")
                             }
                         }
-                        add(if (subtitle.visibility == android.view.View.VISIBLE) "隐藏对话" else "显示对话")
+                        add(if (dialogueHidden) "显示对话" else "隐藏对话")
                         add("返回开始画面")
                     }
                 }
@@ -462,10 +539,12 @@ class MainActivity : Activity() {
                             .setMessage(dialogueHistory.joinToString("\n\n"))
                             .setPositiveButton("关闭", null).show()
                         "隐藏对话" -> {
+                            dialogueHidden = true
                             subtitle.visibility = android.view.View.INVISIBLE
                             speaker.visibility = android.view.View.INVISIBLE
                         }
                         "显示对话" -> {
+                            dialogueHidden = false
                             subtitle.visibility = android.view.View.VISIBLE
                             speaker.visibility = if (speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
                         }
@@ -532,6 +611,11 @@ class MainActivity : Activity() {
             contentDescription = "Rust 虚拟机当前场景"
         }
         scene.addView(background, FrameLayout.LayoutParams(-1, -1))
+        transitionOverlay = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        scene.addView(transitionOverlay, FrameLayout.LayoutParams(-1, -1))
         scene.addView(subtitle, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         layout.addView(scene, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(layout)
@@ -539,6 +623,8 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         foreground = true
+        nativeForeground(true)
+        crossfade?.resume()
         for (voice in audioVoices.toList()) {
             if (voice.ready && voice.started) voice.player.start()
             voice.fade?.resume()
@@ -552,6 +638,8 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         foreground = false
+        nativeForeground(false)
+        crossfade?.pause()
         handler.removeCallbacks(automaticAdvance)
         for (voice in audioVoices) {
             voice.fade?.pause()
@@ -566,6 +654,8 @@ class MainActivity : Activity() {
         handler.removeCallbacks(poll)
         nativeStop()
         handler.removeCallbacks(automaticAdvance)
+        clearCrossfade()
+        capturedFrame = null
         super.onDestroy()
     }
 }

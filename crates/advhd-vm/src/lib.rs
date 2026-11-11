@@ -16,7 +16,9 @@ pub use named_strings::{
 };
 mod clear_layer;
 pub use animation_scalar::{AnimationCurve, OneShotAnimationScalar};
+mod face;
 mod graphics;
+pub use face::{FaceError, FaceHost};
 mod pna_animation;
 pub use pna_animation::{
     PnaAnimationBank, PnaKey, PnaKeyError, PnaPlayError, PnaStepError, PnaTrack,
@@ -28,7 +30,7 @@ pub use position_animation::{
 mod scene;
 pub use graphics::{
     GraphicIdentity, GraphicKind, GraphicsHost, GraphicsHostState, GraphicsStepError, LayerEffect,
-    PnaGraphicsHost, ResolvedGraphic, StandardGraphic,
+    PnaCharacterHost, PnaGraphicsHost, ResolvedGraphic, StandardGraphic,
 };
 pub use scene::{NamedSceneEvent, SceneLayer, SceneState};
 mod coverage;

@@ -31,9 +31,9 @@ impl Default for PngDecodeLimits {
 /// Raw PNG samples expanded to RGBA8, without color or alpha correction.
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
 }
 
 impl DecodedImage {
