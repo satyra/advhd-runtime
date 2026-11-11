@@ -577,7 +577,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     }
     fn render_scene(
         scene: &SceneState<StandardGraphic<ImagePayload>, ()>,
-        noise_effects: &BTreeMap<Vec<u16>, noise::NoiseEffect>,
+        noise_effects: &noise::NamedEffects,
         face: Option<&advhd_image::DecodedImage>,
         pc: usize,
     ) -> Frame {
@@ -657,10 +657,14 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 &g.effects,
                 mask,
             );
-            for effect in noise_effects.values() {
-                if &effect.first_layer == name {
-                    assert_eq!(effect.first_layer, effect.second_layer);
-                    frame.film_noise(effect);
+            for effect in noise_effects.effects().values() {
+                match effect {
+                    noise::NamedEffect::Noise(effect) if &effect.first_layer == name => {
+                        assert_eq!(effect.first_layer, effect.second_layer);
+                        frame.film_noise(effect);
+                    }
+                    noise::NamedEffect::Rain(effect) if &effect.layer == name => frame.rain(effect),
+                    _ => {}
                 }
             }
         }
@@ -1113,7 +1117,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         vm: &mut NativeScriptVm<'_, '_>,
         host: &mut Host<'_>,
         scene: &SceneState<StandardGraphic<ImagePayload>, ()>,
-        noise: &BTreeMap<Vec<u16>, noise::NoiseEffect>,
+        noise: &noise::NamedEffects,
         pending: &mut Option<AsyncSceneTransition>,
         update: &mut impl FnMut(SceneUpdate<'_>) -> bool,
     ) -> bool {
@@ -1623,12 +1627,13 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let mut delivered_input = None;
     let mut queued_input = None;
     let mut executed = vec![];
-    let mut noise_effects: BTreeMap<Vec<u16>, advhd_vm::noise::NoiseEffect> = BTreeMap::new();
+    let mut noise_effects = noise::NamedEffects::default();
     let mut shake_draws = Vec::new();
     let mut shake_completions = 0;
     let mut unsealed_animation_batch = false;
     let mut parallel_boundary = false;
     let mut parallel_ticks = 0_u32;
+    let mut idle_effect_ticks = 0_u32;
     let mut parallel_text_wait: Option<advhd_vm::TextWait> = None;
     let mut pacing_scene = false;
     let mut transferred = false;
@@ -1682,6 +1687,24 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     if !update(SceneUpdate::Tick(16)) {
                         return false;
                     }
+                    let rain_moved = noise_effects.advance(16);
+                    idle_effect_ticks = idle_effect_ticks.wrapping_add(1);
+                    if rain_moved
+                        && idle_effect_ticks.is_multiple_of(4)
+                        && !vm
+                            .scene_shake()
+                            .is_some_and(|s| s.uses_frame_effect() && s.active())
+                    {
+                        let render = || {
+                            render_scene(&scene, &noise_effects, host.face.as_deref(), wait.from)
+                        };
+                        if !update(SceneUpdate::Motion {
+                            pc: wait.from,
+                            render: &render,
+                        }) {
+                            return false;
+                        }
+                    }
                     if vm
                         .scene_shake()
                         .is_some_and(|s| s.uses_frame_effect() && s.active())
@@ -1721,6 +1744,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 }
                 vm.advance_timers(16);
                 vm.consume_timer_events();
+                noise_effects.advance(16);
                 let finished = vm.advance_animations(&mut scene, 16, 16, -1);
                 vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                     .unwrap();
@@ -1964,7 +1988,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 .then(|| vm.scene_shake())
                 .flatten()
                 .filter(|s| s.uses_frame_effect() && s.active());
-            let parallel_wait = can_continue && (vm.parallel_active() || shake.is_some());
+            let parallel_wait = can_continue
+                && (vm.parallel_active()
+                    || shake.is_some()
+                    || (pacing_scene && noise_effects.has_rain()));
             if parallel_wait && !update(SceneUpdate::ParallelTextVisible { id: wait.id }) {
                 return false;
             }
@@ -2084,6 +2111,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     }
                     vm.advance_timers(16);
                     vm.consume_timer_events();
+                    noise_effects.advance(16);
                     vm.advance_animations(&mut scene, 16, 16, -1);
                     vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                         .unwrap();
@@ -2500,6 +2528,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     if pacing_scene && !update(SceneUpdate::Tick(16)) {
                         return false;
                     }
+                    noise_effects.advance(16);
                     let count = vm.advance_animations(&mut scene, 16, 16, -1);
                     if pacing_scene
                         && async_scene_transition.is_none()
@@ -2942,6 +2971,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                                 shake_draws.push(offset);
                             }
                         }
+                        noise_effects.advance(16);
                         let finished = vm.advance_animations(&mut scene, 16, 16, -1);
                         vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                             .unwrap();
@@ -2990,11 +3020,14 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     assert!(completed, "timer exceeded frame budget");
                 } else {
                     for _ in 0..31 {
+                        noise_effects.advance(16);
                         vm.advance_animations(&mut scene, 16, 16, -1);
                     }
+                    noise_effects.advance(3);
                     vm.advance_animations(&mut scene, 3, 16, -1);
                     assert_eq!(vm.advance_timers(499), 0);
                     assert_eq!(vm.consume_timer_events(), 0);
+                    noise_effects.advance(1);
                     vm.advance_animations(&mut scene, 1, 16, -1);
                     assert_eq!(vm.advance_timers(1), 1);
                     assert_eq!(
@@ -3215,7 +3248,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         assert_eq!(vm.location().pc, extended_stop);
         assert!(vm.pending_text().is_none());
         assert_eq!(text_state.history.records().len(), 21);
-        assert!(noise_effects.is_empty());
+        assert!(noise_effects.effects().is_empty());
         assert!(!audio
             .as_ref()
             .unwrap()
@@ -3228,7 +3261,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         assert_eq!(vm.location().pc, extended_stop);
         assert!(vm.pending_text().is_some());
         assert_eq!(text_state.history.records().len(), 21);
-        assert_eq!(noise_effects.len(), 1);
+        assert_eq!(noise_effects.effects().len(), 1);
         return true;
     }
     if extended_stop == 9435 {

@@ -83,6 +83,102 @@ fn shatter_triangle(
 }
 
 impl Frame {
+    pub(crate) fn rain(&mut self, effect: &advhd_vm::rain::RainEffect) {
+        let config = effect.config;
+        let forward = std::array::from_fn::<_, 3, _>(|i| config.target[i] - config.eye[i]);
+        let length = forward.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let [_, fy, fz] = forward.map(|v| v / length);
+        let right = fz.signum();
+        let up = [0.0, right * fz, -right * fy];
+        let lens = (f32::from_bits(0x3f32b8c2) * 0.5).tan().recip();
+        let width = self.width as f32;
+        let height = self.height as f32;
+        let project = |p: [f32; 3]| {
+            let y = p[1] - config.eye[1];
+            let z = p[2] - config.eye[2];
+            let depth = y * fy + z * fz;
+            [
+                p[0] * right * lens * width / height,
+                (y * up[1] + z * up[2]) * lens,
+                depth,
+            ]
+        };
+
+        for particle in &effect.particles {
+            let alpha = (particle.opacity(config).clamp(0.0, 1.0) * 255.0).round() / 255.0;
+            if alpha == 0.0 {
+                continue;
+            }
+            let [yaw, pitch, roll] = particle.yaw_pitch_roll;
+            let (sy, cy) = yaw.sin_cos();
+            let (sp, cp) = pitch.sin_cos();
+            let (sr, cr) = roll.sin_cos();
+            let offset = [-sr * cy + cr * sp * sy, cr * cp, sr * sy + cr * sp * cy]
+                .map(|component| component * particle.scale * 0.5);
+            let mut a = project(std::array::from_fn(|i| particle.position[i] - offset[i]));
+            let mut b = project(std::array::from_fn(|i| particle.position[i] + offset[i]));
+            let near = 0.001;
+            if a[2] < near && b[2] < near {
+                continue;
+            }
+            if a[2] < near {
+                let t = (near - a[2]) / (b[2] - a[2]);
+                a = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
+            }
+            if b[2] < near {
+                let t = (near - b[2]) / (a[2] - b[2]);
+                b = std::array::from_fn(|i| b[i] + (a[i] - b[i]) * t);
+            }
+            let canvas = |p: [f32; 3]| {
+                [
+                    (p[0] / p[2] + 1.0) * width * 0.5,
+                    (1.0 - p[1] / p[2]) * height * 0.5,
+                ]
+            };
+            self.rain_line(canvas(a), canvas(b), alpha, config.rgb);
+        }
+    }
+
+    fn rain_line(&mut self, a: [f32; 2], b: [f32; 2], alpha: f32, rgb: [f32; 3]) {
+        let steep = (b[1] - a[1]).abs() > (b[0] - a[0]).abs();
+        let major = usize::from(steep);
+        let minor = 1 - major;
+        let [a, b] = if a[major] <= b[major] { [a, b] } else { [b, a] };
+        let extent = [self.width, self.height];
+        let first = (a[major].floor() as i32).max(0);
+        let last = (b[major].floor() as i32).min(extent[major] as i32 - 1);
+        let span = b[major] - a[major];
+        for index in first..=last {
+            let sample = index as f32 + 0.5;
+            let t = if span > 0.0 {
+                ((sample - a[major]) / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let value = a[minor] + (b[minor] - a[minor]) * t - 0.5;
+            let base = value.floor();
+            let fraction = value - base;
+            let length = (b[major].min(index as f32 + 1.0) - a[major].max(index as f32)).max(0.0);
+            for (step, weight) in [(0, 1.0 - fraction), (1, fraction)] {
+                let neighbor = base as i32 + step;
+                if !(0..extent[minor] as i32).contains(&neighbor) {
+                    continue;
+                }
+                let [x, y] = if steep {
+                    [neighbor, index]
+                } else {
+                    [index, neighbor]
+                };
+                let pixel = &mut self.argb[y as usize * self.width as usize + x as usize];
+                let opacity = alpha * weight * length;
+                let dst = unpack_rgb(*pixel);
+                *pixel = pack_rgb(std::array::from_fn(|i| {
+                    dst[i] * (1.0 - opacity) + rgb[i] * 255.0 * opacity
+                }));
+            }
+        }
+    }
+
     /// Scale the current scene about the center of its logical canvas.
     pub(crate) fn zoomed(&self, scale: f32) -> Self {
         if scale == 1.0 {
@@ -1115,6 +1211,45 @@ fn sample_mask_red(mask: &advhd_image::DecodedImage, u: f32, v: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rain_draws_near_the_original_projected_streak() {
+        use advhd_vm::rain::{RainConfig, RainEffect, RainParticle};
+        let config = RainConfig {
+            eye: [0.0, 15.0, 0.0],
+            target: [0.0, 0.0, -10.0],
+            opacity: 0.8,
+            rgb: [1.0; 3],
+            first_height: 22.534695,
+            radius: 18.027756,
+            count: 1,
+        };
+        let mut samples = [
+            0, 0x40000000, 0x80000000, 0xc0000000, 0xffffffff, 0x12345678, 0x9abcdef0, 0xf0abcdef,
+        ]
+        .into_iter()
+        .cycle();
+        let particle = RainParticle::new(config, true, &mut || samples.next().unwrap());
+        let mut frame = Frame::black(1280, 720);
+        frame.rain(&RainEffect {
+            config,
+            particles: vec![particle],
+            layer: vec![],
+        });
+        let lit: Vec<_> = frame
+            .argb
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &pixel)| (pixel & 0xffffff != 0).then_some(index))
+            .collect();
+        assert!(lit.len() > 20);
+        // Original DrawTransform endpoints are (641.50, 64.75) and (638.62, 135.06).
+        assert!(lit.iter().all(
+            |index| (637..643).contains(&(index % 1280)) && (63..137).contains(&(index / 1280))
+        ));
+        assert!((63..67).contains(&(lit[0] / 1280)));
+        assert!((133..137).contains(&(lit.last().unwrap() / 1280)));
+    }
 
     #[test]
     fn masked_transition_uses_red_channel_and_keeps_both_endpoints() {

@@ -1,5 +1,41 @@
 //! Native kind-5 FilmTex/Noise.fx effect math. No platform rendering or assets.
+use crate::rain::{RainConfig, RainEffect, RainRandom};
 use advhd_script::native_noise::NoiseParameters;
+use std::collections::BTreeMap;
+
+pub enum NamedEffect {
+    Noise(NoiseEffect),
+    Rain(RainEffect),
+}
+
+#[derive(Default)]
+pub struct NamedEffects {
+    effects: BTreeMap<Vec<u16>, NamedEffect>,
+    random: RainRandom,
+}
+
+impl NamedEffects {
+    pub fn effects(&self) -> &BTreeMap<Vec<u16>, NamedEffect> {
+        &self.effects
+    }
+
+    pub fn has_rain(&self) -> bool {
+        self.effects
+            .values()
+            .any(|effect| matches!(effect, NamedEffect::Rain(_)))
+    }
+
+    pub fn advance(&mut self, elapsed: u32) -> bool {
+        let mut moved = false;
+        for effect in self.effects.values_mut() {
+            if let NamedEffect::Rain(rain) = effect {
+                rain.advance(elapsed, &mut self.random);
+                moved = true;
+            }
+        }
+        moved
+    }
+}
 #[derive(Debug, Clone, PartialEq)]
 pub struct NoiseEffect {
     pub name: Vec<u16>,
@@ -248,7 +284,7 @@ impl crate::NativeScriptVm<'_, '_> {
     /// clears a graphic layer; opcode 5C is the effect's own named removal.
     pub fn step_noise(
         &mut self,
-        effects: &mut std::collections::BTreeMap<Vec<u16>, NoiseEffect>,
+        effects: &mut NamedEffects,
         mut decode: impl FnMut(&[u8]) -> Vec<u16>,
     ) -> Result<crate::ScriptStepOutcome, NoiseStepError> {
         if self.pending_text.is_some()
@@ -272,19 +308,29 @@ impl crate::NativeScriptVm<'_, '_> {
             0x56 => {
                 let parameters = NoiseParameters::parse(instruction.operands)
                     .map_err(|error| NoiseStepError::Parameters { pc, error })?;
-                let effect =
-                    NoiseEffect::from_parameters(parameters, &mut decode).map_err(|_| {
-                        NoiseStepError::UnsupportedParameters {
-                            pc,
-                            operands: instruction.operands.to_vec(),
-                        }
-                    })?;
-                effects.insert(effect.name.clone(), effect);
+                let unsupported = || NoiseStepError::UnsupportedParameters {
+                    pc,
+                    operands: instruction.operands.to_vec(),
+                };
+                let name = decode(parameters.name);
+                let effect = match parameters.kind {
+                    0 => NamedEffect::Rain(RainEffect::new(
+                        RainConfig::from_parameters(parameters).ok_or_else(unsupported)?,
+                        decode(parameters.first_layer),
+                        &mut effects.random,
+                    )),
+                    5 => NamedEffect::Noise(
+                        NoiseEffect::from_parameters(parameters, &mut decode)
+                            .map_err(|_| unsupported())?,
+                    ),
+                    _ => return Err(unsupported()),
+                };
+                effects.effects.insert(name, effect);
             }
             0x5c => {
                 let name = advhd_script::native_noise::parse_noise_remove(instruction.operands)
                     .map_err(|error| NoiseStepError::Parameters { pc, error })?;
-                effects.remove(&decode(name));
+                effects.effects.remove(&decode(name));
             }
             _ => return Err(NoiseStepError::NotNoise { pc }),
         }
