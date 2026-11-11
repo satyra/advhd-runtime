@@ -1031,7 +1031,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         | 9..=11
                         | 15..=17
                         | 22
-                        | 23
+                        | 23..=24
                         | 25
                         | 28
                         | 30..=32
@@ -1042,7 +1042,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         | 100..=102,
                     0
                 ) | (15, 1)
-                    | (13, 2)
+                    | (13 | 17, 2)
             ) {
                 return Err("unverified fixture effect/style".into());
             }
@@ -2481,6 +2481,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 16 => Some(CapturedTransition::ZoomInTarget),
                 17 => Some(CapturedTransition::ZoomOutCapture),
                 23 => Some(CapturedTransition::TileReveal),
+                24 => Some(CapturedTransition::RadialShatter),
                 25 => Some(CapturedTransition::Mosaic),
                 28 => Some(CapturedTransition::RadialBlur),
                 30 => Some(CapturedTransition::RotationTrail),
@@ -2513,7 +2514,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                             || (zoom && transition_parameters.style == 1)
                             || (matches!(
                                 captured_effect,
-                                Some(CapturedTransition::HorizontalSlide)
+                                Some(
+                                    CapturedTransition::HorizontalSlide
+                                        | CapturedTransition::ZoomOutCapture
+                                )
                             ) && transition_parameters.style == 2)),
                     "unverified composed transition at {location:?}: {transition_parameters:?}"
                 );

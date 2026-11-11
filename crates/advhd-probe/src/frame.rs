@@ -25,6 +25,7 @@ pub enum CapturedTransition {
     ReverseStaggeredVerticalWipe,
     RolledWave,
     TileReveal,
+    RadialShatter,
     ZoomOutCapture,
     ZoomInTarget,
 }
@@ -46,6 +47,34 @@ pub(crate) struct LayerPaint {
     pub color: [f32; 4],
     pub additive: bool,
     pub source_rect: Option<[f32; 4]>,
+}
+
+fn shatter_motion(
+    [x, y]: [f32; 2],
+    [cx, cy]: [f32; 2],
+    [columns, rows]: [f32; 2],
+    progress: f32,
+) -> ([f32; 2], f32) {
+    let [dx, dy] = [x - cx, y - cy];
+    let q = (progress - 0.5 * dx.hypot(dy) / cx.hypot(cy)).max(0.0);
+    ([dx * q * columns, dy * q * rows], q)
+}
+
+fn shatter_triangle(
+    source: [[f32; 2]; 3],
+    [cx, cy]: [f32; 2],
+    ([ox, oy], q): ([f32; 2], f32),
+    yaw: f32,
+) -> [[f32; 2]; 3] {
+    let (sin, cos) = (yaw * 0.5).sin_cos();
+    let scale = 1.0 + 0.5 * q;
+    source.map(|[x, y]| {
+        let [x, y] = [x + ox - cx, y + oy - cy];
+        [
+            cx + (x * cos + y * sin) * yaw.cos() * scale,
+            cy + (-x * sin + y * cos) * scale,
+        ]
+    })
 }
 
 impl Frame {
@@ -121,6 +150,7 @@ impl Frame {
             }
             CapturedTransition::RolledWave => self.rolled_wave_transition(next, progress),
             CapturedTransition::TileReveal => self.tile_reveal(next, progress),
+            CapturedTransition::RadialShatter => self.radial_shatter(next, progress),
             CapturedTransition::ZoomOutCapture => {
                 let capture = self.zoomed(1.0 + 9.0 * progress);
                 let mut frame = next.clone();
@@ -136,6 +166,95 @@ impl Frame {
                     *pixel = pack_rgb(blend_rgb(unpack_rgb(*pixel), unpack_rgb(new), progress));
                 }
                 frame
+            }
+        }
+    }
+
+    fn radial_shatter(&self, next: &Self, progress: f32) -> Self {
+        if progress <= 0.0 {
+            return self.clone();
+        }
+        if progress >= 1.0 {
+            return next.clone();
+        }
+        let mut tile = self.width;
+        let mut remainder = self.height;
+        while remainder != 0 {
+            (tile, remainder) = (remainder, tile % remainder);
+        }
+        while tile < 64 {
+            tile *= 2;
+        }
+        let sub = tile / 2;
+        let center = [self.width as f32 / 2.0, self.height as f32 / 2.0];
+        let grid = [(self.width / tile) as f32, (self.height / tile) as f32];
+        let mut frame = next.clone();
+        for row in 0..self.height / tile {
+            for column in 0..self.width / tile {
+                for [dx, dy] in [[0, 0], [sub, 0], [0, sub], [sub, sub]] {
+                    let [left, top] = [(column * tile + dx) as f32, (row * tile + dy) as f32];
+                    let [right, bottom] = [left + sub as f32, top + sub as f32];
+                    let first = [[left, top], [right, top], [left, bottom]];
+                    let second = [[right, top], [right, bottom], [left, bottom]];
+                    let first_motion = shatter_motion(first[1], center, grid, progress);
+                    let second_motion = shatter_motion(second[1], center, grid, progress);
+                    let yaw = std::f32::consts::TAU * second_motion.1;
+                    for (source, motion, yaw) in
+                        [(first, first_motion, yaw), (second, second_motion, -yaw)]
+                    {
+                        let dest = shatter_triangle(source, center, motion, yaw);
+                        frame.draw_transition_triangle(self, source, dest, 1.0 - motion.1);
+                    }
+                }
+            }
+        }
+        frame
+    }
+
+    fn draw_transition_triangle(
+        &mut self,
+        capture: &Self,
+        source: [[f32; 2]; 3],
+        dest: [[f32; 2]; 3],
+        opacity: f32,
+    ) {
+        let edge = |a: [f32; 2], b: [f32; 2], p: [f32; 2]| {
+            (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+        };
+        let area = edge(dest[0], dest[1], dest[2]);
+        if area.abs() < f32::EPSILON {
+            return;
+        }
+        let bounds = |axis: usize, size: u32| {
+            let values = dest.map(|point| point[axis]);
+            let min = values.into_iter().reduce(f32::min).unwrap();
+            let max = values.into_iter().reduce(f32::max).unwrap();
+            min.floor().max(0.0) as u32..(max.ceil() as u32).min(size)
+        };
+        let edges = [(1, 2), (2, 0), (0, 1)];
+        for y in bounds(1, self.height) {
+            for x in bounds(0, self.width) {
+                let point = [x as f32 + 0.5, y as f32 + 0.5];
+                let weights = edges.map(|(a, b)| edge(dest[a], dest[b], point) / area);
+                if weights.iter().zip(edges).any(|(&weight, (a, b))| {
+                    let [from, to] = if area > 0.0 { [a, b] } else { [b, a] };
+                    let [ax, ay] = dest[from];
+                    let [bx, by] = dest[to];
+                    weight < 0.0 || (weight == 0.0 && !(by < ay || (by == ay && bx > ax)))
+                }) {
+                    continue;
+                }
+                let sample = |axis| {
+                    weights
+                        .iter()
+                        .zip(source)
+                        .map(|(weight, vertex)| weight * vertex[axis])
+                        .sum::<f32>()
+                        - 0.5
+                };
+                let pixel = &mut self.argb[(y * self.width + x) as usize];
+                let rgb = capture.bilinear_rgb(sample(0), sample(1));
+                *pixel = pack_rgb(blend_rgb(unpack_rgb(*pixel), rgb, opacity));
             }
         }
     }
@@ -1055,6 +1174,53 @@ mod tests {
         assert_eq!(&reversed.argb[735..738], &[9, 5, 5]);
         assert_eq!(&reversed.argb[751..754], &[9, 5, 9]);
         assert_eq!(&reversed.argb[768..], &[9; 512]);
+    }
+
+    #[test]
+    fn shatter_motion_matches_native_at_half_progress() {
+        let center = [640.0, 360.0];
+        let grid = [16.0, 9.0];
+        let ([x, y], q) = super::shatter_motion([40.0, 0.0], center, grid, 0.5);
+        let (_, second_q) = super::shatter_motion([40.0, 40.0], center, grid, 0.5);
+        assert!((x + 226.09634).abs() < 0.001);
+        assert!((y + 76.30752).abs() < 0.001);
+        assert!((1.0 - q - 0.9764483).abs() < 0.000001);
+        assert!((360.0 * second_q - 13.311171).abs() < 0.001);
+
+        let mut old = Frame::black(128, 128);
+        old.argb.fill(0xffffffffu32.cast_signed());
+        let next = Frame::black(128, 128);
+        let effect = super::CapturedTransition::RadialShatter;
+        assert_eq!(old.compose_transition(&next, effect, 0.0).argb, old.argb);
+        assert_eq!(old.compose_transition(&next, effect, 1.0).argb, next.argb);
+        let middle = old.compose_transition(&next, effect, 0.5);
+        assert!(middle.argb.contains(&next.argb[0]));
+        assert!(middle.argb.iter().any(|pixel| *pixel != next.argb[0]));
+    }
+
+    #[test]
+    fn source_rectangle_keeps_original_pixel_coordinates() {
+        let mut frame = Frame::black(4, 1);
+        frame.standard_transformed(
+            [4, 1],
+            &[10, 0, 0, 255, 20, 0, 0, 255, 30, 0, 0, 255, 40, 0, 0, 255],
+            LayerTransform {
+                position: [0.0; 2],
+                scale: [1.0; 2],
+                z_degrees: 0.0,
+            },
+            LayerPaint {
+                color: [1.0; 4],
+                additive: false,
+                source_rect: Some([1.0, 0.0, 2.0, 1.0]),
+            },
+            &[],
+            None,
+        );
+        assert_eq!(
+            frame.argb,
+            [0xff000000, 0xff140000, 0xff1e0000, 0xff000000].map(u32::cast_signed),
+        );
     }
 
     #[test]
