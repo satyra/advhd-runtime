@@ -15,6 +15,21 @@ pub(crate) struct LayerTransform {
 }
 
 impl Frame {
+    pub(crate) fn scene_effects(&mut self, effects: &[advhd_vm::LayerEffect]) {
+        if effects.is_empty() {
+            return;
+        }
+        let rgba = self
+            .argb
+            .iter()
+            .flat_map(|pixel| {
+                let [a, r, g, b] = pixel.to_be_bytes();
+                [r, g, b, a]
+            })
+            .collect();
+        self.composite_effects(rgba, effects);
+    }
+
     pub fn black(width: u32, height: u32) -> Self {
         assert!(width > 0 && height > 0);
         let count = usize::try_from(u64::from(width) * u64::from(height)).unwrap();
@@ -243,6 +258,18 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_blur_filters_the_composited_canvas_in_pass_order() {
+        use advhd_vm::LayerEffect::{BlurHorizontal, BlurVertical};
+        let mut frame = Frame::black(11, 11);
+        frame.standard([1, 1], &[255; 4], [5.0; 2], [1.0; 2], [1.0; 4], &[]);
+        frame.scene_effects(&[BlurHorizontal, BlurHorizontal, BlurVertical]);
+        let rgb = |x: usize, y: usize| frame.argb[y * 11 + x] as u32 & 0x00ff_ffff;
+        assert!(rgb(0, 5) > 0);
+        assert!(rgb(5, 1) > 0);
+        assert_eq!(rgb(5, 0), 0);
+    }
     #[test]
     fn positive_z_rotation_moves_right_of_centre_up() {
         let mut frame = Frame::black(3, 3);

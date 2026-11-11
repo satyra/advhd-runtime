@@ -54,15 +54,15 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
     std::thread::spawn(move || {
         // Assertions belong to the shared regression probe. Catch only at this
         // development worker boundary, and expose failures to the UI explicitly.
-        let scope = advhd_probe::ProbeScope::through_next_courtyard_scene();
+        let scope = advhd_probe::ProbeScope::through_scene_blur_sequence();
         let end_pc = scope.extended_stop;
         let foreground = Cell::new(initially_foreground);
         let replaying = Cell::new(restore_to > 0);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            advhd_probe::run_opening_scene_probe_with_updates(
+            advhd_probe::run_opening_scene_probe_with_lazy_frames(
                 &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
                 scope,
-                |text, wait, can_continue, frame| {
+                |text, wait, can_continue, render| {
                     if wait.next_pc == restore_to as usize {
                         replaying.set(false);
                     }
@@ -70,7 +70,7 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
                     if events
                         .send((
                             format!("T\t{}\t{}\t{}\t{body}", wait.id, wait.next_pc, can_continue),
-                            Some(frame),
+                            (!replaying.get()).then(render),
                         ))
                         .is_err()
                     {

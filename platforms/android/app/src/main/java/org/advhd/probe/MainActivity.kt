@@ -492,7 +492,8 @@ class MainActivity : Activity() {
                         "V" -> {
                             val fields = event.split('\t')
                             clearCrossfade()
-                            applyNativeFrame()
+                            val pixels = applyNativeFrame()
+                            android.util.Log.d("AdvHDFrame", "picture pc=${fields[1]} pixels=$pixels")
                             val duration = fields[2].toLong()
                             if (duration != 0L) startCrossfade(duration, fields[3].toLong())
                             subtitle.text = ""
@@ -510,7 +511,7 @@ class MainActivity : Activity() {
                             if (target != null && pc != target) {
                                 check(pc < target && fields[3].toBooleanStrict()) { "存档位置与当前脚本不匹配" }
                                 nativeAdvance(fields[1].toLong())
-                                handler.postDelayed(this, 50)
+                                handler.post(this)
                                 return
                             }
                             restorePc = null
@@ -552,7 +553,7 @@ class MainActivity : Activity() {
                 releaseAudio()
                 nativeStop()
             }
-            if (running) handler.postDelayed(this, 50)
+            if (running) handler.postDelayed(this, if (restorePc != null) 10 else 50)
         }
     }
     override fun onCreate(savedInstanceState: Bundle?) {

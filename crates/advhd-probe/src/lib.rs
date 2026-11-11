@@ -57,6 +57,13 @@ pub struct ProbeScope {
     pub extended_stop: usize,
 }
 impl ProbeScope {
+    pub fn through_scene_blur_sequence() -> Self {
+        Self {
+            extended_stop: 0x91e3,
+            ..Self::through_next_courtyard_scene()
+        }
+    }
+
     pub fn through_next_courtyard_scene() -> Self {
         Self {
             extended_stop: 0x7652,
@@ -397,6 +404,28 @@ pub fn run_opening_scene_probe_with_updates(
     files: &OpeningFiles,
     scope: ProbeScope,
     mut present: impl FnMut(&advhd_vm::TextSubmission, advhd_vm::TextWait, bool, Frame) -> bool,
+    on_audio: impl FnMut(AudioEvent),
+    update: impl FnMut(SceneUpdate<'_>) -> bool,
+) -> bool {
+    run_opening_scene_probe_with_lazy_frames(
+        files,
+        scope,
+        |text, wait, can_continue, render| present(text, wait, can_continue, render()),
+        on_audio,
+        update,
+    )
+}
+
+/// Checkpoint replay can advance text waits without composing off-screen frames.
+pub fn run_opening_scene_probe_with_lazy_frames(
+    files: &OpeningFiles,
+    scope: ProbeScope,
+    mut present: impl FnMut(
+        &advhd_vm::TextSubmission,
+        advhd_vm::TextWait,
+        bool,
+        &dyn Fn() -> Frame,
+    ) -> bool,
     mut on_audio: impl FnMut(AudioEvent),
     mut update: impl FnMut(SceneUpdate<'_>) -> bool,
 ) -> bool {
@@ -482,6 +511,7 @@ pub fn run_opening_scene_probe_with_updates(
                 }
             }
         }
+        frame.scene_effects(scene.effects());
         if let Some(face) = face {
             frame.standard(
                 [face.width(), face.height()],
@@ -1421,12 +1451,12 @@ pub fn run_opening_scene_probe_with_updates(
             executed.push(0x14);
             let wait = vm.pending_text().unwrap();
             let can_continue = wait.next_pc < extended_stop;
-            let frame = render_scene(&scene, &noise_effects, host.face.as_deref(), wait.from);
+            let render = || render_scene(&scene, &noise_effects, host.face.as_deref(), wait.from);
             let advance = present(
                 text_state.current.as_ref().unwrap(),
                 wait,
                 can_continue,
-                frame,
+                &render,
             );
             if can_continue {
                 if !advance {
@@ -2057,6 +2087,11 @@ pub fn run_opening_scene_probe_with_updates(
             ))) => break,
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
+    }
+    if extended_stop == 0x91e3 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert_eq!(text_state.history.records().len(), 149);
+        return true;
     }
     if extended_stop == 0x7652 {
         assert_eq!(vm.location().pc, extended_stop);

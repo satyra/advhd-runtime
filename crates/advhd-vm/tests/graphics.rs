@@ -661,3 +661,34 @@ fn layer_effects_append_in_order_and_clear_without_replacing_image() {
     assert_eq!(vm.control().pc(), pc);
     assert_eq!(host.loads, 1);
 }
+
+#[test]
+fn scene_effects_keep_duplicates_across_layer_clear_and_reject_unknown_ids() {
+    let program =
+        NativeProgram::decode(b"\x3d\x02\0\x3d\x02\0\x3d\x03\0\x37*\0\x3e\x3d\xff\xff", 10)
+            .unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+    let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+    let mut host = Host::default();
+    for _ in 0..4 {
+        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+            .unwrap();
+    }
+    assert_eq!(
+        scene.effects(),
+        &[
+            LayerEffect::BlurHorizontal,
+            LayerEffect::BlurHorizontal,
+            LayerEffect::BlurVertical
+        ]
+    );
+    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        .unwrap();
+    assert!(scene.effects().is_empty());
+    let pc = vm.control().pc();
+    assert!(matches!(
+        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None),
+        Err(GraphicsStepError::UnsupportedSceneEffect { id: -1, .. })
+    ));
+    assert_eq!(vm.control().pc(), pc);
+}

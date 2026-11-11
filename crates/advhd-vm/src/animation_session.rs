@@ -87,7 +87,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             let p = AnimationParameters::parse(instruction.operands).expect("validated 47 layout");
             let curve = AnimationCurve::try_from(p.curve)
                 .map_err(|_| AnimationError::UnsupportedParameters { pc: from })?;
-            if p.group > 2 || p.repeat != 0 {
+            if p.group > 2 || !matches!(p.repeat, -1 | 0) {
                 return Err(AnimationError::UnsupportedParameters { pc: from });
             }
             let mut values = [
@@ -117,6 +117,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 }
                 *out = value as u32;
             }
+            if p.repeat == -1 && (p.group != 1 || p.curve != 0 || ticks[0] == 0 || ticks[1] != 0) {
+                return Err(AnimationError::UnsupportedParameters { pc: from });
+            }
             let layer = resolve_name(p.layer_name).map_err(AnimationError::Host)?;
             let animation = resolve_name(p.animation_name).map_err(AnimationError::Host)?;
             if let Some(layer) = scene.layers.get_mut(&layer) {
@@ -126,11 +129,20 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     2 => (3, &values[..2]),
                     _ => unreachable!(),
                 };
-                layer
-                    .payload
-                    .animations
-                    .register_channels(animation, channel, displacements, curve, ticks[0], ticks[1])
-                    .map_err(|error| AnimationError::Bank { pc: from, error })?;
+                let bank = &mut layer.payload.animations;
+                let registration = if p.repeat == -1 {
+                    bank.register_looping_position(animation, displacements, ticks[0])
+                } else {
+                    bank.register_channels(
+                        animation,
+                        channel,
+                        displacements,
+                        curve,
+                        ticks[0],
+                        ticks[1],
+                    )
+                };
+                registration.map_err(|error| AnimationError::Bank { pc: from, error })?;
             }
         } else {
             let p =
@@ -145,6 +157,11 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             let layer_name = resolve_name(p.layer_name).map_err(AnimationError::Host)?;
             let animation = resolve_name(p.animation_name).map_err(AnimationError::Host)?;
             if let Some(layer) = scene.layers.get_mut(&layer_name) {
+                if layer.payload.animations.is_looping(&animation)
+                    && (p.wait_mode != 0 || p.repeat_override != 0)
+                {
+                    return Err(AnimationError::UnsupportedParameters { pc: from });
+                }
                 layer
                     .payload
                     .animations

@@ -29,6 +29,7 @@ pub struct NamedSceneEvent<T> {
 pub struct SceneState<L, E> {
     pub(crate) layers: BTreeMap<Vec<u16>, SceneLayer<L>>,
     pub(crate) order: Vec<Vec<u16>>,
+    pub(crate) effects: Vec<crate::LayerEffect>,
     events: Vec<NamedSceneEvent<E>>,
     pub(crate) dirty: bool,
 }
@@ -38,6 +39,7 @@ impl<L, E> Default for SceneState<L, E> {
         Self {
             layers: BTreeMap::new(),
             order: Vec::new(),
+            effects: Vec::new(),
             events: Vec::new(),
             dirty: false,
         }
@@ -67,6 +69,9 @@ impl<L, E> SceneState<L, E> {
     }
     pub fn layer_order(&self) -> &[Vec<u16>] {
         &self.order
+    }
+    pub fn effects(&self) -> &[crate::LayerEffect] {
+        &self.effects
     }
     pub fn events(&self) -> &[NamedSceneEvent<E>] {
         &self.events

@@ -126,6 +126,7 @@ pub enum GraphicsStepError<E> {
     Host(E),
     Name(crate::NamedStringError),
     UnsupportedLayerEffect { pc: usize, id: i16 },
+    UnsupportedSceneEffect { pc: usize, id: i16 },
     UnsupportedCharacterParts { pc: usize, mode: u8, visible: u8 },
 }
 
@@ -151,6 +152,32 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         }
         if matches!(self.location().opcode, Some(0x42 | 0x43)) {
             return self.step_layer_effect(scene, host);
+        }
+        if matches!(self.location().opcode, Some(0x3d | 0x3e)) {
+            let pc = self.control.pc;
+            let index = self
+                .control
+                .program
+                .index(pc)
+                .map_err(|error| GraphicsStepError::Session(SessionError::Control(error)))?;
+            let instruction = self.control.program.instructions[index];
+            if instruction.opcode == 0x3e {
+                scene.effects.clear();
+            } else {
+                let id = i16::from_le_bytes(instruction.operands.try_into().unwrap());
+                let effect = match id {
+                    2 => LayerEffect::BlurHorizontal,
+                    3 => LayerEffect::BlurVertical,
+                    _ => return Err(GraphicsStepError::UnsupportedSceneEffect { pc, id }),
+                };
+                scene.effects.push(effect);
+            }
+            self.control.pc = instruction.next_pc;
+            return Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+                from: pc,
+                to: instruction.next_pc,
+                opcode: instruction.opcode,
+            }));
         }
         if self.location().opcode == Some(0x45) {
             return self.get_graphic_vector(scene, host);

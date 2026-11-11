@@ -30,6 +30,14 @@ struct ScalarTrack {
     next_segment: usize,
     active: Option<OneShotAnimationScalar>,
     started: bool,
+    looping: Option<LoopProgress>,
+}
+
+#[derive(Default, Clone)]
+struct LoopProgress {
+    elapsed: u32,
+    cumulative: f32,
+    first_tick_seen: bool,
 }
 
 impl ScalarTrack {
@@ -40,6 +48,26 @@ impl ScalarTrack {
         let Some(segment) = self.segments.get(self.next_segment) else {
             return true;
         };
+        if let Some(progress) = &mut self.looping {
+            let step = if progress.first_tick_seen {
+                delta
+            } else {
+                delta.min(first_tick_cap)
+            };
+            progress.first_tick_seen = true;
+            let total = u64::from(progress.elapsed) + u64::from(step);
+            let period = u64::from(segment.duration);
+            progress.elapsed = if total == 0 {
+                0
+            } else {
+                ((total - 1) % period + 1) as u32
+            };
+            let cumulative = (f64::from(progress.elapsed) / f64::from(segment.duration)
+                * f64::from(segment.displacement)) as f32;
+            *value += cumulative - progress.cumulative;
+            progress.cumulative = cumulative;
+            return false;
+        }
         let track = self.active.get_or_insert_with(|| {
             OneShotAnimationScalar::new(
                 segment.curve,
@@ -113,14 +141,18 @@ impl PositionAnimationBank {
         delay: u32,
     ) -> Result<(), PositionAnimationError> {
         let animation = self.named.entry(name).or_default();
-        if animation.running
-            && (animation.remaining_replays != 0
-                || (first_channel..first_channel + displacements.len()).any(|channel| {
-                    animation
-                        .channels
-                        .get(&channel)
-                        .is_some_and(|track| track.started)
-                }))
+        if animation
+            .channels
+            .values()
+            .any(|track| track.looping.is_some())
+            || animation.running
+                && (animation.remaining_replays != 0
+                    || (first_channel..first_channel + displacements.len()).any(|channel| {
+                        animation
+                            .channels
+                            .get(&channel)
+                            .is_some_and(|track| track.started)
+                    }))
         {
             return Err(PositionAnimationError::AlreadyRunning);
         }
@@ -138,6 +170,38 @@ impl PositionAnimationBank {
                 });
         }
         Ok(())
+    }
+
+    pub(crate) fn register_looping_position(
+        &mut self,
+        name: Vec<u16>,
+        displacements: &[f32],
+        duration: u32,
+    ) -> Result<(), PositionAnimationError> {
+        if self.named.contains_key(&name) {
+            return Err(PositionAnimationError::AlreadyRunning);
+        }
+        self.register_channels(
+            name.clone(),
+            1,
+            displacements,
+            AnimationCurve::Linear,
+            duration,
+            0,
+        )?;
+        for track in self.named.get_mut(&name).unwrap().channels.values_mut() {
+            track.looping = Some(LoopProgress::default());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_looping(&self, name: &[u16]) -> bool {
+        self.named.get(name).is_some_and(|animation| {
+            animation
+                .channels
+                .values()
+                .any(|track| track.looping.is_some())
+        })
     }
     /// Nonzero override counts additional complete sequence replays.
     pub fn check_start(&self, name: &[u16]) -> Result<(), PositionAnimationError> {
@@ -234,6 +298,27 @@ impl PositionAnimationBank {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looping_position_keeps_boundary_and_overshoot_without_completion() {
+        let mut bank = PositionAnimationBank::default();
+        let name = vec![65];
+        let mut position = [0.0; 3];
+        bank.register_looping_position(name.clone(), &[100.0, 0.0], 100)
+            .unwrap();
+        bank.start(&name, 0).unwrap();
+        for (delta, expected) in [
+            (50, 16.0),
+            (184, 100.0),
+            (100, 100.0),
+            (16, 16.0),
+            (90, 6.0),
+        ] {
+            assert!(bank.advance(&mut position, delta, 16).is_empty());
+            assert_eq!(position[0], expected);
+        }
+        assert!(bank.is_running());
+    }
 
     #[test]
     fn starting_staged_alpha_keeps_running_position_progress() {

@@ -15,6 +15,7 @@ pub enum RuntimeRequirement {
     UnsupportedTimerCallback,
     UnsupportedTransitionCallback,
     SceneStateHost,
+    SceneEffectHost,
     StandardGraphicsHost,
     SingleLayerOrderScene,
     LayerVectorHost,
@@ -25,6 +26,7 @@ pub enum RuntimeRequirement {
     UnsupportedSoundWait,
     UnsupportedAnimationParameters,
     UnsupportedLayerProperty(u16),
+    UnsupportedSceneEffect(i16),
     UnsupportedLayerSelector,
     UnsupportedSceneCaptureMode(u8),
     UnsupportedCondition(u8),
@@ -94,7 +96,9 @@ impl NativeProgram<'_> {
                         instruction.operands,
                     )
                     .unwrap();
-                    if matches!(p.group, 1 | 2) && p.curve <= 3 && p.repeat == 0 {
+                    if (p.group <= 2 && p.curve <= 3 && p.repeat == 0)
+                        || (p.group == 1 && p.curve == 0 && p.repeat == -1)
+                    {
                         AnimationHost
                     } else {
                         UnsupportedAnimationParameters
@@ -107,7 +111,7 @@ impl NativeProgram<'_> {
                     .unwrap();
                     if p.flag == 0
                         && p.callback.is_empty()
-                        && matches!(p.wait_mode, 0 | 2)
+                        && matches!(p.wait_mode, 0 | 2 | 3)
                         && p.repeat_override >= 0
                     {
                         AnimationHost
@@ -116,6 +120,11 @@ impl NativeProgram<'_> {
                     }
                 }
                 0x33 => StandardGraphicsHost,
+                0x3d => match i16::from_le_bytes(instruction.operands.try_into().unwrap()) {
+                    2 | 3 => SceneEffectHost,
+                    id => UnsupportedSceneEffect(id),
+                },
+                0x3e => SceneEffectHost,
                 0x3f => SingleLayerOrderScene,
                 0x45 | 0x46 => {
                     let start = instruction.operands.iter().position(|&b| b == 0).unwrap() + 1;

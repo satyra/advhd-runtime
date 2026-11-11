@@ -1545,3 +1545,32 @@ fn real_opening_continues_through_next_courtyard_scene() {
     );
     assert!(moved, "background movement during the original timer wait");
 }
+
+#[test]
+#[ignore = "requires legally supplied original archives"]
+fn real_opening_continues_through_scene_blur_sequence() {
+    let mut pages = Vec::new();
+    let mut final_pixels = None;
+    assert!(advhd_probe::run_opening_scene_probe_with_lazy_frames(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::through_scene_blur_sequence(),
+        |_, wait, can_continue, render| {
+            pages.push(wait.next_pc);
+            if !can_continue {
+                final_pixels = Some(render().argb);
+            }
+            can_continue
+        },
+        |_| {},
+        |_| true,
+    ));
+    assert_eq!(pages.len(), 148);
+    assert_eq!(
+        &pages[141..],
+        &[0x8c09, 0x8c72, 0x8e26, 0x8f9b, 0x8fb8, 0x8fff, 0x91e3]
+    );
+    assert!(final_pixels
+        .unwrap()
+        .iter()
+        .any(|&pixel| pixel != 0xff00_0000u32 as i32));
+}
