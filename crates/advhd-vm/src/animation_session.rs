@@ -5,6 +5,8 @@ use crate::{
 use advhd_script::native_animation::{AnimationParameters, AnimationWaitParameters};
 use std::collections::VecDeque;
 
+const CAMERA_EVENT_NAME: &[u16] = &[37, 67, 97, 109, 101, 114, 97, 37];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AnimationKey {
     layer: Vec<u16>,
@@ -40,6 +42,128 @@ pub enum AnimationError<E> {
 }
 
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
+    /// Scene transform group 2 and its verified blocking start.
+    pub fn step_camera_animation<P, S, E>(
+        &mut self,
+        scene: &mut SceneState<StandardGraphic<P>, S>,
+        mut resolve_name: impl FnMut(&[u8]) -> Result<Vec<u16>, E>,
+    ) -> Result<ScriptStepOutcome, AnimationError<E>> {
+        if self.pending_text.is_some()
+            || self.pending_window.is_some()
+            || self.pending_capture.is_some()
+            || self.transition.waiting
+            || self.timers.waiting.is_some()
+            || self.animations.waiting.is_some()
+            || self.pna_session.waiting.is_some()
+        {
+            return self.step(|_| None).map_err(AnimationError::Session);
+        }
+        let pc = self.control.pc;
+        let instruction = self.control.program.instructions[self
+            .control
+            .program
+            .index(pc)
+            .map_err(|error| AnimationError::Session(SessionError::Control(error)))?];
+        let unsupported = || AnimationError::UnsupportedParameters { pc };
+        match instruction.opcode {
+            0x97 => {
+                let args = instruction.operands;
+                if args[..3] != [2, 0, 0] {
+                    return Err(unsupported());
+                }
+                let mut values = args[3..]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| f32::from_le_bytes(*bytes));
+                let scale = [
+                    values.next().unwrap(),
+                    values.next().unwrap(),
+                    values.next().unwrap(),
+                ];
+                if !scale[..2]
+                    .iter()
+                    .all(|value| value.is_finite() && *value > 0.0)
+                    || !scale[2].is_finite()
+                    || values.next().unwrap() != 0.0
+                {
+                    return Err(unsupported());
+                }
+                scene.camera_vectors[2] = scale;
+            }
+            0x98 => {
+                let p = AnimationParameters::parse_scene(instruction.operands)
+                    .expect("validated 98 layout");
+                if p.group != 2
+                    || p.curve != 2
+                    || p.indirect_mask != 0
+                    || p.repeat != 0
+                    || p.delay_seconds != 0.0
+                    || p.values[2..] != [0.0; 2]
+                    || !p.values[..2]
+                        .iter()
+                        .all(|value| value.is_finite() && *value >= 0.0)
+                {
+                    return Err(unsupported());
+                }
+                let duration = p.duration_seconds * 1000.0;
+                if !(1.0..2147483648.0).contains(&duration) {
+                    return Err(AnimationError::UnsupportedDuration {
+                        pc,
+                        bits: duration.to_bits(),
+                    });
+                }
+                let name = resolve_name(p.animation_name).map_err(AnimationError::Host)?;
+                scene
+                    .camera_animations
+                    .register_channels(
+                        name,
+                        3,
+                        &p.values[..2],
+                        AnimationCurve::try_from(p.curve).unwrap(),
+                        duration as u32,
+                        0,
+                    )
+                    .map_err(|error| AnimationError::Bank { pc, error })?;
+            }
+            0x99 => {
+                let p = AnimationWaitParameters::parse_scene(instruction.operands)
+                    .expect("validated 99 layout");
+                if p.repeat_override != 0
+                    || p.wait_mode != 2
+                    || p.flag != 0
+                    || !p.callback.is_empty()
+                {
+                    return Err(unsupported());
+                }
+                let name = resolve_name(p.animation_name).map_err(AnimationError::Host)?;
+                scene
+                    .camera_animations
+                    .start(&name, 0)
+                    .map_err(|error| AnimationError::Bank { pc, error })?;
+                self.animations.same_batch_waits.push(AnimationKey {
+                    layer: CAMERA_EVENT_NAME.to_vec(),
+                    animation: name,
+                    context: -1,
+                });
+                self.end_animation_dispatch_batch();
+                self.control.pc = instruction.next_pc;
+                return Ok(ScriptStepOutcome::AnimationDispatched {
+                    from: pc,
+                    to: instruction.next_pc,
+                    batch_end: true,
+                });
+            }
+            _ => return Err(AnimationError::NotAnimation { pc }),
+        }
+        self.control.pc = instruction.next_pc;
+        Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+            from: pc,
+            to: instruction.next_pc,
+            opcode: instruction.opcode,
+        }))
+    }
+
     /// Groups 0..3, independent alpha, position/scale XY and rotation tracks
     /// under one name. Empty callback mode 0/2/3, flag zero, finite replays only.
     /// Mode 3 registers a wait without ending this dispatch batch. The host
@@ -228,6 +352,19 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         context: i32,
     ) -> usize {
         let mut count = 0;
+        for animation in scene.camera_animations.advance_layer(
+            &mut scene.camera_vectors,
+            &mut 1.0,
+            delta,
+            first_tick_cap,
+        ) {
+            self.animations.events.push_back(AnimationKey {
+                layer: CAMERA_EVENT_NAME.to_vec(),
+                animation,
+                context,
+            });
+            count += 1;
+        }
         for name in &scene.order {
             let graphic = &mut scene.layers.get_mut(name).unwrap().payload;
             for animation in graphic.animations.advance_layer(

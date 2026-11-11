@@ -11,6 +11,7 @@ pub struct SceneShake {
     elapsed: u32,
     remaining_repeats: u32,
     active: bool,
+    waiting: bool,
 }
 impl SceneShake {
     pub fn new(
@@ -40,6 +41,7 @@ impl SceneShake {
             elapsed: 0,
             remaining_repeats,
             active: true,
+            waiting: false,
         })
     }
     pub fn elapsed(&self) -> u32 {
@@ -113,6 +115,7 @@ impl NativeScriptVm<'_, '_> {
             || self.timers.waiting.is_some()
             || self.animations.waiting.is_some()
             || self.pna_session.waiting.is_some()
+            || self.has_pending_shake_wait()
         {
             return self.step(|_| None).map_err(ShakeError::Session);
         }
@@ -131,13 +134,14 @@ impl NativeScriptVm<'_, '_> {
         if settings.speed != 0
             || p.kind != 3
             || p.repeats < 0
-            || p.wait_mode != 0
+            || !matches!(p.wait_mode, 0 | 2)
+            || (p.wait_mode == 2 && (p.stage != 2 || p.repeats != 0))
             || p.values[2..] != [0.0, 0.0]
             || !(0.0..2147483648.0).contains(&duration)
         {
             return Err(ShakeError::UnsupportedParameters { pc });
         }
-        let shake = SceneShake::with_repeats(
+        let mut shake = SceneShake::with_repeats(
             p.stage,
             [p.values[0], p.values[1]],
             duration as u32,
@@ -145,6 +149,7 @@ impl NativeScriptVm<'_, '_> {
             p.repeats as u32,
         )
         .map_err(|_| ShakeError::UnsupportedParameters { pc })?;
+        shake.waiting = p.wait_mode == 2;
         self.scene_shake = Some(shake);
         self.control.pc = i.next_pc;
         Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
@@ -158,5 +163,18 @@ impl NativeScriptVm<'_, '_> {
     }
     pub fn advance_scene_shake(&mut self, delta: u32) -> bool {
         self.scene_shake.as_mut().is_some_and(|s| s.advance(delta))
+    }
+    pub fn has_pending_shake_wait(&self) -> bool {
+        self.scene_shake.as_ref().is_some_and(|shake| shake.waiting)
+    }
+    pub fn consume_scene_shake_completion(&mut self) -> bool {
+        let Some(shake) = self.scene_shake.as_mut() else {
+            return false;
+        };
+        if !shake.waiting || shake.active {
+            return false;
+        }
+        shake.waiting = false;
+        true
     }
 }

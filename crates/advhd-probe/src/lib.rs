@@ -55,8 +55,23 @@ pub struct ProbeScope {
     pub include_pna: bool,
     pub include_pna_play: bool,
     pub extended_stop: usize,
+    pub retain_history_checkpoints: bool,
 }
 impl ProbeScope {
+    pub fn through_scene_shake_sequence() -> Self {
+        Self {
+            extended_stop: 0x13c57,
+            ..Self::through_camera_sequence()
+        }
+    }
+
+    pub fn through_camera_sequence() -> Self {
+        Self {
+            extended_stop: 0xe016,
+            ..Self::through_masked_scene_sequence()
+        }
+    }
+
     pub fn through_masked_scene_sequence() -> Self {
         Self {
             extended_stop: 0xb57f,
@@ -236,6 +251,7 @@ impl ProbeScope {
             include_pna: true,
             include_pna_play: true,
             extended_stop: 2323,
+            retain_history_checkpoints: true,
         }
     }
 }
@@ -454,6 +470,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         include_pna,
         include_pna_play,
         extended_stop,
+        retain_history_checkpoints,
     } = scope;
     let include_layer_order = extended_stop != 0;
     use advhd_script::native_graphics::GraphicsLoadParameters;
@@ -469,7 +486,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         },
         Pna {
             canvas: (u32, u32),
-            images: Vec<advhd_image::DecodedImage>,
+            images: Rc<[(i32, i32, advhd_image::DecodedImage)]>,
             prepared: Vec<i16>,
         },
     }
@@ -490,6 +507,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         // Logical canvas is this sample's verified game configuration, not
         // the device's screen size. Android scales the completed canvas.
         let mut frame = Frame::black(1280, 720);
+        let [camera_x, camera_y] = scene.camera_scale();
         for name in scene.layer_order() {
             let g = &scene.layer(name).unwrap().payload;
             if !g.enabled {
@@ -505,17 +523,25 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 ImagePayload::PnaCharacter {
                     composite: None, ..
                 } => continue,
-                _ => panic!(
-                    "PNA animation still-frame presentation unsupported at PC {}",
-                    pc
-                ),
+                ImagePayload::Pna { canvas, images, .. } => {
+                    let Some(index) = g.pna.as_ref().unwrap().visible_frame() else {
+                        continue;
+                    };
+                    let (x, y, image) = &images[usize::try_from(index).unwrap()];
+                    assert_eq!(
+                        (*x, *y, image.width(), image.height()),
+                        (0, 0, canvas.0, canvas.1),
+                        "cropped PNA frame placement is unverified at PC {pc}"
+                    );
+                    image
+                }
             };
             frame.standard_transformed(
                 [image.width(), image.height()],
                 image.rgba(),
                 crate::frame::LayerTransform {
                     position: [g.vectors[0][0], g.vectors[0][1]],
-                    scale: [g.vectors[2][0], g.vectors[2][1]],
+                    scale: [g.vectors[2][0] * camera_x, g.vectors[2][1] * camera_y],
                     z_degrees: g.vectors[1][2],
                 },
                 g.color,
@@ -545,7 +571,6 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         archive: WillV2Archive<'a>,
         archive_name: Vec<u16>,
         notices: Vec<bool>,
-        cached_images: BTreeMap<Vec<u16>, Rc<advhd_image::DecodedImage>>,
         scene_snapshot: Vec<GraphicIdentity>,
         injected_capture: bool,
         selected_effect: Option<(u16, u8)>,
@@ -650,8 +675,6 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 let path = self.external_archive(id)?;
                 let data = streamed_resource_payload(path, &name).map_err(|e| e.to_string())?;
                 let image = Rc::new(decode_sample_png(&data).map_err(|e| e.to_string())?);
-                self.cached_images
-                    .insert(id.resource.clone(), image.clone());
                 return Ok(ImagePayload::Standard(image));
             }
             let matches: Vec<_> = self
@@ -668,8 +691,6 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             }
             let image =
                 Rc::new(decode_sample_png(matches[0].raw_payload()).map_err(|e| e.to_string())?);
-            self.cached_images
-                .insert(id.resource.clone(), image.clone());
             Ok(ImagePayload::Standard(image))
         }
         fn has_mos(&mut self, id: &GraphicIdentity) -> Result<bool, String> {
@@ -759,14 +780,16 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 if record.raw_record()[..4] != [0; 4] {
                     return Err("initial PNA child creation is unimplemented".into());
                 }
-                images.push(
+                images.push((
+                    record.x(),
+                    record.y(),
                     advhd_image::decode_png_rgba8(record.payload(), Default::default())
                         .map_err(|e| e.to_string())?,
-                );
+                ));
             }
             Ok(ImagePayload::Pna {
                 canvas: pna.canvas_size(),
-                images,
+                images: images.into(),
                 prepared: Vec::new(),
             })
         }
@@ -788,7 +811,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     impl PnaCharacterHost for Host<'_> {
         fn prepare_character_parts(
             &mut self,
-            identity: &GraphicIdentity,
+            _: &GraphicIdentity,
             payload: &ImagePayload,
             indices: &[i16],
         ) -> Result<ImagePayload, String> {
@@ -800,8 +823,6 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 pna.composite_character(indices, Default::default())
                     .map_err(|error| format!("{error:?}"))?,
             );
-            self.cached_images
-                .insert(identity.resource.clone(), composite.clone());
             Ok(ImagePayload::PnaCharacter {
                 canvas: *canvas,
                 source: source.clone(),
@@ -823,7 +844,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             };
             for &index in frames {
                 let index = usize::try_from(index).map_err(|_| "negative PNA frame")?;
-                let image = images
+                let (_, _, image) = images
                     .get(index)
                     .ok_or("PNA frame exceeds decoded resources")?;
                 if image.width() == 0 || image.height() == 0 {
@@ -864,11 +885,6 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         fn prepare_transition_resources(&mut self) -> Result<(), String> {
             if self.scene_snapshot.is_empty() {
                 return Err("prepared-state fixture lacks scene".into());
-            }
-            for id in &self.scene_snapshot {
-                if !self.cached_images.contains_key(&id.resource) {
-                    return Err("scene resource is not retained in decoded fixture cache".into());
-                }
             }
             Ok(())
         }
@@ -1064,7 +1080,6 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             .encode_utf16()
             .collect(),
         notices: vec![],
-        cached_images: BTreeMap::new(),
         scene_snapshot: vec![],
         injected_capture: false,
         selected_effect: None,
@@ -1179,6 +1194,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         special_resets: usize,
     }
     struct MessageHost<'a> {
+        retain_history_checkpoints: bool,
         script: &'a str,
         scene: &'a SceneState<StandardGraphic<ImagePayload>, ()>,
         audio: &'a OpeningAudioFixture,
@@ -1197,6 +1213,9 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         ) -> Result<Option<Rc<OpeningCheckpoint<'p, 'b>>>, &'static str> {
             if vm.location().origin != Some(self.script) {
                 return Err("script identity mismatch");
+            }
+            if !self.retain_history_checkpoints {
+                return Ok(None);
             }
             Ok(Some(Rc::new(OpeningCheckpoint {
                 vm: vm.clone(),
@@ -1350,8 +1369,11 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let mut parallel_boundary = false;
     let mut parallel_clock_started = false;
     let mut pacing_scene = false;
+    let mut shake_random_state = 1u32;
     // Includes host scheduling passes as well as WS2 dispatches.
-    for _ in 0..4000 {
+    // The budget covers the fixed opening overhead and grows with the bounded script range.
+    let execution_budget = 4000 + opening_instructions.range(..extended_stop).count() * 4;
+    for _ in 0..execution_budget {
         if parallel_boundary {
             vm.observe_parallel_batch().unwrap();
             if parallel_clock_started {
@@ -1443,6 +1465,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         }
         if location.opcode == Some(0x14) {
             let mut text_host = MessageHost {
+                retain_history_checkpoints,
                 script: &script_identity,
                 scene: &scene,
                 audio: audio.as_ref().unwrap(),
@@ -1525,6 +1548,63 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             })
             .unwrap();
             executed.push(0x67);
+            if vm.has_pending_shake_wait() {
+                assert_eq!(
+                    vm.step(|_| None).unwrap(),
+                    ScriptStepOutcome::WaitingForSceneShake
+                );
+                assert!(!vm.consume_scene_shake_completion());
+                let mut completed = false;
+                for tick in 0..1000 {
+                    if pacing_scene && !update(SceneUpdate::Tick(16)) {
+                        return false;
+                    }
+                    vm.advance_timers(16);
+                    vm.consume_timer_events();
+                    vm.advance_animations(&mut scene, 16, 16, -1);
+                    vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                        .unwrap();
+                    if vm.advance_transition(16).completion_event {
+                        assert!(vm.consume_transition_completion(&mut host, true));
+                    }
+                    let finished = vm.advance_scene_shake(16);
+                    if pacing_scene && (tick % 4 == 0 || finished) {
+                        let offset = vm.scene_shake().unwrap().draw_offset(2, || {
+                            shake_random_state = shake_random_state
+                                .wrapping_mul(214013)
+                                .wrapping_add(2531011);
+                            (shake_random_state >> 16) & 0x7fff
+                        });
+                        let render = || {
+                            let frame = render_scene(
+                                &scene,
+                                &noise_effects,
+                                host.face.as_deref(),
+                                location.pc,
+                            );
+                            match offset {
+                                Some(offset) => frame.shifted(offset),
+                                None => frame,
+                            }
+                        };
+                        if !update(SceneUpdate::Motion {
+                            pc: location.pc,
+                            render: &render,
+                        }) {
+                            return false;
+                        }
+                    }
+                    if finished {
+                        assert!(vm.consume_scene_shake_completion());
+                        completed = true;
+                        break;
+                    }
+                }
+                assert!(
+                    completed,
+                    "scene shake exceeded frame budget at {location:?}"
+                );
+            }
             continue;
         }
         if location.opcode == Some(0x1c) {
@@ -1613,6 +1693,20 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 let frame = track.current_frame().unwrap();
                 if selected.last() != Some(&frame) {
                     selected.push(frame);
+                    if pacing_scene {
+                        let render = || {
+                            render_scene(&scene, &noise_effects, host.face.as_deref(), location.pc)
+                        };
+                        if !update(SceneUpdate::Motion {
+                            pc: location.pc,
+                            render: &render,
+                        }) {
+                            return false;
+                        }
+                    }
+                }
+                if pacing_scene && !update(SceneUpdate::Tick(16)) {
+                    return false;
                 }
                 assert_eq!(
                     vm.step(|_| None).unwrap(),
@@ -1734,20 +1828,22 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             executed.push(0x1e);
             continue;
         }
-        if include_next_layer && matches!(location.opcode, Some(0x47 | 0x48 | 0x57)) {
-            let animation_outcome = vm
-                .step_animation(
-                    &mut scene,
-                    |name| {
-                        if name.is_ascii() {
-                            Ok(name.iter().map(|&b| u16::from(b)).collect())
-                        } else {
-                            Err("fixture only supports observed ASCII names".to_string())
-                        }
-                    },
-                    || host.prepare_transition_resources(),
-                )
-                .unwrap();
+        if include_next_layer && matches!(location.opcode, Some(0x47 | 0x48 | 0x57 | 0x97..=0x99)) {
+            let resolve_name = |name: &[u8]| {
+                if name.is_ascii() {
+                    Ok(name.iter().map(|&b| u16::from(b)).collect())
+                } else {
+                    Err("fixture only supports observed ASCII names".to_string())
+                }
+            };
+            let animation_outcome = if matches!(location.opcode, Some(0x97..=0x99)) {
+                vm.step_camera_animation(&mut scene, resolve_name)
+            } else {
+                vm.step_animation(&mut scene, resolve_name, || {
+                    host.prepare_transition_resources()
+                })
+            }
+            .unwrap();
             executed.push(location.opcode.unwrap());
             if matches!(
                 animation_outcome,
@@ -2132,6 +2228,16 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             ))) => break,
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
+    }
+    if extended_stop == 0x13c57 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert_eq!(text_state.history.records().len(), 250);
+        return true;
+    }
+    if extended_stop == 0xe016 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert_eq!(text_state.history.records().len(), 232);
+        return true;
     }
     if extended_stop == 0xb57f {
         assert_eq!(vm.location().pc, extended_stop);
@@ -2735,7 +2841,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         assert_eq!(images.len(), 4);
         assert!(images
             .iter()
-            .all(|p| (p.width(), p.height()) == (1280, 720)));
+            .all(|(_, _, p)| (p.width(), p.height()) == (1280, 720)));
         let track = layer
             .payload
             .pna

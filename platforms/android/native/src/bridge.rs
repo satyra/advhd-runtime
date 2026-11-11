@@ -50,11 +50,16 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
         }
     }
     let (tx, input) = mpsc::channel();
-    let (events, rx) = mpsc::channel();
+    // Backpressure keeps full-resolution frames bounded if UI polling falls behind.
+    let (events, rx) = mpsc::sync_channel(4);
     std::thread::spawn(move || {
         // Assertions belong to the shared regression probe. Catch only at this
         // development worker boundary, and expose failures to the UI explicitly.
-        let scope = advhd_probe::ProbeScope::through_masked_scene_sequence();
+        // Android restores via script replay and does not retain decoded scenes in history.
+        let scope = advhd_probe::ProbeScope {
+            retain_history_checkpoints: false,
+            ..advhd_probe::ProbeScope::through_scene_shake_sequence()
+        };
         let end_pc = scope.extended_stop;
         let foreground = Cell::new(initially_foreground);
         let replaying = Cell::new(restore_to > 0);

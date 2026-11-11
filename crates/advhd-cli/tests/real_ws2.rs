@@ -885,7 +885,8 @@ fn opening_state_trace(
             include_sound,
             include_pna,
             include_pna_play,
-            extended_stop
+            extended_stop,
+            retain_history_checkpoints: true,
         },
         |_, _, can_continue| can_continue
     ));
@@ -1611,4 +1612,74 @@ fn real_opening_continues_through_masked_scene_sequence() {
     assert!(masked_progress.len() > 2);
     assert!(masked_progress.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(masked_progress.last(), Some(&1.0));
+}
+
+#[test]
+#[ignore = "requires legally supplied original archives"]
+fn real_opening_continues_through_camera_sequence() {
+    let mut pages = Vec::new();
+    let mut first_camera_frame = None;
+    let mut moved = false;
+    assert!(advhd_probe::run_opening_scene_probe_with_lazy_frames(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::through_camera_sequence(),
+        |_, wait, can_continue, _| {
+            pages.push(wait.next_pc);
+            can_continue
+        },
+        |_| {},
+        |update| {
+            if moved {
+                return true;
+            }
+            if let advhd_probe::SceneUpdate::Motion { pc: 0xb6e6, render } = update {
+                let pixels = render().argb;
+                if let Some(first) = &first_camera_frame {
+                    moved = first != &pixels;
+                } else {
+                    first_camera_frame = Some(pixels);
+                }
+            }
+            true
+        },
+    ));
+    assert_eq!(pages.len(), 231);
+    assert_eq!(pages.last(), Some(&0xe016));
+    assert!(moved, "original camera wait must present zoom motion");
+}
+
+#[test]
+#[ignore = "requires legally supplied original archives"]
+fn real_opening_continues_through_scene_shake_sequence() {
+    let mut pages = Vec::new();
+    let mut frames = Vec::new();
+    let mut pna_frames = Vec::new();
+    assert!(advhd_probe::run_opening_scene_probe_with_lazy_frames(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::through_scene_shake_sequence(),
+        |_, wait, can_continue, _| {
+            pages.push(wait.next_pc);
+            can_continue
+        },
+        |_| {},
+        |update| {
+            match update {
+                advhd_probe::SceneUpdate::Motion { pc: 0xe668, render } => {
+                    frames.push(render().argb);
+                }
+                advhd_probe::SceneUpdate::Motion {
+                    pc: 0x137e5,
+                    render,
+                } => {
+                    pna_frames.push(render().argb);
+                }
+                _ => {}
+            }
+            true
+        },
+    ));
+    assert_eq!(pages.len(), 341);
+    assert_eq!(pages.last(), Some(&0x13c57));
+    assert!(frames.windows(2).any(|pair| pair[0] != pair[1]));
+    assert!(pna_frames.windows(2).any(|pair| pair[0] != pair[1]));
 }

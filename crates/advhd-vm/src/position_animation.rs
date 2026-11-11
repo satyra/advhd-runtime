@@ -145,14 +145,7 @@ impl PositionAnimationBank {
             .channels
             .values()
             .any(|track| track.looping.is_some())
-            || animation.running
-                && (animation.remaining_replays != 0
-                    || (first_channel..first_channel + displacements.len()).any(|channel| {
-                        animation
-                            .channels
-                            .get(&channel)
-                            .is_some_and(|track| track.started)
-                    }))
+            || animation.running && animation.remaining_replays != 0
         {
             return Err(PositionAnimationError::AlreadyRunning);
         }
@@ -300,6 +293,40 @@ impl PositionAnimationBank {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adding_to_a_running_channel_preserves_its_clock_and_queues_the_next_segment() {
+        let mut bank = PositionAnimationBank::default();
+        let name = vec![65];
+        let mut position = [0.0; 3];
+        bank.register_channels(
+            name.clone(),
+            1,
+            &[100.0, 0.0],
+            AnimationCurve::Linear,
+            1000,
+            0,
+        )
+        .unwrap();
+        bank.start(&name, 0).unwrap();
+        bank.advance(&mut position, 16, 16);
+        bank.advance(&mut position, 384, 16);
+        bank.register_channels(
+            name.clone(),
+            1,
+            &[-50.0, 0.0],
+            AnimationCurve::Linear,
+            200,
+            0,
+        )
+        .unwrap();
+        assert!(bank.advance(&mut position, 600, 16).is_empty());
+        assert_eq!(position[0], 100.0);
+        assert!(bank.advance(&mut position, 100, 16).is_empty());
+        assert_eq!(position[0], 96.0);
+        assert_eq!(bank.advance(&mut position, 184, 16), [name]);
+        assert_eq!(position[0], 50.0);
+    }
 
     #[test]
     fn looping_position_keeps_boundary_and_overshoot_without_completion() {

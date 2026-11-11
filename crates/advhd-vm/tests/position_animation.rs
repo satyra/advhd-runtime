@@ -58,10 +58,6 @@ fn registration_is_dormant_and_completion_is_emitted_once() {
     assert_eq!(position, [1.0, 2.0, 3.0]);
     bank.start(&name, 0).unwrap();
     assert_eq!(
-        bank.register(name.clone(), segment([4.0, 5.0], 1)),
-        Err(PositionAnimationError::AlreadyRunning)
-    );
-    assert_eq!(
         bank.start(&name, 0),
         Err(PositionAnimationError::AlreadyRunning)
     );

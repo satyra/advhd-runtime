@@ -72,6 +72,33 @@ fn nonblocking_dispatch_rejects_unknown_modes_atomically() {
 }
 
 #[test]
+fn blocking_shake_releases_only_after_its_clock_event_is_consumed() {
+    let code = shake_code(0, 0.3, 2);
+    let program = NativeProgram::decode(&code, 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 8);
+    vm.step_scene_shake(TransitionSettings {
+        speed: 0,
+        first_tick_cap: 16,
+    })
+    .unwrap();
+    assert_eq!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::WaitingForSceneShake
+    );
+    assert!(!vm.consume_scene_shake_completion());
+    assert!(!vm.advance_scene_shake(16));
+    assert!(!vm.advance_scene_shake(283));
+    assert!(vm.advance_scene_shake(1));
+    assert_eq!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::WaitingForSceneShake
+    );
+    assert!(vm.consume_scene_shake_completion());
+    assert!(!vm.consume_scene_shake_completion());
+    assert!(!vm.has_pending_shake_wait());
+}
+
+#[test]
 fn native_repeat_clock_preserves_boundary_draw_and_completes_once() {
     // Original 463FF0 -> 515AF0 / 428830, followed through completion.
     // Each row contains delta, elapsed, running, and event-14 emission.

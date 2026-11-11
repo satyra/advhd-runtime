@@ -30,6 +30,8 @@ pub struct SceneState<L, E> {
     pub(crate) layers: BTreeMap<Vec<u16>, SceneLayer<L>>,
     pub(crate) order: Vec<Vec<u16>>,
     pub(crate) effects: Vec<crate::LayerEffect>,
+    pub(crate) camera_vectors: [[f32; 3]; 3],
+    pub(crate) camera_animations: crate::PositionAnimationBank,
     events: Vec<NamedSceneEvent<E>>,
     pub(crate) dirty: bool,
 }
@@ -40,6 +42,8 @@ impl<L, E> Default for SceneState<L, E> {
             layers: BTreeMap::new(),
             order: Vec::new(),
             effects: Vec::new(),
+            camera_vectors: [[0.0; 3], [0.0; 3], [1.0; 3]],
+            camera_animations: Default::default(),
             events: Vec::new(),
             dirty: false,
         }
@@ -72,6 +76,9 @@ impl<L, E> SceneState<L, E> {
     }
     pub fn effects(&self) -> &[crate::LayerEffect] {
         &self.effects
+    }
+    pub fn camera_scale(&self) -> [f32; 2] {
+        [self.camera_vectors[2][0], self.camera_vectors[2][1]]
     }
     pub fn events(&self) -> &[NamedSceneEvent<E>] {
         &self.events

@@ -31,6 +31,14 @@ pub struct AnimationParameters<'a> {
 impl<'a> AnimationParameters<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, AnimationParameterError> {
         let (layer_name, rest) = string(bytes)?;
+        Self::parse_named(layer_name, rest)
+    }
+
+    pub fn parse_scene(bytes: &'a [u8]) -> Result<Self, AnimationParameterError> {
+        Self::parse_named(&[], bytes)
+    }
+
+    fn parse_named(layer_name: &'a [u8], rest: &'a [u8]) -> Result<Self, AnimationParameterError> {
         let (animation_name, tail) = string(rest)?;
         if tail.len() != 30 {
             return Err(AnimationParameterError::InvalidTailLength);
@@ -64,6 +72,14 @@ pub struct AnimationWaitParameters<'a> {
 impl<'a> AnimationWaitParameters<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, AnimationParameterError> {
         let (layer_name, rest) = string(bytes)?;
+        Self::parse_named(layer_name, rest)
+    }
+
+    pub fn parse_scene(bytes: &'a [u8]) -> Result<Self, AnimationParameterError> {
+        Self::parse_named(&[], bytes)
+    }
+
+    fn parse_named(layer_name: &'a [u8], rest: &'a [u8]) -> Result<Self, AnimationParameterError> {
         let (animation_name, tail) = string(rest)?;
         if tail.len() < 5 {
             return Err(AnimationParameterError::InvalidTailLength);

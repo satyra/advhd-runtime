@@ -236,6 +236,46 @@ fn rotation_track_updates_the_native_xyz_axes_and_emits_completion() {
 }
 
 #[test]
+fn camera_zoom_wait_uses_camera_event_and_scale_reset() {
+    let mut bytes = register(b"effect01", 2, 0, [0.05, 0.05, 0.0, 0.0], 1.0, 0.0);
+    bytes.drain(1..3);
+    bytes[0] = 0x98;
+    let mut wait = start(b"effect01", 0, 2);
+    wait.drain(1..3);
+    wait[0] = 0x99;
+    bytes.extend(wait);
+    bytes.extend([0x97, 2, 0, 0]);
+    for value in [1.0f32, 1.0, 0.0, 0.0] {
+        bytes.extend(value.to_le_bytes());
+    }
+    let program = NativeProgram::decode(&bytes, 8).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+    let mut scene = scene();
+    vm.step_camera_animation(&mut scene, wide).unwrap();
+    vm.step_camera_animation(&mut scene, wide).unwrap();
+    assert!(vm.has_pending_animation_wait());
+    assert_eq!(vm.advance_animations(&mut scene, 500, 500, -1), 0);
+    assert!(
+        (scene.camera_scale()[0] - (1.0 + 0.05 * std::f32::consts::FRAC_1_SQRT_2)).abs() < 1e-6
+    );
+    assert_eq!(vm.advance_animations(&mut scene, 500, 500, -1), 1);
+    assert_eq!(scene.camera_scale(), [1.05, 1.05]);
+    assert_eq!(
+        vm.consume_animation_events(|layer, animation, context| {
+            assert_eq!(String::from_utf16(layer).unwrap(), "%Camera%");
+            assert_eq!(String::from_utf16(animation).unwrap(), "effect01");
+            assert_eq!(context, -1);
+            Ok::<_, ()>(())
+        })
+        .unwrap(),
+        1
+    );
+    assert!(!vm.has_pending_animation_wait());
+    vm.step_camera_animation(&mut scene, wide).unwrap();
+    assert_eq!(scene.camera_scale(), [1.0, 1.0]);
+}
+
+#[test]
 fn zero_history_limit_preserves_disabled_history_nonzero_stops() {
     for limit in [0i16, 1, -1] {
         let mut bytes = b"\x57a\0".to_vec();

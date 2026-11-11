@@ -37,6 +37,10 @@ impl PnaAnimationBank {
     pub fn track(&self, name: &[u16]) -> Option<&PnaTrack> {
         self.tracks.get(name)
     }
+    /// Single-track playback retains its final selected frame after completion.
+    pub fn visible_frame(&self) -> Option<i16> {
+        self.tracks.values().find_map(PnaTrack::current_frame)
+    }
     /// Native 0x4D1120 ignores out-of-order/out-of-range keys, retaining the
     /// named track. Frame indices are checked when loading, not registration.
     /// Started tracks ignore further registration, including after completion.

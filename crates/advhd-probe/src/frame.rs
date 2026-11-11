@@ -16,6 +16,25 @@ pub(crate) struct LayerTransform {
 }
 
 impl Frame {
+    pub(crate) fn shifted(&self, offset: [f32; 2]) -> Self {
+        let [dx, dy] = offset.map(|value| value.round() as i64);
+        let width = i64::from(self.width);
+        let height = i64::from(self.height);
+        let mut frame = Self::black(self.width, self.height);
+        let x0 = dx.max(0);
+        let x1 = (width + dx).min(width);
+        if x0 < x1 {
+            let count = (x1 - x0) as usize;
+            for y in dy.max(0)..(height + dy).min(height) {
+                let start = (y * width + x0) as usize;
+                let source = ((y - dy) * width + x0 - dx) as usize;
+                frame.argb[start..start + count]
+                    .copy_from_slice(&self.argb[source..source + count]);
+            }
+        }
+        frame
+    }
+
     /// bltMask BasicTech P1 for the opaque, same-size captured canvas.
     pub fn masked_transition(&self, next: &Self, mask_red: &[u8], progress: f32) -> Self {
         assert_eq!((self.width, self.height), (next.width, next.height));

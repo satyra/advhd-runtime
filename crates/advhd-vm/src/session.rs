@@ -83,6 +83,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         if self.animations.waiting.is_some() {
             return Ok(ScriptStepOutcome::WaitingForAnimation);
         }
+        if self.has_pending_shake_wait() {
+            return Ok(ScriptStepOutcome::WaitingForSceneShake);
+        }
         if self.timers.waiting.is_some() {
             return Ok(ScriptStepOutcome::WaitingForTimer);
         }
@@ -184,6 +187,7 @@ pub enum ScriptStepOutcome {
     TextArchived,
     WaitingForText(crate::TextWait),
     WaitingForAnimation,
+    WaitingForSceneShake,
     WaitingForPnaAnimation,
     AnimationDispatched {
         from: usize,
