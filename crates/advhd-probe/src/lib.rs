@@ -1,5 +1,6 @@
 //! Development-only original-opening regression probe, not a production game host.
 //! The same CPU fixtures run in desktop tests and the Android subtitle probe.
+mod blur;
 mod frame;
 use advhd_archive::WillV2Archive;
 use advhd_script::{Decoder, Footer8Envelope, Profile};
@@ -56,6 +57,13 @@ pub struct ProbeScope {
     pub extended_stop: usize,
 }
 impl ProbeScope {
+    pub fn before_parallel_title() -> Self {
+        Self {
+            extended_stop: 10870,
+            ..Self::through_rain_removal()
+        }
+    }
+
     pub fn through_rain_removal() -> Self {
         Self {
             extended_stop: 10503,
@@ -1533,6 +1541,35 @@ pub fn run_opening_scene_probe_with_audio(
             ))) => break,
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
+    }
+    if extended_stop == 10870 {
+        use advhd_vm::LayerEffect::{BlurHorizontal, BlurVertical};
+        assert_eq!(vm.location().pc, extended_stop);
+        assert_eq!(vm.location().opcode, Some(0xe6));
+        assert_eq!(text_state.history.records().len(), 21);
+        let layer = scene.layer(&[115, 116, 48, 49]).unwrap();
+        assert_eq!(
+            layer.payload.effects,
+            [BlurHorizontal, BlurHorizontal, BlurVertical, BlurVertical]
+        );
+        let g = &layer.payload;
+        let ImagePayload::Standard(image) = &g.payload else {
+            panic!("title blur requires standard image")
+        };
+        let mut frame = Frame::black(1280, 720);
+        frame.standard(
+            [image.width(), image.height()],
+            image.rgba(),
+            [g.vectors[0][0], g.vectors[0][1]],
+            [g.vectors[2][0], g.vectors[2][1]],
+            g.color,
+            &g.effects,
+        );
+        assert!(frame
+            .argb
+            .iter()
+            .any(|&pixel| pixel != 0xff000000_u32 as i32));
+        return true;
     }
     if extended_stop == 10503 {
         assert_eq!(vm.location().pc, extended_stop);

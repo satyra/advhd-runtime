@@ -61,6 +61,18 @@ impl Frame {
         assert!(position.iter().all(|v| v.is_finite()));
         assert!(scale.iter().all(|v| v.is_finite() && *v > 0.0));
         assert!(color.iter().all(|value| value.is_finite()));
+        if effects
+            .iter()
+            .any(|effect| *effect != advhd_vm::LayerEffect::Monochrome)
+        {
+            // The observed blur source covers the render target at unit scale.
+            // Other transforms need the original layer rasterization and filtering.
+            assert_eq!(size, [self.width, self.height]);
+            assert_eq!(position, [0.0; 2]);
+            assert_eq!(scale, [1.0; 2]);
+            self.standard_with_blur(rgba, color, effects);
+            return;
+        }
         let left = position[0] + w as f32 * 0.5 * (1.0 - scale[0]);
         let top = position[1] + h as f32 * 0.5 * (1.0 - scale[1]);
         for y in 0..self.height {
@@ -89,6 +101,7 @@ impl Frame {
                                 + f32::from(sample[2]) * f32::from_bits(0x3dea7371);
                             sample[..3].fill(luminance.round() as u8);
                         }
+                        _ => unreachable!("blur uses its render target path"),
                     }
                 }
                 let a = u32::from(sample[3]);
@@ -104,11 +117,88 @@ impl Frame {
             }
         }
     }
+
+    fn standard_with_blur(
+        &mut self,
+        rgba: &[u8],
+        color: [f32; 4],
+        effects: &[advhd_vm::LayerEffect],
+    ) {
+        use crate::blur::{blur_pass_rgba8, BlurDirection};
+        use advhd_vm::LayerEffect;
+        assert!(color.iter().all(|value| (0.0..=1.0).contains(value)));
+        let mut source = vec![0; rgba.len()];
+        let mut destination = vec![0; rgba.len()];
+        // bltBasic pass 0, SRCALPHA/INVSRCALPHA over transparent black,
+        // with separate alpha disabled. Alpha itself is multiplied by alpha.
+        for (out, input) in source
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(rgba.as_chunks::<4>().0)
+        {
+            let alpha = f32::from(input[3]) * color[3] / 255.0;
+            for ((out, input), tint) in out.iter_mut().zip(input).zip(color) {
+                *out = (f32::from(*input) * tint * alpha).round() as u8;
+            }
+        }
+        for effect in effects {
+            let direction = match effect {
+                LayerEffect::BlurHorizontal => BlurDirection::Horizontal,
+                LayerEffect::BlurVertical => BlurDirection::Vertical,
+                LayerEffect::Monochrome => {
+                    for pixel in source.as_chunks_mut::<4>().0 {
+                        let luminance = f32::from(pixel[0]) * f32::from_bits(0x3e990afe)
+                            + f32::from(pixel[1]) * f32::from_bits(0x3f162c23)
+                            + f32::from(pixel[2]) * f32::from_bits(0x3dea7371);
+                        pixel[..3].fill(luminance.round() as u8);
+                    }
+                    continue;
+                }
+            };
+            blur_pass_rgba8(
+                &source,
+                &mut destination,
+                [self.width, self.height],
+                direction,
+            );
+            std::mem::swap(&mut source, &mut destination);
+        }
+        // bltBasic pass 1 composites the final effect target over the scene.
+        for (dst, sample) in self.argb.iter_mut().zip(source.as_chunks::<4>().0) {
+            let old = *dst as u32;
+            let alpha = u32::from(sample[3]);
+            let mut result = 0xff000000;
+            for (channel, shift) in [(0, 16), (1, 8), (2, 0)] {
+                let mixed = (u32::from(sample[channel]) * alpha
+                    + ((old >> shift) & 255) * (255 - alpha)
+                    + 127)
+                    / 255;
+                result |= mixed << shift;
+            }
+            *dst = result as i32;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blur_uses_transparent_layer_target_before_scene_blend() {
+        use advhd_vm::LayerEffect::{BlurHorizontal, BlurVertical};
+        let mut f = Frame::black(1, 1);
+        f.standard(
+            [1, 1],
+            &[255, 0, 0, 128],
+            [0.0; 2],
+            [1.0; 2],
+            [1.0; 4],
+            &[BlurHorizontal, BlurHorizontal, BlurVertical, BlurVertical],
+        );
+        assert_eq!(f.argb, [0xff200000u32 as i32]);
+    }
+
     #[test]
     fn translated_clipped_layer_and_transparent_pixels_preserve_backdrop() {
         let mut f = Frame::black(2, 1);

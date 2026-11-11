@@ -1,5 +1,6 @@
 //! Experimental native-profile control subset. Unsupported effects always stop.
 pub mod noise;
+pub mod parallel;
 use advhd_script::{DecodeError, Decoder, Instruction, Profile};
 
 mod animation_scalar;

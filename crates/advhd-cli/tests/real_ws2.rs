@@ -1196,3 +1196,31 @@ fn real_opening_rain_sound_fade_and_effect_removal() {
     ));
     assert!(stops.contains(&1000));
 }
+
+#[test]
+#[ignore = "requires legally supplied original game archives including Voice.arc"]
+fn real_opening_title_prefix_preserves_blur_queue_and_delayed_sound() {
+    let mut delayed = Vec::new();
+    assert!(advhd_probe::run_opening_scene_probe_with_audio(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::before_parallel_title(),
+        |_, _, can_continue, _| can_continue,
+        |event| {
+            if let advhd_probe::AudioEvent::Play(track) = event {
+                if track.delay_ticks != 0 {
+                    delayed.push(track);
+                }
+            }
+        },
+    ));
+    assert_eq!(delayed.len(), 1);
+    assert_eq!(
+        (
+            delayed[0].archive,
+            delayed[0].base_volume,
+            delayed[0].delay_ticks,
+            delayed[0].looping
+        ),
+        ("Se.arc", 800, 500, false)
+    );
+}

@@ -26,6 +26,8 @@ pub enum GraphicKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerEffect {
     Monochrome,
+    BlurHorizontal,
+    BlurVertical,
 }
 
 /// Common layer state; payload owns the kind-specific image resources.
@@ -358,10 +360,13 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 layer.payload.effects.clear();
             } else {
                 let id = i16::from_le_bytes(instruction.operands[end + 1..].try_into().unwrap());
-                if id != 0 {
-                    return Err(GraphicsStepError::UnsupportedLayerEffect { pc, id });
-                }
-                layer.payload.effects.push(LayerEffect::Monochrome);
+                let effect = match id {
+                    0 => LayerEffect::Monochrome,
+                    2 => LayerEffect::BlurHorizontal,
+                    3 => LayerEffect::BlurVertical,
+                    _ => return Err(GraphicsStepError::UnsupportedLayerEffect { pc, id }),
+                };
+                layer.payload.effects.push(effect);
             }
         }
         self.control.pc = instruction.next_pc;
