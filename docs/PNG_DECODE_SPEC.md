@@ -4,7 +4,7 @@
 
 `advhd_image::decode_png_rgba8(bytes: &[u8], limits: PngDecodeLimits)` 接收单张 PNG 的完整字节，返回 `Result<DecodedImage, PngDecodeError>`。`DecodedImage` 提供 PNG IHDR 的 `width()`、`height()` 和只读的 `rgba()`。像素按从上到下、每行从左到右的顺序紧密排列，每像素四个字节，顺序为 R、G、B、A。
 
-`advhd_image::decode_embedded_png_rgba8(bytes: &[u8], limits: PngDecodeLimits)` 解码从嵌入载荷起始处开始的一张 PNG，返回像素与 IEND 后的原始借用切片。真实样本的块边界调查发现 162 张 PNG 在 IEND 后有 1 至 7 字节，部分字节非零。这些字节的含义尚未确认。
+`advhd_image::decode_embedded_png_rgba8(bytes: &[u8], limits: PngDecodeLimits)` 解码从嵌入载荷起始处开始的一张 PNG，返回像素与 IEND 后的原始借用切片。真实样本的块边界调查发现 162 张 PNG 在 IEND 后有 1 至 7 字节，部分字节非零。对其中 Chip2 和 Chip9 的全部 14 张非零尾随 PNG，分别用 D3DX9 43 从内存解码完整条目和 IEND 截止数据。两者的 A8R8G8B8 全图摘要逐张相同。样本 ARC 加载路径接受 8 字节对齐条目的 1 至 7 字节填充，仍拒绝越界长度和损坏 PNG。填充值的来源未知。
 
 `Pna::parse` 解析 PNAP 元数据与 payload 范围。调用方可显式传入非空记录的 `payload()`，容器仍保留空记录。PNG 尺寸取自 IHDR，PNAP 记录尺寸与坐标独立保留，调用方可以比较两者。
 

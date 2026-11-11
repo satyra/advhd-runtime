@@ -551,7 +551,7 @@ class MainActivity : Activity() {
                             noteDisplayedPage(pc)
                             clearCrossfade()
                             val pixelHash = applyNativeFrame()
-                            android.util.Log.d("AdvHDFrame", "pc=$pc pixels=$pixelHash")
+                            android.util.Log.d("AdvHDFrame", "pc=$pc pixels=$pixelHash script=$script")
                             subtitle.text = fields[6]
                             subtitle.visibility = if (dialogueHidden) android.view.View.INVISIBLE else android.view.View.VISIBLE
                             showMessageBackground(!dialogueHidden)

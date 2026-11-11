@@ -65,7 +65,7 @@ fn start(
         let has_movie = Path::new(&root).join("OP.cmv").is_file();
         let scope = advhd_probe::ProbeScope {
             retain_history_checkpoints: false,
-            transferred_text_limit: has_movie.then_some(135),
+            transferred_text_limit: has_movie.then_some(829),
             extended_stop: if has_movie { 0x35b36 } else { 0x359d1 },
             ..advhd_probe::ProbeScope::through_composited_transitions()
         };

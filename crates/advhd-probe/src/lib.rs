@@ -1141,42 +1141,76 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let program = NativeProgram::decode(&body, 1_000_000)
         .unwrap()
         .with_origin(script_identity.clone());
-    let mut transfer_bodies = BTreeMap::new();
-    if let Some(limit) = transferred_text_limit {
-        assert!(limit > 0);
-        let mut references = Decoder::new(&body, Profile::AdvHd19910Candidate);
-        while let Some(i) = references.next_instruction().unwrap() {
-            if i.opcode == 0x07 {
-                let name = &i.operands[..i.operands.len() - 1];
-                let stem = std::str::from_utf8(name).unwrap();
-                let filename = format!("{stem}.ws2");
-                let entry = opening
-                    .entries()
-                    .iter()
-                    .find(|e| e.name().eq_ignore_ascii_case(&filename))
-                    .expect("referenced root script missing");
-                let decoded: Vec<u8> = Footer8Envelope::split_raw(entry.raw_payload())
-                    .unwrap()
-                    .encoded_body
-                    .iter()
-                    .map(|b| b.rotate_right(2))
-                    .collect();
-                transfer_bodies.insert(name.to_vec(), decoded);
+    struct ScriptArchive<'data, 'body> {
+        payloads: BTreeMap<Vec<u8>, &'data [u8]>,
+        bodies: BTreeMap<Vec<u8>, std::cell::OnceCell<Vec<u8>>>,
+        programs: BTreeMap<Vec<u8>, std::cell::OnceCell<NativeProgram<'body>>>,
+    }
+    impl<'data, 'body> ScriptArchive<'data, 'body> {
+        fn new(archive: &WillV2Archive<'data>) -> Self {
+            let mut payloads = BTreeMap::new();
+            for entry in archive.entries() {
+                let path = Path::new(entry.name());
+                let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                    continue;
+                };
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ws2"))
+                {
+                    payloads
+                        .entry(stem.as_bytes().to_ascii_uppercase())
+                        .or_insert(entry.raw_payload());
+                }
+            }
+            let bodies = payloads
+                .keys()
+                .cloned()
+                .map(|name| (name, std::cell::OnceCell::new()))
+                .collect();
+            let programs = payloads
+                .keys()
+                .cloned()
+                .map(|name| (name, std::cell::OnceCell::new()))
+                .collect();
+            Self {
+                payloads,
+                bodies,
+                programs,
             }
         }
+
+        fn body(&'body self, name: &[u8]) -> Option<&'body [u8]> {
+            let key = name.to_ascii_uppercase();
+            let payload = self.payloads.get(&key)?;
+            Some(self.bodies[&key].get_or_init(|| {
+                Footer8Envelope::split_raw(payload)
+                    .unwrap_or_else(|error| panic!("script {name:02x?}: {error:?}"))
+                    .encoded_body
+                    .iter()
+                    .map(|byte| byte.rotate_right(2))
+                    .collect()
+            }))
+        }
+
+        fn program(&'body self, name: &[u8], root: bool) -> Option<&'body NativeProgram<'body>> {
+            let body = self.body(name)?;
+            let key = name.to_ascii_uppercase();
+            Some(self.programs[&key].get_or_init(|| {
+                let program = NativeProgram::decode(body, 1_000_000)
+                    .unwrap_or_else(|error| panic!("script {name:02x?}: {error:?}"));
+                if root {
+                    program.with_origin(String::from_utf8(key.clone()).unwrap())
+                } else {
+                    program
+                }
+            }))
+        }
     }
-    let transfer_programs: BTreeMap<_, _> = transfer_bodies
-        .iter()
-        .map(|(name, bytes)| {
-            let origin = std::str::from_utf8(name).unwrap().to_ascii_uppercase();
-            (
-                name.clone(),
-                NativeProgram::decode(bytes, 1_000_000)
-                    .unwrap()
-                    .with_origin(origin),
-            )
-        })
-        .collect();
+    if let Some(limit) = transferred_text_limit {
+        assert!(limit > 0);
+    }
+    let root_scripts = ScriptArchive::new(&opening);
     let mut decoder = Decoder::new(&body, Profile::AdvHd19910Candidate);
     let call_name = loop {
         let i = decoder.next_instruction().unwrap().unwrap();
@@ -1227,67 +1261,9 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             }
         }
     }
-    assert!(call_name.is_ascii());
-    let call_file = format!("{}.ws2", std::str::from_utf8(&call_name).unwrap());
     let calls_bytes = read_archive(&calls_path).unwrap();
     let calls = WillV2Archive::parse(&calls_bytes).unwrap();
-    let entries: Vec<_> = calls
-        .entries()
-        .iter()
-        .filter(|e| e.name().eq_ignore_ascii_case(&call_file))
-        .collect();
-    assert_eq!(entries.len(), 1);
-    let called_body: Vec<_> = Footer8Envelope::split_raw(entries[0].raw_payload())
-        .unwrap()
-        .encoded_body
-        .iter()
-        .map(|b| b.rotate_right(2))
-        .collect();
-    let called = NativeProgram::decode(&called_body, 1_000_000).unwrap();
-    // Load original scripts referenced by the bounded opening, not a fixed
-    // animation name. Bodies outlive the borrowed NativePrograms below.
-    let mut call_bodies = BTreeMap::new();
-    if include_pna {
-        for (bytes, cutoff) in std::iter::once((&body, extended_stop.max(668)))
-            .chain(transfer_bodies.values().map(|bytes| (bytes, usize::MAX)))
-        {
-            let mut references = Decoder::new(bytes, Profile::AdvHd19910Candidate);
-            while let Some(i) = references.next_instruction().unwrap() {
-                if i.pc >= cutoff {
-                    break;
-                }
-                if i.opcode != 0x04 {
-                    continue;
-                }
-                let name = &i.operands[..i.operands.len() - 1];
-                if name == call_name || call_bodies.contains_key(name) {
-                    continue;
-                }
-                let filename = format!("{}.ws2", std::str::from_utf8(name).unwrap());
-                let entry = calls
-                    .entries()
-                    .iter()
-                    .find(|e| e.name().eq_ignore_ascii_case(&filename))
-                    .expect("referenced script missing");
-                let bytes: Vec<_> = Footer8Envelope::split_raw(entry.raw_payload())
-                    .unwrap()
-                    .encoded_body
-                    .iter()
-                    .map(|b| b.rotate_right(2))
-                    .collect();
-                call_bodies.insert(name.to_vec(), bytes);
-            }
-        }
-    }
-    let extra_calls: BTreeMap<_, _> = call_bodies
-        .iter()
-        .map(|(name, bytes)| {
-            (
-                name.clone(),
-                NativeProgram::decode(bytes, 1_000_000).unwrap(),
-            )
-        })
-        .collect();
+    let call_scripts = ScriptArchive::new(&calls);
 
     let graphics_bytes = read_archive(&graphics_path).unwrap();
     let mut host = Host {
@@ -1603,7 +1579,15 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     // The budget covers the fixed opening overhead and grows with the bounded script range.
     let execution_budget = 4000
         + opening_instructions.range(..extended_stop).count() * 4
-        + transfer_bodies.values().map(Vec::len).sum::<usize>();
+        + if transferred_text_limit.is_some() {
+            root_scripts
+                .payloads
+                .values()
+                .map(|bytes| bytes.len())
+                .sum::<usize>()
+        } else {
+            0
+        };
     for _ in 0..execution_budget {
         if let Some(wait) = parallel_text_wait {
             if !vm.parallel_active() || (parallel_boundary && parallel_clock_started) {
@@ -1706,11 +1690,14 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         if location.opcode == Some(0x07) && transferred_text_limit.is_some() {
             let operands = opening_instructions[&location.pc].operands;
             let target = &operands[..operands.len() - 1];
-            vm.step(|name| transfer_programs.get(name))
+            vm.step(|name| root_scripts.program(name, true))
                 .unwrap_or_else(|error| panic!("script transfer at {location:?}: {error:?}"));
             script_identity = vm.location().origin.unwrap().to_owned();
             script_units = script_identity.encode_utf16().collect();
-            let mut target = Decoder::new(&transfer_bodies[target], Profile::AdvHd19910Candidate);
+            let mut target = Decoder::new(
+                root_scripts.body(target).unwrap(),
+                Profile::AdvHd19910Candidate,
+            );
             opening_instructions.clear();
             while let Some(i) = target.next_instruction().unwrap() {
                 opening_instructions.insert(i.pc, i);
@@ -2444,7 +2431,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             if occupied
                 && !vm.parallel_active()
                 && transition_parameters.primary != 0.0
-                && transition_parameters.mode == 0
+                && matches!(transition_parameters.mode, 0 | 2)
                 && matches!(
                     result,
                     ScriptStepOutcome::TransitionDispatched {
@@ -2454,8 +2441,36 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     }
                 )
             {
-                // 4990A0 leaves the existing clock running. The new async
-                // request neither replaces its presentation nor adds a wait.
+                // 4990A0 leaves the original clock running, even though the
+                // handler can still register a mode-2 completion wait.
+                if transition_parameters.mode == 2 {
+                    assert_eq!(
+                        vm.step(|_| None).unwrap(),
+                        ScriptStepOutcome::WaitingForTransition
+                    );
+                    for _ in 0..1000 {
+                        if pacing_scene && !update(SceneUpdate::Tick(16)) {
+                            return false;
+                        }
+                        if !advance_scene_transition(
+                            &mut vm,
+                            &mut host,
+                            &scene,
+                            &noise_effects,
+                            &mut async_scene_transition,
+                            &mut update,
+                        ) {
+                            return false;
+                        }
+                        if !vm.transition_active() {
+                            break;
+                        }
+                    }
+                    assert!(
+                        !vm.transition_active(),
+                        "occupied transition exceeded frame budget at {location:?}"
+                    );
+                }
                 executed.push(0x65);
                 continue;
             }
@@ -2769,10 +2784,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 notification_enabled: true,
             },
             |name| {
-                if name == call_name {
-                    Some(&called)
+                if include_pna || name == call_name {
+                    call_scripts.program(name, false)
                 } else {
-                    extra_calls.get(name)
+                    None
                 }
             },
         );
@@ -3859,14 +3874,12 @@ impl advhd_vm::AudioStopHost for OpeningAudioFixture {
     }
 }
 
-// Chip7 sample audit: 256 standalone PNGs and 98 PNGs zero-padded to 8 bytes.
-// Keep the general PNG decoder strict; do not discard arbitrary trailing data.
+// This sample's ARC PNGs can be aligned to 8 bytes with nonzero fill.
+// D3DX texture readback matched the IEND-delimited image for all such entries.
 fn decode_sample_png(bytes: &[u8]) -> Result<advhd_image::DecodedImage, String> {
     let (image, tail) = advhd_image::decode_embedded_png_rgba8(bytes, Default::default())
         .map_err(|e| e.to_string())?;
-    if !tail.is_empty()
-        && (tail.len() > 7 || tail.iter().any(|&b| b != 0) || !bytes.len().is_multiple_of(8))
-    {
+    if !tail.is_empty() && (tail.len() > 7 || !bytes.len().is_multiple_of(8)) {
         return Err(format!(
             "unverified sample PNG trailer: {} bytes",
             tail.len()
@@ -3899,8 +3912,11 @@ mod sample_image_tests {
         padded.push(0);
         assert!(decode_sample_png(&padded).is_err());
         padded.pop();
-        *padded.last_mut().unwrap() = 1;
-        assert!(decode_sample_png(&padded).is_err());
+        padded[png.len()..].fill(0x9b);
+        assert_eq!(
+            decode_sample_png(&padded).unwrap().rgba(),
+            [0x12, 0x34, 0x56, 255]
+        );
         let mut corrupt = png;
         corrupt[29] ^= 1;
         assert!(decode_sample_png(&corrupt).is_err());
