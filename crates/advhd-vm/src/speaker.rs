@@ -48,7 +48,7 @@ impl NativeScriptVm<'_, '_> {
 
     /// Untranslated plain / leading %LC nonempty names with flag 0, plus the empty-name
     /// branch with native 455EC0 linear lookahead.
-    /// A future nonempty speaker at text, or an unterminated scan, is unsupported.
+    /// Keep the component visible when a future nonempty name precedes text.
     /// Scanning never runs effects, follows calls, or advances the live PC.
     pub fn step_speaker<H: SpeakerHost>(
         &mut self,
@@ -136,11 +136,13 @@ impl NativeScriptVm<'_, '_> {
                 _ => {}
             }
         }
-        if result != Some(false) {
-            return Err(SpeakerError::Unsupported { pc });
+        match result {
+            Some(false) => host
+                .clear_name_component_and_hide()
+                .map_err(SpeakerError::Host)?,
+            Some(true) => {}
+            None => return Err(SpeakerError::Unsupported { pc }),
         }
-        host.clear_name_component_and_hide()
-            .map_err(SpeakerError::Host)?;
         self.speaker_name.clear();
         self.control.pc = i.next_pc;
         Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
@@ -415,12 +417,20 @@ mod tests {
     }
     #[test]
     fn lookahead_tracks_future_names_and_stops_at_window_or_return() {
-        for (tail, supported) in [
-            (b"\x15Alice\0\0\x14\0\0\0\0\0\0\0".as_slice(), false),
-            (b"\x15Alice\0\0\x15\0\0\x14\0\0\0\0\0\0\0".as_slice(), true),
-            (b"\x15Alice\0\0\x16\0\0\x14\0\0\0\0\0\0\0".as_slice(), true),
-            (b"\x05".as_slice(), true),
-            (b"\x0b\0\0\x01".as_slice(), false),
+        for (tail, supported, calls) in [
+            (b"\x15Alice\0\0\x14\0\0\0\0\0\0\0".as_slice(), true, 0),
+            (
+                b"\x15Alice\0\0\x15\0\0\x14\0\0\0\0\0\0\0".as_slice(),
+                true,
+                1,
+            ),
+            (
+                b"\x15Alice\0\0\x16\0\0\x14\0\0\0\0\0\0\0".as_slice(),
+                true,
+                1,
+            ),
+            (b"\x05".as_slice(), true, 1),
+            (b"\x0b\0\0\x01".as_slice(), false, 0),
         ] {
             let mut bytes = b"\x15\0\0".to_vec();
             bytes.extend(tail);
@@ -433,7 +443,7 @@ mod tests {
             };
             let result = vm.step_speaker(&mut host);
             assert_eq!(result.is_ok(), supported);
-            assert_eq!(host.calls, usize::from(supported));
+            assert_eq!(host.calls, calls);
             assert_eq!(vm.control().pc(), if supported { 3 } else { 0 });
             assert_eq!(vm.control().flags(), [false]);
         }

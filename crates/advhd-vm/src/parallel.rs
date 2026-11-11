@@ -211,6 +211,201 @@ impl ParallelDispatch {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ParallelExecution<'p, 'b> {
+    program: &'p crate::NativeProgram<'b>,
+    schedule: ParallelSchedule,
+    dispatch: Option<ParallelDispatch>,
+    root: Option<RootCursor<'p, 'b>>,
+}
+
+#[derive(Clone)]
+struct RootCursor<'p, 'b> {
+    pc: usize,
+    frames: Vec<(&'p crate::NativeProgram<'b>, usize)>,
+    timer: Option<Vec<u16>>,
+}
+
+impl ParallelExecution<'_, '_> {
+    pub(crate) fn complete_root_timer(&mut self, name: &[u16]) {
+        if let Some(root) = &mut self.root {
+            if root.timer.as_deref() == Some(name) {
+                root.timer = None;
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ParallelExecutionError {
+    UnsupportedContext { pc: usize },
+    InvalidInstruction(crate::VmError),
+    Parameters(advhd_script::native_parallel::ParallelParameterError),
+    Schedule(ParallelError),
+}
+
+impl crate::NativeScriptVm<'_, '_> {
+    /// The reloaded child uses the same verified immutable script body.
+    /// Both cursors operate on the same control registers and scene.
+    pub fn begin_parallel(&mut self) -> Result<(), ParallelExecutionError> {
+        let pc = self.control.pc;
+        if self.parallel.is_some() || !self.frames.is_empty() || self.parallel_wait_pending() {
+            return Err(ParallelExecutionError::UnsupportedContext { pc });
+        }
+        let program = self.control.program;
+        let instruction = program
+            .index(pc)
+            .ok()
+            .and_then(|index| program.instructions.get(index))
+            .filter(|instruction| instruction.opcode == 0xe6)
+            .ok_or(ParallelExecutionError::UnsupportedContext { pc })?;
+        let params = ParallelParameters::parse(instruction.operands)
+            .map_err(ParallelExecutionError::Parameters)?;
+        let start = u32::try_from(instruction.next_pc)
+            .map_err(|_| ParallelExecutionError::UnsupportedContext { pc })?;
+        let schedule =
+            ParallelSchedule::new(start, params).map_err(ParallelExecutionError::Schedule)?;
+        for target in [start, params.split_pc, params.end_pc] {
+            let index = program
+                .index(target as usize)
+                .map_err(ParallelExecutionError::InvalidInstruction)?;
+            if index == program.instructions.len() {
+                return Err(ParallelExecutionError::UnsupportedContext { pc });
+            }
+        }
+        self.control.pc = schedule.root_entry_pc() as usize;
+        self.parallel = Some(ParallelExecution {
+            program,
+            schedule,
+            dispatch: None,
+            root: None,
+        });
+        Ok(())
+    }
+
+    pub fn parallel_active(&self) -> bool {
+        self.parallel.is_some()
+    }
+
+    pub fn parallel_wait_pending(&self) -> bool {
+        self.timers.waiting.is_some() || self.transition.waiting || self.parallel_other_wait()
+    }
+
+    fn parallel_other_wait(&self) -> bool {
+        self.pending_text.is_some()
+            || self.pending_window.is_some()
+            || self.pending_capture.is_some()
+            || self.animations.waiting.is_some()
+            || self.pna_session.waiting.is_some()
+    }
+
+    pub fn parallel_child_at_bound(&self) -> bool {
+        self.parallel
+            .as_ref()
+            .and_then(|parallel| parallel.dispatch)
+            .is_some_and(|dispatch| {
+                self.frames.is_empty() && self.control.pc == dispatch.stop_at() as usize
+            })
+    }
+
+    /// End the current dispatch batch before advancing any clocks for the next update.
+    pub fn observe_parallel_batch(&mut self) -> Result<(), ParallelExecutionError> {
+        let child_wait_pending = self.parallel_wait_pending();
+        let Some(parallel) = &mut self.parallel else {
+            return Ok(());
+        };
+        if let Some(dispatch) = parallel.dispatch {
+            parallel.schedule = dispatch
+                .observe(ParallelChildObservation {
+                    on_registered_script: std::ptr::eq(self.control.program, parallel.program),
+                    pc: self.control.pc as u32,
+                    child_wait_pending,
+                })
+                .map_err(ParallelExecutionError::Schedule)?;
+            parallel.dispatch = None;
+        }
+        Ok(())
+    }
+
+    /// Returns whether the active cursor may dispatch an instruction this update.
+    /// The observed root wait is a named timer. Child waits use the existing VM
+    /// handlers; cancellation of unsupported wait families is diagnosed.
+    pub fn dispatch_parallel_batch(
+        &mut self,
+        host: &mut impl crate::TransitionHost,
+    ) -> Result<bool, ParallelExecutionError> {
+        let pc = self.control.pc;
+        let child_wait = self.parallel_wait_pending();
+        let other_wait = self.parallel_other_wait();
+        let transition_active = self.transition_active();
+        let Some(parallel) = &mut self.parallel else {
+            return Ok(true);
+        };
+        if parallel.dispatch.is_some() {
+            return Err(ParallelExecutionError::UnsupportedContext { pc });
+        }
+        let root_wait_pending = match &parallel.root {
+            Some(root) => root.timer.is_some(),
+            None => self.timers.waiting.is_some(),
+        };
+        let plan = parallel.schedule.plan_tick(ParallelTickInput {
+            root_wait_pending,
+            child_wait_pending: parallel.root.is_some() && child_wait,
+            skip_active: false,
+            transition_active,
+        });
+        match plan {
+            ParallelTick::Idle => {
+                if child_wait {
+                    return Err(ParallelExecutionError::UnsupportedContext { pc });
+                }
+                Ok(true)
+            }
+            ParallelTick::ReleaseChildThenDispatchRoot => {
+                let root = parallel
+                    .root
+                    .take()
+                    .expect("scheduled child has root cursor");
+                self.control.program = parallel.program;
+                self.control.pc = root.pc;
+                self.frames = root.frames;
+                self.timers.waiting = root.timer;
+                self.parallel = None;
+                Ok(!self.parallel_wait_pending())
+            }
+            ParallelTick::DispatchChild(dispatch) => {
+                let first = parallel.root.is_none();
+                if (first || dispatch.cancel_child_events) && other_wait
+                    || first && self.transition.waiting
+                    || dispatch.cancel_child_events && !self.frames.is_empty()
+                {
+                    return Err(ParallelExecutionError::UnsupportedContext { pc });
+                }
+                if first {
+                    parallel.root = Some(RootCursor {
+                        pc,
+                        frames: std::mem::take(&mut self.frames),
+                        timer: self.timers.waiting.take(),
+                    });
+                }
+                if dispatch.cancel_child_events {
+                    self.timers.waiting = None;
+                }
+                if first || dispatch.cancel_child_events {
+                    self.control.pc = dispatch.pc() as usize;
+                }
+                parallel.dispatch = Some(dispatch);
+                if dispatch.clear_active_transition {
+                    self.cancel_parallel_transition(host);
+                }
+                Ok(!self.parallel_wait_pending()
+                    && !self.parallel_child_at_bound()
+                    && (!dispatch.requires_call_frame() || !self.frames.is_empty()))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

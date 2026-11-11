@@ -58,3 +58,10 @@ ws2-animation-manager-evidence.txt 记录位置位模式、剩余名字数、事
 PositionAnimationBank 仅实现配对 XY 队列与有限重放；活动期间再登记/启动明确报
 AlreadyRunning，缺失名字报 MissingName。其他组、不等长通道、无限重复、快进、
 flag!=0、运行中修改、VM 等待登记尚未实现。不宣称 47/48 已完整支持。
+
+
+## 已运行的同名动画追加独立通道
+
+CO_01 在 PC12856 为 st02/effect01 登记 group1/curve0、间接位 C0、位置增量 (-400,0)、60 秒、repeat=0、delay=0。PC12901 的模式 0 启动后不注册等待。PC13002 为同名对象登记 group0/curve0、间接位 10、第四通道索引 5 由前置指令设为当前 alpha 的负值、4 秒、repeat=0、delay=0。PC13047 再以模式 0、重复覆盖 0、flag 0 和空回调启动。
+
+本地 round59-running-animation.py 用原 490750、425080、424050 复现。移动 2000 ms 后位置约 -13.333。追加 alpha 后继续 1000 ms，位置为 -20，alpha 保持 1。再次启动后经过 2000 ms，位置约 -33.333，alpha 为 0.5。再过 2000 ms，位置约 -46.667，alpha 为 0，名字仍在运行。Rust 对已验证的无重播、独立通道组合保留各自进度。对已启动通道的再登记和运行中重播仍报错。

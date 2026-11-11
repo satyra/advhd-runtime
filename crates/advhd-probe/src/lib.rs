@@ -57,6 +57,48 @@ pub struct ProbeScope {
     pub extended_stop: usize,
 }
 impl ProbeScope {
+    pub fn through_courtyard() -> Self {
+        Self {
+            extended_stop: 17619,
+            ..Self::after_item_bloom()
+        }
+    }
+
+    pub fn after_item_bloom() -> Self {
+        Self {
+            extended_stop: 15516,
+            ..Self::after_item_reveal()
+        }
+    }
+
+    pub fn after_item_reveal() -> Self {
+        Self {
+            extended_stop: 15085,
+            ..Self::through_item_reveal()
+        }
+    }
+
+    pub fn through_item_reveal() -> Self {
+        Self {
+            extended_stop: 14605,
+            ..Self::after_parallel_title()
+        }
+    }
+
+    pub fn after_parallel_title() -> Self {
+        Self {
+            extended_stop: 13351,
+            ..Self::after_first_parallel_title()
+        }
+    }
+
+    pub fn after_first_parallel_title() -> Self {
+        Self {
+            extended_stop: 11648,
+            ..Self::before_parallel_title()
+        }
+    }
+
     pub fn before_parallel_title() -> Self {
         Self {
             extended_stop: 10870,
@@ -172,6 +214,7 @@ pub enum AudioEvent {
     Play(AudioPlayback),
     Stop { slot: String, fade_ticks: u32 },
     Speaker { name: String },
+    ArchivedText { text: String },
 }
 
 pub fn run_opening_scene_probe_with_audio(
@@ -223,7 +266,7 @@ pub fn run_opening_scene_probe_with_audio(
         background_archive: PathBuf,
         character_archive: PathBuf,
         mask_archive: PathBuf,
-        mask: Option<advhd_image::DecodedImage>,
+        mask: Option<Rc<advhd_image::DecodedImage>>,
     }
     impl Host<'_> {
         fn external_archive(&self, id: &GraphicIdentity) -> Result<&Path, String> {
@@ -526,7 +569,7 @@ pub fn run_opening_scene_probe_with_audio(
                 .ok_or("mask missing")?;
             let decoded = advhd_image::decode_png_rgba8(entry.raw_payload(), Default::default())
                 .map_err(|e| e.to_string())?;
-            self.mask = Some(decoded);
+            self.mask = Some(Rc::new(decoded));
             Ok(())
         }
     }
@@ -781,7 +824,7 @@ pub fn run_opening_scene_probe_with_audio(
         name: NameFixture,
         message: MessageComponent,
         captured_scene: Vec<GraphicIdentity>,
-        transition_mask: Option<advhd_image::DecodedImage>,
+        transition_mask: Option<Rc<advhd_image::DecodedImage>>,
         capture_present: bool,
         selected_effect: Option<(u16, u8)>,
         special_resets: usize,
@@ -794,6 +837,34 @@ pub fn run_opening_scene_probe_with_audio(
         graphics: &'a Host<'a>,
         component: &'a mut MessageComponent,
         calls: &'a mut Vec<&'static str>,
+    }
+    impl MessageHost<'_> {
+        fn capture_checkpoint<'p, 'b>(
+            &self,
+            vm: &NativeScriptVm<'p, 'b>,
+            text: &TextState<Option<Rc<OpeningCheckpoint<'p, 'b>>>>,
+            current: TextSubmission,
+            message: MessageComponent,
+        ) -> Result<Option<Rc<OpeningCheckpoint<'p, 'b>>>, &'static str> {
+            if vm.location().origin != Some(self.script) {
+                return Err("script identity mismatch");
+            }
+            Ok(Some(Rc::new(OpeningCheckpoint {
+                vm: vm.clone(),
+                scene: self.scene.clone(),
+                audio: self.audio.clone(),
+                read: text.read_lines.clone(),
+                pending: text.history.pending().to_vec(),
+                current,
+                name: self.name.clone(),
+                message,
+                captured_scene: self.graphics.scene_snapshot.clone(),
+                transition_mask: self.graphics.mask.clone(),
+                capture_present: self.graphics.injected_capture,
+                selected_effect: self.graphics.selected_effect,
+                special_resets: self.graphics.special_resets,
+            })))
+        }
     }
     impl<'p, 'b: 'p> TextHost<'p, 'b> for MessageHost<'_> {
         type Error = &'static str;
@@ -842,21 +913,7 @@ pub fn run_opening_scene_probe_with_audio(
                 active: true,
                 read_color: current.was_read,
             };
-            let saved = OpeningCheckpoint {
-                vm: vm.clone(),
-                scene: self.scene.clone(),
-                audio: self.audio.clone(),
-                read: text.read_lines.clone(),
-                pending: text.history.pending().to_vec(),
-                current,
-                name: self.name.clone(),
-                message: message.clone(),
-                captured_scene: self.graphics.scene_snapshot.clone(),
-                transition_mask: self.graphics.mask.clone(),
-                capture_present: self.graphics.injected_capture,
-                selected_effect: self.graphics.selected_effect,
-                special_resets: self.graphics.special_resets,
-            };
+            let saved = self.capture_checkpoint(vm, text, current, message.clone())?;
             *self.component = message;
             self.calls.extend([
                 "setMessageColor(previous_read)",
@@ -864,7 +921,25 @@ pub fn run_opening_scene_probe_with_audio(
                 "activate_text",
                 "capture_checkpoint",
             ]);
-            Ok(Some(Rc::new(saved)))
+            Ok(saved)
+        }
+        fn archive_and_capture(
+            &mut self,
+            vm: &NativeScriptVm<'p, 'b>,
+            text: &TextState<Self::Checkpoint>,
+            submission: &TextSubmission,
+        ) -> Result<Option<Self::Checkpoint>, Self::Error> {
+            if vm.location().origin != Some(self.script) {
+                return Err("script identity mismatch");
+            }
+            let current = text.current.clone().ok_or("missing previous dialogue")?;
+            let mut message = self.component.clone();
+            message.read_color = submission.was_read;
+            let saved = self.capture_checkpoint(vm, text, current, message)?;
+            self.component.read_color = submission.was_read;
+            self.calls
+                .extend(["setMessageColor(previous_read)", "capture_archived_text"]);
+            Ok(Some(saved))
         }
     }
     let mut text_state = TextState::default();
@@ -922,8 +997,32 @@ pub fn run_opening_scene_probe_with_audio(
     let mut shake_draws = Vec::new();
     let mut shake_completions = 0;
     let mut unsealed_animation_batch = false;
-    for _ in 0..1000 {
+    let mut parallel_boundary = false;
+    let mut parallel_clock_started = false;
+    for _ in 0..2000 {
+        if parallel_boundary {
+            vm.observe_parallel_batch().unwrap();
+            if parallel_clock_started {
+                vm.advance_timers(16);
+                vm.consume_timer_events();
+                vm.advance_animations(&mut scene, 16, 16, -1);
+                vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                    .unwrap();
+                if vm.advance_transition(16).completion_event {
+                    assert!(vm.consume_transition_completion(&mut host, true));
+                }
+            }
+            parallel_clock_started = true;
+            if !vm.dispatch_parallel_batch(&mut host).unwrap() || vm.parallel_wait_pending() {
+                continue;
+            }
+            parallel_boundary = false;
+        }
         let location = vm.location();
+        if vm.parallel_child_at_bound() {
+            parallel_boundary = true;
+            continue;
+        }
         if unsealed_animation_batch {
             // The verified mode-3 interval contains only these same-batch
             // operations and ends at mode 2. Other batch boundaries need an
@@ -1000,6 +1099,16 @@ pub fn run_opening_scene_probe_with_audio(
             let result = vm
                 .step_text(&mut text_state, &mut text_host, &script_units)
                 .unwrap();
+            if result == ScriptStepOutcome::TextArchived {
+                let record = text_state.history.records().back().unwrap();
+                let markup =
+                    advhd_vm::TextMarkup::parse(&record.entries.last().unwrap().raw_text).unwrap();
+                on_audio(AudioEvent::ArchivedText {
+                    text: String::from_utf16(&markup.text).unwrap(),
+                });
+                executed.push(0x14);
+                continue;
+            }
             assert!(matches!(result, ScriptStepOutcome::TextDispatched(_)));
             executed.push(0x14);
             let wait = vm.pending_text().unwrap();
@@ -1048,6 +1157,12 @@ pub fn run_opening_scene_probe_with_audio(
             } else {
                 assert!(!advance, "input beyond bounded probe");
             }
+            continue;
+        }
+        if location.opcode == Some(0xe6) {
+            vm.begin_parallel().unwrap();
+            parallel_clock_started = false;
+            executed.push(0xe6);
             continue;
         }
         if matches!(location.opcode, Some(0x56 | 0x5c)) {
@@ -1307,6 +1422,10 @@ pub fn run_opening_scene_probe_with_audio(
                 }
             ) {
                 unsealed_animation_batch = false;
+                if vm.parallel_active() {
+                    parallel_boundary = true;
+                    continue;
+                }
                 assert_eq!(
                     vm.step(|_| None).unwrap(),
                     ScriptStepOutcome::WaitingForAnimation
@@ -1363,6 +1482,18 @@ pub fn run_opening_scene_probe_with_audio(
                 opening_instructions[&location.pc].operands,
             )
             .unwrap();
+            if vm.parallel_active() {
+                assert!(matches!(
+                    result,
+                    ScriptStepOutcome::TransitionDispatched {
+                        batch_end: true,
+                        ..
+                    }
+                ));
+                executed.push(0x65);
+                parallel_boundary = true;
+                continue;
+            }
             if transition_parameters.primary == 0.0 {
                 assert!(matches!(
                     result,
@@ -1441,6 +1572,11 @@ pub fn run_opening_scene_probe_with_audio(
                 },
             )
             .unwrap();
+            if location.opcode == Some(0x12) && vm.parallel_active() {
+                executed.push(0x12);
+                parallel_boundary = true;
+                continue;
+            }
             if location.opcode == Some(0x12) {
                 assert_eq!(
                     vm.step(|_| None).unwrap(),
@@ -1541,6 +1677,43 @@ pub fn run_opening_scene_probe_with_audio(
             ))) => break,
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
+    }
+    if extended_stop == 17619 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert_eq!(text_state.history.records().len(), 55);
+        return true;
+    }
+    if extended_stop == 15516 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert_eq!(text_state.history.records().len(), 39);
+        return true;
+    }
+    if extended_stop == 15085 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert!(!vm.parallel_active());
+        assert_eq!(text_state.history.records().len(), 37);
+        assert_eq!(text_state.history.records()[34].entries[0].line_id, 34);
+        return true;
+    }
+    if extended_stop == 14605 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert!(!vm.parallel_active());
+        assert_eq!(text_state.history.records().len(), 34);
+        return true;
+    }
+    if extended_stop == 13351 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert!(!vm.parallel_active());
+        assert_eq!(text_state.history.records().len(), 24);
+        assert_eq!(executed.iter().filter(|&&opcode| opcode == 0xe6).count(), 2);
+        return true;
+    }
+    if extended_stop == 11648 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert!(!vm.parallel_active());
+        assert_eq!(text_state.history.records().len(), 21);
+        assert!(scene.layer(&[115, 116, 48, 56]).is_some());
+        return true;
     }
     if extended_stop == 10870 {
         use advhd_vm::LayerEffect::{BlurHorizontal, BlurVertical};

@@ -1,4 +1,5 @@
 use crate::PcmClip;
+use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum VoiceError {
@@ -10,11 +11,11 @@ pub enum VoiceError {
 
 /// Resident full-clip playback at the clip's sample rate and unity gain.
 /// No fades, resampling, loop tags, device output or WS2 completion events.
-/// Clone retains cursor/replay/EOF state and copies the resident PCM clip. This
-/// is an in-memory checkpoint, with memory cost proportional to the clip size.
+/// Cloned checkpoints own independent cursor/replay/EOF state and share the
+/// immutable decoded clip.
 #[derive(Clone)]
 pub struct PcmVoice {
-    clip: PcmClip,
+    clip: Arc<PcmClip>,
     cursor: usize,
     remaining_replays: i16,
     finished: bool,
@@ -33,7 +34,7 @@ impl PcmVoice {
             return Err(VoiceError::UnsupportedRepeat(repeat));
         }
         Ok(Self {
-            clip,
+            clip: Arc::new(clip),
             cursor: 0,
             remaining_replays: repeat,
             finished: false,

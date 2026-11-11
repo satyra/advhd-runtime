@@ -79,6 +79,16 @@ pub trait TextHost<'program, 'bytes> {
         vm: &NativeScriptVm<'program, 'bytes>,
         text: &TextState<Self::Checkpoint>,
     ) -> Result<Self::Checkpoint, Self::Error>;
+
+    /// FF archives the line without submitting or activating a text object.
+    fn archive_and_capture(
+        &mut self,
+        _vm: &NativeScriptVm<'program, 'bytes>,
+        _text: &TextState<Self::Checkpoint>,
+        _submission: &TextSubmission,
+    ) -> Result<Option<Self::Checkpoint>, Self::Error> {
+        Ok(None)
+    }
 }
 
 /// Normal, already fully displayed unvoiced K/P page only. Typing/reveal input
@@ -163,12 +173,18 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             .map_err(|e| TextError::Session(SessionError::Control(e)))?;
         let i = self.control.program.instructions[index];
         let p = TextParameters::parse(i.operands).expect("validated 14 layout");
-        if p.flag != 0 || (!self.speaker_name.is_empty() && !host.use_name_window()) {
+        let archive_only = p.flag == 0xff;
+        if (p.flag != 0 && !archive_only)
+            || (!self.speaker_name.is_empty() && (archive_only || !host.use_name_window()))
+        {
             return Err(TextError::Unsupported { pc });
         }
         let raw_text = host.decode_text(p.text).map_err(TextError::Host)?;
         let markup = TextMarkup::parse(&raw_text).map_err(TextError::Markup)?;
-        if !markup.input_wait || !markup.page_marker || markup.text.iter().all(|&c| c == 10) {
+        if markup.input_wait == archive_only
+            || !markup.page_marker
+            || markup.text.iter().all(|&c| c == 10)
+        {
             return Err(TextError::Unsupported { pc });
         }
         let was_read = state
@@ -204,18 +220,27 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             line_id: p.line_id,
             raw_text: submission.raw_text.clone(),
         });
-        next_text.current = Some(submission);
         next.control.pc = i.next_pc;
-        let wait = TextWait {
-            id: self.next_text_id,
-            from: pc,
-            next_pc: i.next_pc,
+        let (outcome, checkpoint) = if archive_only {
+            let checkpoint = host
+                .archive_and_capture(&next, &next_text, &submission)
+                .map_err(TextError::Host)?
+                .ok_or(TextError::Unsupported { pc })?;
+            (ScriptStepOutcome::TextArchived, checkpoint)
+        } else {
+            next_text.current = Some(submission);
+            let wait = TextWait {
+                id: self.next_text_id,
+                from: pc,
+                next_pc: i.next_pc,
+            };
+            next.pending_text = Some(wait);
+            next.next_text_id += 1;
+            let checkpoint = host
+                .submit_and_capture(&next, &next_text)
+                .map_err(TextError::Host)?;
+            (ScriptStepOutcome::TextDispatched(wait), checkpoint)
         };
-        next.pending_text = Some(wait);
-        next.next_text_id += 1;
-        let checkpoint = host
-            .submit_and_capture(&next, &next_text)
-            .map_err(TextError::Host)?;
         next_text.history.finalize(
             HistoryFinalize {
                 mode: context.mode,
@@ -229,6 +254,6 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         );
         *self = next;
         *state = next_text;
-        Ok(ScriptStepOutcome::TextDispatched(wait))
+        Ok(outcome)
     }
 }

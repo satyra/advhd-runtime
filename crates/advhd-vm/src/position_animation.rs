@@ -29,10 +29,14 @@ struct ScalarTrack {
     segments: Vec<ScalarSegment>,
     next_segment: usize,
     active: Option<OneShotAnimationScalar>,
+    started: bool,
 }
 
 impl ScalarTrack {
     fn advance(&mut self, value: &mut f32, delta: u32, first_tick_cap: u32) -> bool {
+        if !self.started {
+            return false;
+        }
         let Some(segment) = self.segments.get(self.next_segment) else {
             return true;
         };
@@ -63,7 +67,8 @@ struct NamedPositionAnimation {
 }
 
 /// Layer alpha, position/scale XY, and finite whole-sequence replays.
-/// Register/start while running is not modeled. No hidden script wait release.
+/// A disjoint channel can be staged during a nonrepeating sequence and
+/// started without resetting the active channels.
 #[derive(Default, Clone)]
 pub struct PositionAnimationBank {
     named: BTreeMap<Vec<u16>, NamedPositionAnimation>,
@@ -104,7 +109,15 @@ impl PositionAnimationBank {
         delay: u32,
     ) -> Result<(), PositionAnimationError> {
         let animation = self.named.entry(name).or_default();
-        if animation.running {
+        if animation.running
+            && (animation.remaining_replays != 0
+                || (first_channel..first_channel + displacements.len()).any(|channel| {
+                    animation
+                        .channels
+                        .get(&channel)
+                        .is_some_and(|track| track.started)
+                }))
+        {
             return Err(PositionAnimationError::AlreadyRunning);
         }
         for (channel, &displacement) in (first_channel..).zip(displacements) {
@@ -124,22 +137,32 @@ impl PositionAnimationBank {
     }
     /// Nonzero override counts additional complete sequence replays.
     pub fn check_start(&self, name: &[u16]) -> Result<(), PositionAnimationError> {
+        self.check_start_with_replays(name, 0)
+    }
+
+    pub(crate) fn check_start_with_replays(
+        &self,
+        name: &[u16],
+        replays: u16,
+    ) -> Result<(), PositionAnimationError> {
         let animation = self
             .named
             .get(name)
             .ok_or(PositionAnimationError::MissingName)?;
-        if animation.running {
+        if animation.running
+            && (replays != 0
+                || animation.remaining_replays != 0
+                || animation.channels.values().all(|track| track.started))
+        {
             return Err(PositionAnimationError::AlreadyRunning);
         }
         Ok(())
     }
     pub fn start(&mut self, name: &[u16], replays: u16) -> Result<(), PositionAnimationError> {
-        let animation = self
-            .named
-            .get_mut(name)
-            .ok_or(PositionAnimationError::MissingName)?;
-        if animation.running {
-            return Err(PositionAnimationError::AlreadyRunning);
+        self.check_start_with_replays(name, replays)?;
+        let animation = self.named.get_mut(name).unwrap();
+        for track in animation.channels.values_mut() {
+            track.started = true;
         }
         animation.remaining_replays = replays;
         animation.running = true;
@@ -201,5 +224,42 @@ impl PositionAnimationBank {
             self.named.remove(name);
         }
         completed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starting_staged_alpha_keeps_running_position_progress() {
+        let mut bank = PositionAnimationBank::default();
+        let name = vec![65];
+        let mut vectors = [[0.0; 3]; 3];
+        let mut alpha = 1.0;
+        bank.register_channels(
+            name.clone(),
+            1,
+            &[-400.0, 0.0],
+            AnimationCurve::Linear,
+            60_000,
+            0,
+        )
+        .unwrap();
+        bank.start(&name, 0).unwrap();
+        bank.advance_layer(&mut vectors, &mut alpha, 16, 16);
+        bank.advance_layer(&mut vectors, &mut alpha, 1984, 16);
+        bank.register_channels(name.clone(), 0, &[-1.0], AnimationCurve::Linear, 4_000, 0)
+            .unwrap();
+        bank.advance_layer(&mut vectors, &mut alpha, 16, 16);
+        bank.advance_layer(&mut vectors, &mut alpha, 984, 16);
+        assert_eq!(vectors[0][0], -20.0);
+        assert_eq!(alpha, 1.0);
+        bank.start(&name, 0).unwrap();
+        bank.advance_layer(&mut vectors, &mut alpha, 16, 16);
+        bank.advance_layer(&mut vectors, &mut alpha, 1984, 16);
+        assert!((vectors[0][0] - -33.333_332).abs() < 0.000_01);
+        assert_eq!(alpha, 0.5);
+        assert!(bank.contains(&name));
     }
 }

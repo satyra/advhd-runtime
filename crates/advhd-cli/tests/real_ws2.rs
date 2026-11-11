@@ -1224,3 +1224,99 @@ fn real_opening_title_prefix_preserves_blur_queue_and_delayed_sound() {
         ("Se.arc", 800, 500, false)
     );
 }
+
+#[test]
+#[ignore = "requires legally supplied original game archives including Voice.arc"]
+fn real_opening_first_parallel_title_releases_child() {
+    assert!(advhd_probe::run_opening_probe(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::after_first_parallel_title(),
+        |_, _, can_continue| can_continue,
+    ));
+}
+
+#[test]
+#[ignore = "requires legally supplied original game archives including Voice.arc"]
+fn real_opening_resumes_dialogue_after_parallel_title() {
+    let mut pages = Vec::new();
+    assert!(advhd_probe::run_opening_probe(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::after_parallel_title(),
+        |_, wait, can_continue| {
+            pages.push(wait.next_pc);
+            can_continue
+        },
+    ));
+    assert_eq!(&pages[21..], &[13207, 13298, 13351]);
+}
+
+#[test]
+#[ignore = "requires legally supplied original game archives including Voice.arc"]
+fn real_opening_continues_through_item_reveal() {
+    let mut pages = Vec::new();
+    assert!(advhd_probe::run_opening_probe(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::through_item_reveal(),
+        |_, wait, can_continue| {
+            pages.push(wait.next_pc);
+            can_continue
+        },
+    ));
+    assert_eq!(
+        &pages[24..],
+        &[13803, 13856, 13945, 13982, 14063, 14317, 14382, 14485, 14562, 14605]
+    );
+}
+
+#[test]
+#[ignore = "requires legally supplied original game archives including Voice.arc"]
+fn real_opening_archives_item_caption_without_input_wait() {
+    let mut pages = Vec::new();
+    let mut archived = 0;
+    assert!(advhd_probe::run_opening_scene_probe_with_audio(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::after_item_reveal(),
+        |_, wait, can_continue, _| {
+            pages.push(wait.next_pc);
+            can_continue
+        },
+        |event| {
+            if matches!(event, advhd_probe::AudioEvent::ArchivedText { .. }) {
+                archived += 1;
+            }
+        },
+    ));
+    assert_eq!(&pages[34..], &[14990, 15085]);
+    assert_eq!(archived, 1);
+}
+
+#[test]
+#[ignore = "requires legally supplied original game archives including Voice.arc"]
+fn real_opening_continues_past_item_bloom() {
+    let mut pages = Vec::new();
+    assert!(advhd_probe::run_opening_probe(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::after_item_bloom(),
+        |_, wait, can_continue| {
+            pages.push(wait.next_pc);
+            can_continue
+        },
+    ));
+    assert_eq!(&pages[36..], &[15467, 15516]);
+}
+
+#[test]
+#[ignore = "requires legally supplied original game archives including Voice.arc"]
+fn real_opening_continues_through_courtyard() {
+    let mut pages = Vec::new();
+    assert!(advhd_probe::run_opening_probe(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::through_courtyard(),
+        |_, wait, can_continue| {
+            pages.push(wait.next_pc);
+            can_continue
+        },
+    ));
+    assert_eq!(pages.len(), 54);
+    assert_eq!(pages.last(), Some(&17619));
+}

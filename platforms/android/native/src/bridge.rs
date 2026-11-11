@@ -54,7 +54,7 @@ fn start(root: String) -> Result<(), String> {
         let result = std::panic::catch_unwind(|| {
             advhd_probe::run_opening_scene_probe_with_audio(
                 &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
-                advhd_probe::ProbeScope::first_twenty_one_pages(),
+                advhd_probe::ProbeScope::through_courtyard(),
                 |text, wait, can_continue, frame| {
                     let body = String::from_utf16(&text.markup.text).expect("validated text");
                     if events
@@ -93,6 +93,7 @@ fn start(root: String) -> Result<(), String> {
                         advhd_probe::AudioEvent::Stop { slot, fade_ticks } => {
                             format!("F\t{slot}\t{fade_ticks}")
                         }
+                        advhd_probe::AudioEvent::ArchivedText { text } => format!("H\t{text}"),
                         advhd_probe::AudioEvent::Speaker { name } => format!("N\t{name}"),
                     };
                     let _ = events.send((event, None));
@@ -100,7 +101,7 @@ fn start(root: String) -> Result<(), String> {
             )
         });
         let outcome = match result {
-            Ok(true) => "D\t已到达第二十一句".into(),
+            Ok(true) => "D\t已到达第五十四句".into(),
             Ok(false) => "D\t已停止".into(),
             Err(error) => format!(
                 "E\tProbe failed: {}",

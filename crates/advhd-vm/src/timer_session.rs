@@ -132,6 +132,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     pub fn consume_timer_events(&mut self) -> usize {
         let count = self.timers.events.len();
         for name in self.timers.events.drain(..) {
+            if let Some(parallel) = &mut self.parallel {
+                parallel.complete_root_timer(&name);
+            }
             if self.timers.waiting.as_ref() == Some(&name) {
                 self.timers.waiting = None;
             }

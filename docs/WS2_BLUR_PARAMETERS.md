@@ -73,3 +73,10 @@ SRCALPHA/INVSRCALPHA（无独立 alpha），因此透明目标 RGB 为 `sourceRG
 当前 CPU 路径只接入源图正好覆盖逻辑目标、位移 0、缩放 1 的新模糊组合；
 先合成到透明目标，按原顺序处理效果，最后混入场景。`BG04BM.PNG` 的 alpha 范围为
 225–255，不能用不透明特例替代。先前纯黑白路径保留原有简化实现。
+
+
+## 泛光和颜色叠加
+
+CO_01 PC15192、15200 对 bg01 依次提交 4 和 5，PC15208、15216 对 st01 提交同样两项。指令只带 NUL 图层名及 i16 效果 ID。4 和 5 分别映射 PP_ColorBloomH/V.fx。原像素程序沿轴采样 -6..6 个目标像素，各通道卷积后乘反射默认 BloomScale=1.5，逐 pass 量化。原归一化纹理偏移由目标宽高决定，CLAMP、MIN POINT、MAG/MIP LINEAR。未观察到脚本提供强度或缩放参数。本地 round59-bloom-oracle.py 对三张合成 RGBA8 图逐 pass 比较，单位缩放下差值最多 1。
+
+效果 11 两次用于 PC11726 和 11734 的 st06，一次用于 PC12534 的 st02。初次图层目标绑定为固定的场景采样，另一个采样初次与它相同，后续取上一 pass 输出。相加 RGB 并保留初次目标 alpha。round59-combine-oracle.py 对三张合成图原 D3D9 执行两次，逐像素等于初次 RGB 的饱和 2 倍、3 倍及相同 alpha。CPU 按原顺序更新 RGBA8，并使用现有的正向无旋转图层取样。

@@ -4,6 +4,7 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.app.AlertDialog
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.os.Bundle
@@ -42,6 +43,7 @@ class MainActivity : Activity() {
     private var waitId: Long? = null
     private var currentPc: Int? = null
     private var restorePc: Int? = null
+    private val dialogueHistory = mutableListOf<String>()
     private val restoredSounds = mutableMapOf<String, String>()
     private val saves by lazy { getSharedPreferences("opening_checkpoint_v1", MODE_PRIVATE) }
 
@@ -53,21 +55,159 @@ class MainActivity : Activity() {
             "${file.length()}@${file.lastModified()}"
         }
 
-    private fun startOpening(target: Int? = null) {
+    private enum class Playback { Manual, Automatic, ReadOnly }
+    private var playback = Playback.Manual
+    private var displayedWasSeen = false
+    private var seenIdentity = ""
+    private var seenPages = mutableSetOf<String>()
+    private val settings by lazy { getSharedPreferences("player_settings", MODE_PRIVATE) }
+    private val automaticAdvance = object : Runnable {
+        override fun run() {
+            if (!mayAdvanceAutomatically()) return
+            if (playback == Playback.Automatic && audioSlots.values.any { it.spoken }) {
+                handler.postDelayed(this, 250)
+            } else {
+                subtitle.performClick()
+            }
+        }
+    }
+
+    private fun mayAdvanceAutomatically(): Boolean =
+        playback != Playback.Manual && foreground && hasWindowFocus() &&
+            waitId != null && subtitle.visibility == android.view.View.VISIBLE &&
+            (playback != Playback.ReadOnly || displayedWasSeen)
+
+    private fun scheduleAutomaticAdvance() {
+        handler.removeCallbacks(automaticAdvance)
+        if (mayAdvanceAutomatically()) {
+            val delay = if (playback == Playback.ReadOnly) 250 else settings.getInt("auto_seconds", 3) * 1000
+            handler.postDelayed(automaticAdvance, delay.toLong())
+        }
+    }
+
+    private fun showSettings() {
+        val choices = arrayOf("字幕大小", "对话框不透明度", "自动播放间隔")
+        AlertDialog.Builder(this)
+            .setTitle("设置")
+            .setItems(choices) { _, index ->
+                val (key, values, labels) = when (index) {
+                    0 -> Triple("text_size", intArrayOf(20, 24, 28), arrayOf("20", "24", "28"))
+                    1 -> Triple("dialogue_alpha", intArrayOf(128, 190, 255), arrayOf("50%", "75%", "100%"))
+                    else -> Triple("auto_seconds", intArrayOf(2, 3, 5), arrayOf("2 秒", "3 秒", "5 秒"))
+                }
+                AlertDialog.Builder(this)
+                    .setTitle(choices[index])
+                    .setSingleChoiceItems(labels, values.indexOf(settings.getInt(key, values[1]))) { dialog, choice ->
+                        settings.edit().putInt(key, values[choice]).apply()
+                        applyDialogueSettings()
+                        dialog.dismiss()
+                    }.setNegativeButton("取消", null).show()
+            }.setNegativeButton("关闭", null).show()
+    }
+
+    private fun applyDialogueSettings() {
+        subtitle.textSize = settings.getInt("text_size", 24).toFloat()
+        subtitle.setBackgroundColor(Color.argb(settings.getInt("dialogue_alpha", 190), 22, 26, 35))
+    }
+
+    private fun noteDisplayedPage(pc: Int) {
+        displayedWasSeen = pc.toString() in seenPages
+        if (seenPages.add(pc.toString())) {
+            settings.edit().putString("seen_identity", seenIdentity)
+                .putStringSet("seen_pages", seenPages.toSet()).apply()
+        }
+        if (playback == Playback.ReadOnly && !displayedWasSeen) playback = Playback.Manual
+    }
+
+    private fun checkpointKey(slot: Int, field: String): String =
+        if (slot == 1) field else "slot_${slot}_$field"
+
+    private fun checkpointPc(slot: Int): Int? =
+        saves.getInt(checkpointKey(slot, "pc"), -1).takeIf { it >= 0 }
+
+    private fun saveCheckpoint(slot: Int) {
+        val pc = currentPc ?: return
+        val saved = saves.edit()
+            .putInt(checkpointKey(slot, "pc"), pc)
+            .putString(checkpointKey(slot, "sample"), sampleIdentity(pc))
+            .commit()
+        loadButton.isEnabled = checkpointPc(1) != null
+        status.text = if (saved) "已存档 · PC $pc" else "写入存档失败"
+    }
+
+    private fun loadCheckpoint(slot: Int) {
+        val pc = checkpointPc(slot) ?: return
+        if (saves.getString(checkpointKey(slot, "sample"), null) != sampleIdentity(pc)) {
+            status.text = "游戏资源与存档记录不匹配"
+            return
+        }
+        try {
+            startOpening(pc)
+        } catch (e: IllegalStateException) {
+            status.text = "读档失败：${e.message}"
+        }
+    }
+
+    private fun chooseCheckpoint(save: Boolean) {
+        val slots = (1..8).filter { save || checkpointPc(it) != null }
+        if (slots.isEmpty()) {
+            status.text = "没有可读取的存档"
+            return
+        }
+        val labels = slots.map { slot ->
+            val detail = checkpointPc(slot)?.let { "PC $it" } ?: "空"
+            "存档 $slot · $detail"
+        }.toTypedArray()
+        AlertDialog.Builder(this@MainActivity)
+            .setTitle(if (save) "选择存档位置" else "选择要读取的存档")
+            .setItems(labels) { _, index ->
+                val slot = slots[index]
+                if (save && checkpointPc(slot) != null) {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setMessage("覆盖存档 $slot？")
+                        .setPositiveButton("覆盖") { _, _ -> saveCheckpoint(slot) }
+                        .setNegativeButton("取消", null)
+                        .show()
+                } else if (save) {
+                    saveCheckpoint(slot)
+                } else {
+                    loadCheckpoint(slot)
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun clearOpening() {
         handler.removeCallbacks(poll)
+        handler.removeCallbacks(automaticAdvance)
+        playback = Playback.Manual
         nativeStop()
         releaseAudio()
         running = false
         waitId = null
         currentPc = null
-        restorePc = target
+        restorePc = null
+        dialogueHistory.clear()
         restoredSounds.clear()
         subtitle.isClickable = false
         saveButton.isEnabled = false
         background.setImageDrawable(null)
         subtitle.text = ""
+        subtitle.visibility = android.view.View.VISIBLE
         speaker.text = ""
         speaker.visibility = android.view.View.GONE
+    }
+
+    private fun startOpening(target: Int? = null) {
+        clearOpening()
+        restorePc = target
+        seenIdentity = sampleIdentity(9435)
+        seenPages = if (settings.getString("seen_identity", "") == seenIdentity) {
+            settings.getStringSet("seen_pages", emptySet()).orEmpty().toMutableSet()
+        } else {
+            mutableSetOf()
+        }
         nativeStart(gameRoot.absolutePath)
         running = true
         status.text = if (target == null) "正在开始游戏…" else "正在恢复存档…"
@@ -75,7 +215,7 @@ class MainActivity : Activity() {
     }
     private var running = false
     private lateinit var gameRoot: File
-    private class AudioVoice(val player: MediaPlayer) {
+    private class AudioVoice(val player: MediaPlayer, val spoken: Boolean) {
         var ready = false
         var started = false
         var gain = 1f
@@ -110,7 +250,7 @@ class MainActivity : Activity() {
         }
         audioSlots[slot]?.let(::releaseVoice)
         val player = MediaPlayer()
-        val voice = AudioVoice(player)
+        val voice = AudioVoice(player, archive == "Voice.arc")
         audioSlots[slot] = voice
         audioVoices.add(voice)
         player.setAudioAttributes(AudioAttributes.Builder()
@@ -201,11 +341,14 @@ class MainActivity : Activity() {
                 if (event.isNotEmpty()) {
                     when (event.substringBefore('\t')) {
                         "A" -> playAudio(event)
-                        "N" -> { speaker.text = event.substringAfter('\t'); speaker.visibility = if (speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE }
+                        "N" -> { speaker.text = event.substringAfter('\t'); speaker.visibility = if (subtitle.visibility != android.view.View.VISIBLE) android.view.View.INVISIBLE else if (speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE }
                         "F" -> stopAudio(event)
+                        "H" -> dialogueHistory.add(event.substringAfter('\t'))
                         "T" -> {
                             val fields = event.split('\t', limit = 5)
                             val pc = fields[2].toInt()
+                            val name = speaker.text.toString()
+                            dialogueHistory.add(if (name.isEmpty()) fields[4] else "$name\n${fields[4]}")
                             val target = restorePc
                             if (target != null && pc != target) {
                                 check(pc < target && fields[3].toBooleanStrict()) { "存档位置与当前脚本不匹配" }
@@ -218,15 +361,17 @@ class MainActivity : Activity() {
                             restoredSounds.clear()
                             pendingSounds.forEach(::playAudio)
                             currentPc = pc
+                            noteDisplayedPage(pc)
                             val pixels = nativeTakeFrame()
                             val image = Bitmap.createBitmap(pixels, 2, pixels[0], pixels[0], pixels[1], Bitmap.Config.ARGB_8888)
                             background.setImageBitmap(image)
                             subtitle.text = fields[4]
                             waitId = if (fields[3].toBooleanStrict()) fields[1].toLong() else null
                             status.text = "真实脚本 · PC ${fields[2]} · " +
-                                if (waitId != null) "点击字幕继续" else "第二十一句已显示"
+                                if (waitId != null) "点击字幕继续" else "第五十四句已显示"
                             subtitle.isClickable = waitId != null
                             saveButton.isEnabled = true
+                            scheduleAutomaticAdvance()
                         }
                         "D", "E" -> {
                             if (event.startsWith("E")) releaseAudio()
@@ -271,26 +416,68 @@ class MainActivity : Activity() {
         saveButton = Button(this).apply {
             text = "存档"
             isEnabled = false
-            setOnClickListener {
-                val pc = currentPc ?: return@setOnClickListener
-                val saved = saves.edit().putInt("pc", pc).putString("sample", sampleIdentity(pc)).commit()
-                if (saved) loadButton.isEnabled = true
-                status.text = if (saved) "已存档 · PC $pc" else "写入存档失败"
-            }
+            setOnClickListener { saveCheckpoint(1) }
         }
         loadButton = Button(this).apply {
             text = "读档"
-            isEnabled = saves.contains("pc")
+            isEnabled = checkpointPc(1) != null
+            setOnClickListener { loadCheckpoint(1) }
+        }
+        val slots = Button(this).apply {
+            text = "菜单"
             setOnClickListener {
-                if (saves.getString("sample", null) != sampleIdentity(saves.getInt("pc", 0))) {
-                    status.text = "游戏资源与存档记录不匹配"
-                    return@setOnClickListener
+                val actions = buildList {
+                    if (saveButton.isEnabled) add("存档")
+                    add("读档")
+                    add("设置")
+                    if (currentPc != null && restorePc == null) {
+                        add("剧情回看")
+                        if (waitId != null) {
+                            if (playback == Playback.Manual) {
+                                add("自动播放")
+                                add("已读自动继续")
+                            } else {
+                                add("停止自动播放")
+                            }
+                        }
+                        add(if (subtitle.visibility == android.view.View.VISIBLE) "隐藏对话" else "显示对话")
+                        add("返回开始画面")
+                    }
                 }
-                try {
-                    startOpening(saves.getInt("pc", 0))
-                } catch (e: IllegalStateException) {
-                    status.text = "读档失败：${e.message}"
-                }
+                AlertDialog.Builder(this@MainActivity).setItems(actions.toTypedArray()) { _, index ->
+                    when (actions[index]) {
+                        "存档" -> chooseCheckpoint(true)
+                        "读档" -> chooseCheckpoint(false)
+                        "设置" -> showSettings()
+                        "自动播放", "已读自动继续", "停止自动播放" -> {
+                            playback = when (actions[index]) {
+                                "自动播放" -> Playback.Automatic
+                                "已读自动继续" -> if (displayedWasSeen) Playback.ReadOnly else Playback.Manual
+                                else -> Playback.Manual
+                            }
+                            scheduleAutomaticAdvance()
+                        }
+                        "剧情回看" -> AlertDialog.Builder(this@MainActivity)
+                            .setTitle("剧情回看")
+                            .setMessage(dialogueHistory.joinToString("\n\n"))
+                            .setPositiveButton("关闭", null).show()
+                        "隐藏对话" -> {
+                            subtitle.visibility = android.view.View.INVISIBLE
+                            speaker.visibility = android.view.View.INVISIBLE
+                        }
+                        "显示对话" -> {
+                            subtitle.visibility = android.view.View.VISIBLE
+                            speaker.visibility = if (speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+                        }
+                        "返回开始画面" -> AlertDialog.Builder(this@MainActivity)
+                            .setMessage("返回开始画面？")
+                            .setPositiveButton("返回") { _, _ ->
+                                clearOpening()
+                                status.text = "AdvHD · 开场"
+                            }
+                            .setNegativeButton("取消", null).show()
+                    }
+                }.show()
             }
         }
         subtitle = TextView(this).apply {
@@ -303,6 +490,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 val id = waitId ?: return@setOnClickListener
                 waitId = null
+                handler.removeCallbacks(automaticAdvance)
                 isClickable = false
                 saveButton.isEnabled = false
                 try {
@@ -316,6 +504,7 @@ class MainActivity : Activity() {
             }
             isClickable = false
         }
+        applyDialogueSettings()
         start.setOnClickListener {
             try {
                 startOpening()
@@ -325,7 +514,7 @@ class MainActivity : Activity() {
         }
         layout.addView(status, LinearLayout.LayoutParams(-1, -2))
         val menu = LinearLayout(this).apply {
-            for (button in listOf(start, next, saveButton, loadButton)) {
+            for (button in listOf(start, next, saveButton, loadButton, slots)) {
                 addView(button, LinearLayout.LayoutParams(0, -2, 1f))
             }
         }
@@ -356,8 +545,14 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (::subtitle.isInitialized) scheduleAutomaticAdvance()
+    }
+
     override fun onPause() {
         foreground = false
+        handler.removeCallbacks(automaticAdvance)
         for (voice in audioVoices) {
             voice.fade?.pause()
             if (voice.ready && voice.started) voice.player.pause()
@@ -370,6 +565,7 @@ class MainActivity : Activity() {
         running = false
         handler.removeCallbacks(poll)
         nativeStop()
+        handler.removeCallbacks(automaticAdvance)
         super.onDestroy()
     }
 }

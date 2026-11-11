@@ -21,6 +21,7 @@ pub struct NativeScriptVm<'program, 'bytes> {
     pub(crate) control: NativeControlVm<'program, 'bytes>,
     pub(crate) frames: Vec<(&'program NativeProgram<'bytes>, usize)>,
     max_depth: usize,
+    pub(crate) parallel: Option<crate::parallel::ParallelExecution<'program, 'bytes>>,
     pub(crate) pending_window: Option<PendingWindow>,
     pub(crate) next_window_id: u64,
     pub(crate) pending_capture: Option<PendingCapture>,
@@ -42,6 +43,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             control,
             frames: Vec::new(),
             max_depth,
+            parallel: None,
             pending_window: None,
             next_window_id: 0,
             pending_capture: None,
@@ -177,6 +179,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptStepOutcome {
     TextDispatched(crate::TextWait),
+    TextArchived,
     WaitingForText(crate::TextWait),
     WaitingForAnimation,
     WaitingForPnaAnimation,

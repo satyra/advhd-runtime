@@ -61,20 +61,16 @@ impl Frame {
         assert!(position.iter().all(|v| v.is_finite()));
         assert!(scale.iter().all(|v| v.is_finite() && *v > 0.0));
         assert!(color.iter().all(|value| value.is_finite()));
-        if effects
-            .iter()
-            .any(|effect| *effect != advhd_vm::LayerEffect::Monochrome)
-        {
-            // The observed blur source covers the render target at unit scale.
-            // Other transforms need the original layer rasterization and filtering.
-            assert_eq!(size, [self.width, self.height]);
-            assert_eq!(position, [0.0; 2]);
-            assert_eq!(scale, [1.0; 2]);
-            self.standard_with_blur(rgba, color, effects);
-            return;
-        }
         let left = position[0] + w as f32 * 0.5 * (1.0 - scale[0]);
         let top = position[1] + h as f32 * 0.5 * (1.0 - scale[1]);
+        let postprocess = effects
+            .iter()
+            .any(|effect| *effect != advhd_vm::LayerEffect::Monochrome);
+        let mut target = if postprocess {
+            vec![0; self.argb.len() * 4]
+        } else {
+            Vec::new()
+        };
         for y in 0..self.height {
             let sy = ((y as f32 + 0.5 - top) / scale[1]).floor();
             if sy < 0.0 || sy >= h as f32 {
@@ -86,6 +82,16 @@ impl Frame {
                     continue;
                 }
                 let src = &rgba[((sy as usize * w as usize + sx as usize) * 4)..][..4];
+                if postprocess {
+                    let index = (y as usize * self.width as usize + x as usize) * 4;
+                    let alpha = f32::from(src[3]) * color[3] / 255.0;
+                    for ((out, input), tint) in
+                        target[index..index + 4].iter_mut().zip(src).zip(color)
+                    {
+                        *out = (f32::from(*input) * tint * alpha).round() as u8;
+                    }
+                    continue;
+                }
                 let dst = &mut self.argb[y as usize * self.width as usize + x as usize];
                 let mut sample = [src[0], src[1], src[2], src[3]];
                 if color != [1.0; 4] {
@@ -116,36 +122,40 @@ impl Frame {
                 *dst = result as i32;
             }
         }
+        if postprocess {
+            self.composite_effects(target, effects);
+        }
     }
 
-    fn standard_with_blur(
-        &mut self,
-        rgba: &[u8],
-        color: [f32; 4],
-        effects: &[advhd_vm::LayerEffect],
-    ) {
-        use crate::blur::{blur_pass_rgba8, BlurDirection};
+    fn composite_effects(&mut self, mut source: Vec<u8>, effects: &[advhd_vm::LayerEffect]) {
+        use crate::blur::{bloom_pass_rgba8, blur_pass_rgba8, BlurDirection};
         use advhd_vm::LayerEffect;
-        assert!(color.iter().all(|value| (0.0..=1.0).contains(value)));
-        let mut source = vec![0; rgba.len()];
-        let mut destination = vec![0; rgba.len()];
-        // bltBasic pass 0, SRCALPHA/INVSRCALPHA over transparent black,
-        // with separate alpha disabled. Alpha itself is multiplied by alpha.
-        for (out, input) in source
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(rgba.as_chunks::<4>().0)
-        {
-            let alpha = f32::from(input[3]) * color[3] / 255.0;
-            for ((out, input), tint) in out.iter_mut().zip(input).zip(color) {
-                *out = (f32::from(*input) * tint * alpha).round() as u8;
-            }
-        }
+        let mut destination = vec![0; source.len()];
+        let original = effects
+            .contains(&LayerEffect::ColorCombine)
+            .then(|| source.clone());
         for effect in effects {
-            let direction = match effect {
-                LayerEffect::BlurHorizontal => BlurDirection::Horizontal,
-                LayerEffect::BlurVertical => BlurDirection::Vertical,
+            let (direction, bloom) = match effect {
+                LayerEffect::BlurHorizontal => (BlurDirection::Horizontal, false),
+                LayerEffect::BloomHorizontal => (BlurDirection::Horizontal, true),
+                LayerEffect::BlurVertical => (BlurDirection::Vertical, false),
+                LayerEffect::BloomVertical => (BlurDirection::Vertical, true),
+                LayerEffect::ColorCombine => {
+                    // The scene sampler is bound to the initial layer target.
+                    // Only the source sampler advances through the pass queue.
+                    for (pixel, original) in source
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(original.as_ref().unwrap().as_chunks::<4>().0)
+                    {
+                        for channel in 0..3 {
+                            pixel[channel] = pixel[channel].saturating_add(original[channel]);
+                        }
+                        pixel[3] = original[3];
+                    }
+                    continue;
+                }
                 LayerEffect::Monochrome => {
                     for pixel in source.as_chunks_mut::<4>().0 {
                         let luminance = f32::from(pixel[0]) * f32::from_bits(0x3e990afe)
@@ -156,7 +166,12 @@ impl Frame {
                     continue;
                 }
             };
-            blur_pass_rgba8(
+            let filter = if bloom {
+                bloom_pass_rgba8
+            } else {
+                blur_pass_rgba8
+            };
+            filter(
                 &source,
                 &mut destination,
                 [self.width, self.height],

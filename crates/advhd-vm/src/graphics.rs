@@ -28,6 +28,9 @@ pub enum LayerEffect {
     Monochrome,
     BlurHorizontal,
     BlurVertical,
+    BloomHorizontal,
+    BloomVertical,
+    ColorCombine,
 }
 
 /// Common layer state; payload owns the kind-specific image resources.
@@ -364,6 +367,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     0 => LayerEffect::Monochrome,
                     2 => LayerEffect::BlurHorizontal,
                     3 => LayerEffect::BlurVertical,
+                    4 => LayerEffect::BloomHorizontal,
+                    5 => LayerEffect::BloomVertical,
+                    11 => LayerEffect::ColorCombine,
                     _ => return Err(GraphicsStepError::UnsupportedLayerEffect { pc, id }),
                 };
                 layer.payload.effects.push(effect);

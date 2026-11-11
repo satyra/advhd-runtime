@@ -15,12 +15,6 @@ pub(crate) fn blur_pass_rgba8(
     size: [u32; 2],
     direction: BlurDirection,
 ) {
-    let [width, height] = size.map(|n| n as usize);
-    assert!(width > 0 && height > 0);
-    let bytes = width.checked_mul(height).unwrap().checked_mul(4).unwrap();
-    assert_eq!(source.len(), bytes);
-    assert_eq!(output.len(), bytes);
-
     // The shader multiplies the -3 sample first, then accumulates -4 and -2..4.
     // These are the ps_2_0 constants; the sum is not normalized to 1.
     const TAPS: [(isize, f32); 9] = [
@@ -34,6 +28,47 @@ pub(crate) fn blur_pass_rgba8(
         (3, f32::from_bits(0x3d84a05e)),
         (4, f32::from_bits(0x3d1b8bac)),
     ];
+    filter_pass_rgba8(source, output, size, direction, &TAPS, 1.0);
+}
+
+pub(crate) fn bloom_pass_rgba8(
+    source: &[u8],
+    output: &mut [u8],
+    size: [u32; 2],
+    direction: BlurDirection,
+) {
+    const TAPS: [(isize, f32); 13] = [
+        (-5, 0.008764),
+        (-6, 0.002216),
+        (-4, 0.026995),
+        (-3, 0.064759),
+        (-2, 0.120985),
+        (-1, 0.176033),
+        (0, 0.199471),
+        (1, 0.176033),
+        (2, 0.120985),
+        (3, 0.064759),
+        (4, 0.026995),
+        (5, 0.008764),
+        (6, 0.002216),
+    ];
+    filter_pass_rgba8(source, output, size, direction, &TAPS, 1.5);
+}
+
+fn filter_pass_rgba8(
+    source: &[u8],
+    output: &mut [u8],
+    size: [u32; 2],
+    direction: BlurDirection,
+    taps: &[(isize, f32)],
+    gain: f32,
+) {
+    let [width, height] = size.map(|n| n as usize);
+    assert!(width > 0 && height > 0);
+    let bytes = width.checked_mul(height).unwrap().checked_mul(4).unwrap();
+    assert_eq!(source.len(), bytes);
+    assert_eq!(output.len(), bytes);
+
     let (inner_len, outer_len, inner_stride, outer_stride) = match direction {
         BlurDirection::Horizontal => (width, height, 4, width * 4),
         BlurDirection::Vertical => (height, width, width * 4, 4),
@@ -42,7 +77,7 @@ pub(crate) fn blur_pass_rgba8(
         let start = outer * outer_stride;
         for inner in 0..inner_len {
             let mut sums = [0.0f32; 4];
-            for (offset, weight) in TAPS {
+            for &(offset, weight) in taps {
                 let sample = inner.saturating_add_signed(offset).min(inner_len - 1);
                 let index = start + sample * inner_stride;
                 for (sum, channel) in sums.iter_mut().zip(&source[index..index + 4]) {
@@ -51,7 +86,7 @@ pub(crate) fn blur_pass_rgba8(
             }
             let index = start + inner * inner_stride;
             for (channel, sum) in output[index..index + 4].iter_mut().zip(sums) {
-                *channel = sum.round() as u8;
+                *channel = (sum * gain).round() as u8;
             }
         }
     }

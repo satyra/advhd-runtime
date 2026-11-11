@@ -148,7 +148,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 layer
                     .payload
                     .animations
-                    .check_start(&animation)
+                    .check_start_with_replays(&animation, p.repeat_override as u16)
                     .map_err(|error| AnimationError::Bank { pc: from, error })?;
                 if p.wait_mode != 0 {
                     prepare_wait().map_err(AnimationError::Host)?;

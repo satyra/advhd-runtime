@@ -149,6 +149,11 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         true
     }
 
+    pub(crate) fn cancel_parallel_transition(&mut self, host: &mut impl TransitionHost) {
+        self.transition = TransitionSession::default();
+        host.clear_transition_capture();
+    }
+
     pub fn transition_active(&self) -> bool {
         self.transition.active
     }
