@@ -372,8 +372,9 @@ class MainActivity : Activity() {
         val slot = fields[1]
         val archive = fields[2]
         val music = archive == "Bgm.arc"
+        val repeats = fields[5].toInt()
         if (!systemCue && restorePc != null) {
-            if (music || archive == "Voice.arc" || fields[5].toBooleanStrict()) {
+            if (music || archive == "Voice.arc" || repeats == -1) {
                 restoredSounds[slot] = event
             }
             return
@@ -390,7 +391,7 @@ class MainActivity : Activity() {
         FileInputStream(File(gameRoot, archive)).use {
             player.setDataSource(it.fd, fields[3].toLong(), fields[4].toLong())
         }
-        player.isLooping = fields[5].toBooleanStrict()
+        player.isLooping = repeats == -1
         player.setOnPreparedListener {
             voice.ready = true
             val base = fields[6].toInt()
@@ -422,7 +423,16 @@ class MainActivity : Activity() {
                 if (!foreground) fade.pause()
             }
         }
-        player.setOnCompletionListener { releaseVoice(voice) }
+        var remainingReplays = repeats
+        player.setOnCompletionListener {
+            if (remainingReplays > 0) {
+                remainingReplays--
+                android.util.Log.d("AdvHDAudio", "repeat slot=$slot remaining=$remainingReplays")
+                if (foreground) it.start()
+            } else {
+                releaseVoice(voice)
+            }
+        }
         player.setOnErrorListener { _, what, extra ->
             releaseVoice(voice)
             status.text = "音频播放失败（$what/$extra）"

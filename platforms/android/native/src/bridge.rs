@@ -82,7 +82,7 @@ fn start(
         let has_movie = Path::new(&root).join("OP.cmv").is_file();
         let scope = advhd_probe::ProbeScope {
             retain_history_checkpoints: false,
-            transferred_text_limit: has_movie.then_some(2305),
+            transferred_text_limit: has_movie.then_some(4016),
             extended_stop: if has_movie { 0x35b36 } else { 0x359d1 },
             ..advhd_probe::ProbeScope::through_composited_transitions()
         };
@@ -505,7 +505,7 @@ fn audio_play_event(track: advhd_probe::AudioPlayback) -> String {
         track.archive,
         track.offset,
         track.length,
-        track.looping,
+        track.repeats,
         track.base_volume,
         track.fade_in_ticks,
         track.delay_ticks

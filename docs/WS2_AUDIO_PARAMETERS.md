@@ -181,6 +181,8 @@ Rust测试嵌入原代码输出的整数和f32位模式，不以另一份手写�
 此模块只返回ready、gain和淡入完成状态，不自行播放设备、不发WS2完成事件；
 负时间、动态配置改变和其他控制组合仍不属于此子集。
 
+CO_11@0xBAC0 的 0x28 使用两个 NUL 结尾直接字符串 se01、SE_01D_007.OGG。22 字节尾部的两个 f32 为 1、0 秒，接着 i16 为 1、10，布尔字节为 0，两个 i16 均为 0，设备 u8 为 1，末尾 u32 为 0。原 45A150 调用 4EB790 时传递淡入 1000 ticks、延迟 0、重复 1、level 10，返回 0，不登记等待。资源在 Se.arc 内，实际 Vorbis 无 LOOPSTART/LOOPLENGTH。原设备 EOF 分支递减正数重复并重播整段。Rust 将额外播放次数传给 Android。Android 在完成回调后从头重启一次，保留当前音量和淡变状态。
+
 重复分支本轮重新执行原4F0F1D..4F0F9B，-1在EOF调用seek而不递减，
 0结束，正数递减后重播，结果在 `round57-sound-repeat-evidence.txt`。
 真实Se.arc的SEz075.ogg为15786字节、SE_29a_oplogo.ogg为53172字节，

@@ -1161,7 +1161,7 @@ fn real_opening_twenty_one_pages_with_rain() {
         },
         |event| {
             if let advhd_probe::AudioEvent::Play(track) = event {
-                if track.archive == "Se.arc" && track.looping {
+                if track.archive == "Se.arc" && track.repeats == -1 {
                     loops.push(track);
                 }
             }
@@ -1221,7 +1221,7 @@ fn real_opening_title_prefix_preserves_blur_queue_and_delayed_sound() {
             delayed[0].archive,
             delayed[0].base_volume,
             delayed[0].delay_ticks,
-            delayed[0].looping
+            delayed[0].repeats == -1
         ),
         ("Se.arc", 800, 500, false)
     );
@@ -1441,7 +1441,7 @@ fn real_opening_resolves_original_system_cues() {
             )
         );
         assert_eq!(track.slot, "systemse");
-        assert!(!track.looping);
+        assert_eq!(track.repeats, 0);
         assert!(expected.raw_payload().starts_with(b"OggS"));
     }
 }

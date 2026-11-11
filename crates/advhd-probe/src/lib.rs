@@ -298,7 +298,7 @@ pub struct AudioPlayback {
     pub archive: &'static str,
     pub offset: u64,
     pub length: u64,
-    pub looping: bool,
+    pub repeats: i16,
     pub base_volume: u16,
     pub fade_in_ticks: u32,
     pub delay_ticks: u32,
@@ -319,7 +319,7 @@ pub fn opening_system_sound(root: &Path, cue: &str) -> Result<AudioPlayback, Str
         archive: "Se.arc",
         offset,
         length: payload.len() as u64,
-        looping: false,
+        repeats: 0,
         base_volume: 1000,
         fade_in_ticks: 0,
         delay_ticks: 0,
@@ -3810,7 +3810,7 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
             archive: "Bgm.arc",
             offset,
             length: bytes.len() as u64,
-            looping: true,
+            repeats: -1,
             base_volume: 1000,
             fade_in_ticks: 0,
             delay_ticks: 0,
@@ -3850,7 +3850,7 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
     ) -> Result<(), String> {
         if p.configuration_volume != 1000
             || !(0..=10).contains(&p.level)
-            || !matches!(p.repeats, -1 | 0)
+            || p.repeats < -1
             || p.first_ticks < 0
             || p.second_ticks < 0
             || p.control_a != 0
@@ -3912,7 +3912,7 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
             },
             offset,
             length: bytes.len() as u64,
-            looping: p.repeats == -1,
+            repeats: p.repeats,
             base_volume: envelope.base_volume(),
             fade_in_ticks: p.first_ticks as u32,
             delay_ticks: p.second_ticks as u32,
