@@ -111,3 +111,80 @@ control_a 为 0/100/101/-1/-32768，boolean_byte 为 0/1。配置音量固定 80
 真实状态夹具明确使用上述配置，读取 Se.arc 原资源 8100 字节，创建独立单次 PCM voice，
 离线消费 10848 帧并结束；同时 BGM voice 保留。未生成或注入脚本音频完成事件，
 未进行系统设备播放。后端尚未进入统一实时混音循环。
+
+## 第五十七轮：真实语音、淡入、延迟和脚本音量
+
+以下 PC 来自已保存的原版运行时 CO_01 指令体
+`runtime-body-2.bin`（SHA256 `aa06297ae3b49b316f3b18012abcc0b5f4f8789ae4137cdb61f072549896ad79`），
+不能直接当作未规范化磁盘 WS2 的文件偏移。28 尾部仍按
+`f32,f32,i16,i16,u8,i16,i16,u8,u32` 解读，全部字段如下：
+
+- PC9351 为无参数 2E；PC9352 的28为 `charHIN/HIN_CO_0001.OGG`，
+  尾部 `000000000000000000000a0000650000000000000000`，
+  原始值 `(0,0,0,10,0,101,0,0,0)`，下一PC9399。
+- PC9768 的28为 `se01/SEZ075.OGG`，尾部
+  `0000c03f00000000ffff050000000000000100000000`，
+  原始值 `(1.5,0,-1,5,0,0,0,1,0)`。
+- PC10763 的28为 `se01/SE_29A_OPLOGO.OGG`，尾部
+  `000000000000003f0000080000000000000100000000`，
+  原始值 `(0,0.5,0,8,0,0,0,1,0)`。
+
+原45A150完整处理器单例执行分别确认：control_a原值101转成0；
+1.5秒转1500ticks并设置第一时间非零标志；第二时间0.5秒转500ticks；
+重复数-1符号扩展；三例boolean_byte均0，不注册音频等待，返回0。
+外部探针 `round57-voice-handler.py`、`round57-sound-fade-handler.py` 和对应
+`*-evidence.json` 位于 `D:/codex/analysis`。配置、路由、设备、后处理是明确替身；
+参数变换和原处理器分支实际执行。该证据本身不证明设备发声。
+
+原提取 `ArcFileName.local.lua` 在Lua5.3中实际执行：
+`getSoundArcFileName(charHIN,HIN_CO_0001.OGG)` 返回 `Voice.arc`。
+该分支先将槽名转小写，再查找 `char`；资源名不参与此分支判断。
+外部 `round57-voice-lua-route.py/.json` 记录源Lua散列及调用结果。
+
+对charHIN另执行原40CF00、484640、4ECD20：语音组关联列表为空时，
+40CF00命中 `char` 后直接结束；BGM压低配置100使484640直接返回；
+4ECD20把当前声音对象原先非零的关联context/value/name清为0/0/空。
+`round57-voice-post-empty.py` 和 `round57-voice-post-empty-evidence.json`
+保留该观察。场景关联列表、语音组关联列表、宿主声音状态树是不同的状态，
+不能仅凭某个列表为空就推断其他列表为空。
+
+14的44A320查询宿主声音状态树（宿主+c8），并非直接遍历当前播放槽。
+树为空时返回0，已用 `round57-voice-empty-text-query.py/.json` 执行原代码验证。
+28只更新该树既存的精确槽条目，找不到时不新增；因此明确空树的夹具可以一边
+播放charHIN，一边走空语音元数据文本路径。非空树走44B040/44B300匹配器，
+不能用实时声音槽的exact相等代替这一查询，也尚未验证完整语音历史。
+
+原4EB87F..4EB8AB的音量组合实际执行16组：
+`base = trunc(f64(config_volume) / 10.0 * f64(level))`。
+5C7088是double10，设备音量以1000为单位；配置1000时level5得到500、
+level8得到800，最终增益分别0.5、0.8。配置333时level5得到166、level8得到266，
+证明截断发生在整数base边界。1000是显式单位音量夹具配置，不能称原Lua默认值。
+原Lua根初始化音量表的vol为0、mute为false，`g_bgmCutPer=80`，后续配置装载
+可能改写；原处理器旧探针中的80同样只是替身配置值。getSoundVolume会基于
+音量表vol乘1000、floor并处理mute；此处不声称已复现完整配置装载。
+
+`StartEnvelope` 实现已验证的启动子集：输入解析后的非负i32毫秒值、
+0..1000配置音量和0..10脚本level。原构造器4F04D9..4F055F片段执行确认，
+第一时间非零且ticks非零设置phase=+1和淡入duration，第二时间存为延迟并置pending。
+原线程4F0BCB..4F0CA6先等延迟，之后建立设备声源；4F2396..4F23A2先把
+声源增益置0，再记录淡入起始时钟。因此宿主必须在第一次ready tick才开始消费PCM，
+以该次实际启动时间作为淡入起点，不能按过期deadline追补尚未播放的淡入进度。
+
+原4F156E..4F17AE正相位执行90组，包括u32时钟回绕：
+`elapsed = min(now.wrapping_sub(start), duration)`；
+先计算double `elapsed * (base / duration)`并截断为整数，再转f32除1000。
+base500/duration1500的观察为0ms增益0、750ms为0.25、1499ms为0.499、
+1500ms为0.5并清phase。无淡入直接使用base增益。
+延迟比较片段验证499ms仍pending，500ms清pending。
+证据在 `round57-sound-envelope.py`、`round57-sound-envelope-evidence.json`；
+Rust测试嵌入原代码输出的整数和f32位模式，不以另一份手写公式作为预期。
+此模块只返回ready、gain和淡入完成状态，不自行播放设备、不发WS2完成事件；
+负时间、动态配置改变和其他控制组合仍不属于此子集。
+
+重复分支本轮重新执行原4F0F1D..4F0F9B，-1在EOF调用seek而不递减，
+0结束，正数递减后重播，结果在 `round57-sound-repeat-evidence.txt`。
+真实Se.arc的SEz075.ogg为15786字节、SE_29a_oplogo.ogg为53172字节，
+两者Vorbis comments均为空，没有LOOPSTART/LOOPLENGTH；外部
+`round57-sound-loop-tags.py/.json` 记录长度和散列。因此SEZ075的control_u8=1
+在本样本上不引入标签循环区间，现有PcmVoice的整段-1循环可复用。
+这不放开带标签的资源或control_u8=2的起始seek行为。

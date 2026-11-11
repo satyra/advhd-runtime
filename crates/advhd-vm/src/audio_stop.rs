@@ -39,6 +39,16 @@ impl NativeScriptVm<'_, '_> {
         host: &mut H,
         limits: StringLimits,
     ) -> Result<ScriptStepOutcome, AudioStopError<H::Error>> {
+        self.step_audio_stop_with_voice_key(host, limits, None)
+    }
+
+    /// Opcode 2E uses the original game's configured voice-name pattern.
+    pub fn step_audio_stop_with_voice_key<H: AudioStopHost>(
+        &mut self,
+        host: &mut H,
+        limits: StringLimits,
+        voice_key: Option<&[u8]>,
+    ) -> Result<ScriptStepOutcome, AudioStopError<H::Error>> {
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
@@ -50,7 +60,7 @@ impl NativeScriptVm<'_, '_> {
             return self.step(|_| None).map_err(AudioStopError::Session);
         }
         let pc = self.control.pc;
-        if !matches!(self.location().opcode, Some(0x1f | 0x29)) {
+        if !matches!(self.location().opcode, Some(0x1f | 0x29 | 0x2e)) {
             return Err(AudioStopError::NotAudioStop { pc });
         }
         let index = self
@@ -59,7 +69,14 @@ impl NativeScriptVm<'_, '_> {
             .index(pc)
             .map_err(|e| AudioStopError::Session(SessionError::Control(e)))?;
         let i = self.control.program.instructions[index];
-        let p = AudioStopParameters::parse(i.operands).expect("validated audio stop layout");
+        let p = if i.opcode == 0x2e {
+            AudioStopParameters {
+                pattern: voice_key.ok_or(AudioStopError::NotAudioStop { pc })?,
+                seconds: 0.0,
+            }
+        } else {
+            AudioStopParameters::parse(i.operands).expect("validated audio stop layout")
+        };
         let decoded = host
             .decode_stop_pattern(p.pattern)
             .map_err(AudioStopError::Host)?;
@@ -107,5 +124,115 @@ impl NativeScriptVm<'_, '_> {
             to: i.next_pc,
             opcode: i.opcode,
         }))
+    }
+}
+
+#[cfg(test)]
+mod voice_key_tests {
+    use super::*;
+    use crate::{NativeControlVm, NativeProgram};
+
+    struct Host {
+        decoded: Vec<Vec<u8>>,
+        active: Vec<&'static str>,
+        stopped: Vec<&'static str>,
+    }
+    impl AudioStopHost for Host {
+        type Error = ();
+        fn decode_stop_pattern(&mut self, bytes: &[u8]) -> Result<Vec<u16>, ()> {
+            self.decoded.push(bytes.to_vec());
+            Ok(bytes.iter().map(|&byte| u16::from(byte)).collect())
+        }
+        fn fade_exact_slot(&mut self, _slot: &[u16], _ticks: u32) -> Result<(), ()> {
+            panic!("2E must use immediate pattern dispatch")
+        }
+        fn stop_literal_matches(&mut self, pattern: &[u16], request: AudioStop) -> Result<(), ()> {
+            assert_eq!(request, AudioStop::Immediate);
+            let pattern = String::from_utf16(pattern).unwrap();
+            self.stopped.extend(
+                self.active
+                    .iter()
+                    .copied()
+                    .filter(|slot| slot.contains(&pattern)),
+            );
+            self.active.retain(|slot| !slot.contains(&pattern));
+            Ok(())
+        }
+    }
+    fn host() -> Host {
+        Host {
+            decoded: vec![],
+            active: vec!["char01", "prefix-char02", "voice01", "bgm01"],
+            stopped: vec![],
+        }
+    }
+    fn limits() -> StringLimits {
+        StringLimits {
+            max_expansions: 4,
+            max_units: 64,
+        }
+    }
+
+    #[test]
+    fn opcode_2e_stops_all_matches_of_configured_voice_key() {
+        let program = NativeProgram::decode(&[0x2e], 1).unwrap();
+        for (key, stopped, active) in [
+            (
+                b"char".as_slice(),
+                vec!["char01", "prefix-char02"],
+                vec!["voice01", "bgm01"],
+            ),
+            (
+                b"voice".as_slice(),
+                vec!["voice01"],
+                vec!["char01", "prefix-char02", "bgm01"],
+            ),
+        ] {
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+            let mut host = host();
+            assert!(matches!(
+                vm.step_audio_stop_with_voice_key(&mut host, limits(), Some(key))
+                    .unwrap(),
+                ScriptStepOutcome::Control(StepOutcome::Advanced {
+                    from: 0,
+                    to: 1,
+                    opcode: 0x2e
+                })
+            ));
+            assert_eq!(host.decoded, [key]);
+            assert_eq!(host.stopped, stopped);
+            assert_eq!(host.active, active);
+            assert_eq!(vm.control().pc(), 1);
+        }
+    }
+    #[test]
+    fn opcode_2e_missing_voice_key_rejects_without_advancing_or_host_work() {
+        let program = NativeProgram::decode(&[0x2e], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let mut host = host();
+        let active = host.active.clone();
+        assert!(matches!(
+            vm.step_audio_stop_with_voice_key(&mut host, limits(), None),
+            Err(AudioStopError::NotAudioStop { pc: 0 })
+        ));
+        assert_eq!(vm.control().pc(), 0);
+        assert!(host.decoded.is_empty() && host.stopped.is_empty());
+        assert_eq!(host.active, active);
+    }
+    #[test]
+    fn opcode_2e_entry_during_window_wait_does_not_decode_or_stop() {
+        let program = NativeProgram::decode(&[0x16, 0, 0, 0x2e], 2).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        vm.step(|_| None).unwrap();
+        let mut host = host();
+        let active = host.active.clone();
+        assert!(matches!(
+            vm.step_audio_stop_with_voice_key(&mut host, limits(), Some(b"char"))
+                .unwrap(),
+            ScriptStepOutcome::WaitingForMessageWindow(_)
+        ));
+        assert_eq!(vm.control().pc(), 0);
+        assert!(host.decoded.is_empty() && host.stopped.is_empty());
+        assert_eq!(host.active, active);
     }
 }

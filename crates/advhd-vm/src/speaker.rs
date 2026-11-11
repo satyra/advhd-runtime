@@ -5,6 +5,28 @@ use advhd_script::native_text::SpeakerParameters;
 pub trait SpeakerHost {
     type Error;
     fn translation_enabled(&self) -> bool;
+    /// Decode the selected game's name encoding strictly; no replacement characters.
+    /// This preparation must have no side effects.
+    fn decode_name(&self, bytes: &[u8]) -> Result<Vec<u16>, Self::Error>;
+    /// Native 47AD10 resolves the name component with display_name.len();
+    /// 453850 then looks it up. Return false for a missing component, without
+    /// changing name state. For an existing component, submit native 4B08B0
+    /// kind=1/flag=0 with its configured coordinates, zero auxiliaries, and
+    /// selector=-1; honor its rejection output. Invoke nameWindowVisible(true)
+    /// only when native 47D7C0 / Lua isUseNameWindow requests it.
+    /// Return true only after all required work succeeds. Failure must not commit
+    /// host changes; the VM likewise preserves its PC and cached name.
+    /// `raw_name` retains the original controls for native cache/history. Render
+    /// `display_name` with native text-object +60 alignment: 0=default, 1=center.
+    /// Center uses component left + floor(available width / 2) minus
+    /// trunc(measured text width / 2), native 43A44D, retaining configured font
+    /// metrics and coordinates.
+    fn show_name_component(
+        &mut self,
+        raw_name: &[u16],
+        display_name: &[u16],
+        alignment: u16,
+    ) -> Result<bool, Self::Error>;
     /// Resolve the configured name component, clear its text objects, and invoke
     /// nameWindowVisible(false), in that order. Failure must not commit changes.
     /// A missing component follows the native no-op lookup, but must still invoke
@@ -24,7 +46,8 @@ impl NativeScriptVm<'_, '_> {
         &self.speaker_name
     }
 
-    /// Empty-name untranslated branch with native 455EC0 linear lookahead.
+    /// Untranslated plain / leading %LC nonempty names with flag 0, plus the empty-name
+    /// branch with native 455EC0 linear lookahead.
     /// A future nonempty speaker at text, or an unterminated scan, is unsupported.
     /// Scanning never runs effects, follows calls, or advances the live PC.
     pub fn step_speaker<H: SpeakerHost>(
@@ -52,8 +75,42 @@ impl NativeScriptVm<'_, '_> {
             .map_err(|e| SpeakerError::Session(SessionError::Control(e)))?;
         let i = self.control.program.instructions[index];
         let p = SpeakerParameters::parse(i.operands).expect("validated 15 layout");
-        if !p.name.is_empty() || host.translation_enabled() {
+        if host.translation_enabled() {
             return Err(SpeakerError::Unsupported { pc });
+        }
+        if !p.name.is_empty() {
+            // Native 4588EB bypasses object submission for FF. Other flags enter
+            // text formatting; only the observed normal flag 0 is supported.
+            if p.flag != 0 {
+                return Err(SpeakerError::Unsupported { pc });
+            }
+            let name = host.decode_name(p.name).map_err(SpeakerError::Host)?;
+            // Native 4096F0 removes %LC from display text and sets text-object
+            // +60 to 1. 458620 still caches/submits the raw name; 47AD10 uses
+            // parsed length. Only the observed leading %LC combination is
+            // supported; all other controls remain explicit unsupported cases.
+            let (display_name, alignment) = if name.starts_with(&[37, 76, 67]) {
+                (&name[3..], 1)
+            } else {
+                (name.as_slice(), 0)
+            };
+            if display_name.iter().any(|&unit| matches!(unit, 0 | 37 | 92)) {
+                return Err(SpeakerError::Unsupported { pc });
+            }
+            if host
+                .show_name_component(&name, display_name, alignment)
+                .map_err(SpeakerError::Host)?
+            {
+                // Native 4588DF skips the cached-name assignment on missing
+                // components; 458AD0/458AF6 commit only after successful submit.
+                self.speaker_name = name;
+            }
+            self.control.pc = i.next_pc;
+            return Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+                from: pc,
+                to: i.next_pc,
+                opcode: 0x15,
+            }));
         }
         // Native 455EC0 scans parameters, without executing intervening
         // instructions. Branch/return/window opcodes end the scan with false.
@@ -108,12 +165,173 @@ mod tests {
         fn translation_enabled(&self) -> bool {
             self.translated
         }
+        fn decode_name(&self, bytes: &[u8]) -> Result<Vec<u16>, ()> {
+            Ok(bytes.iter().map(|&b| u16::from(b)).collect())
+        }
+        fn show_name_component(
+            &mut self,
+            _name: &[u16],
+            _display: &[u16],
+            _alignment: u16,
+        ) -> Result<bool, ()> {
+            if self.fail {
+                return Err(());
+            }
+            self.calls += 1;
+            Ok(true)
+        }
         fn clear_name_component_and_hide(&mut self) -> Result<(), ()> {
             if self.fail {
                 return Err(());
             }
             self.calls += 1;
             Ok(())
+        }
+    }
+    struct NamedHost {
+        decode_fails: bool,
+        submit_fails: bool,
+        missing: bool,
+        submitted: Vec<Vec<u16>>,
+    }
+    impl SpeakerHost for NamedHost {
+        type Error = &'static str;
+        fn translation_enabled(&self) -> bool {
+            false
+        }
+        fn decode_name(&self, bytes: &[u8]) -> Result<Vec<u16>, Self::Error> {
+            if self.decode_fails {
+                return Err("decode");
+            }
+            Ok(bytes.iter().map(|&byte| u16::from(byte)).collect())
+        }
+        fn show_name_component(
+            &mut self,
+            name: &[u16],
+            display: &[u16],
+            alignment: u16,
+        ) -> Result<bool, Self::Error> {
+            assert_eq!(display, name);
+            assert_eq!(alignment, 0);
+            if self.submit_fails {
+                return Err("submit");
+            }
+            if self.missing {
+                return Ok(false);
+            }
+            self.submitted.push(name.to_vec());
+            Ok(true)
+        }
+        fn clear_name_component_and_hide(&mut self) -> Result<(), Self::Error> {
+            panic!("nonempty name must not take empty-name path")
+        }
+    }
+    #[test]
+    fn named_speaker_commits_only_after_successful_component_submission() {
+        let bytes = b"\x15Alice\0\0";
+        let p = NativeProgram::decode(bytes, 10).unwrap();
+        for (decode_fails, submit_fails, missing) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 8);
+            vm.speaker_name = vec![90];
+            let mut host = NamedHost {
+                decode_fails,
+                submit_fails,
+                missing,
+                submitted: vec![],
+            };
+            let result = vm.step_speaker(&mut host);
+            if decode_fails || submit_fails {
+                assert!(matches!(result, Err(SpeakerError::Host(_))));
+                assert_eq!(vm.control().pc(), 0);
+                assert_eq!(vm.speaker_name(), &[90]);
+                assert!(host.submitted.is_empty());
+            } else {
+                assert!(matches!(
+                    result,
+                    Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+                        from: 0,
+                        to: 8,
+                        opcode: 0x15
+                    }))
+                ));
+                assert_eq!(vm.control().pc(), 8);
+                if missing {
+                    assert_eq!(vm.speaker_name(), &[90]);
+                    assert!(host.submitted.is_empty());
+                } else {
+                    assert_eq!(vm.speaker_name(), &[65, 108, 105, 99, 101]);
+                    assert_eq!(host.submitted, [vm.speaker_name()]);
+                }
+            }
+        }
+    }
+    #[test]
+    fn real_co_01_name_lc_uses_parsed_length_and_center_but_caches_raw_controls() {
+        struct CjkHost;
+        impl SpeakerHost for CjkHost {
+            type Error = ();
+            fn translation_enabled(&self) -> bool {
+                false
+            }
+            fn decode_name(&self, bytes: &[u8]) -> Result<Vec<u16>, ()> {
+                // CO_01 PC9399 original GBK operand, decoded by game adapter.
+                assert_eq!(bytes, &[0x25, 0x4c, 0x43, 0xc8, 0xd5, 0xcf, 0xf2]);
+                Ok(vec![37, 76, 67, 0x65e5, 0x5411])
+            }
+            fn show_name_component(
+                &mut self,
+                raw: &[u16],
+                display: &[u16],
+                alignment: u16,
+            ) -> Result<bool, ()> {
+                assert_eq!(raw, &[37, 76, 67, 0x65e5, 0x5411]);
+                assert_eq!(display, &[0x65e5, 0x5411]);
+                assert_eq!(display.len(), 2); // native 47AD10 argument
+                assert_eq!(alignment, 1); // native 409896 text-object +60
+                Ok(true)
+            }
+            fn clear_name_component_and_hide(&mut self) -> Result<(), ()> {
+                panic!("unexpected clear")
+            }
+        }
+        let bytes = [0x15, 0x25, 0x4c, 0x43, 0xc8, 0xd5, 0xcf, 0xf2, 0, 0];
+        let p = NativeProgram::decode(&bytes, 10).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 8);
+        vm.step_speaker(&mut CjkHost).unwrap();
+        assert_eq!(vm.control().pc(), 10);
+        assert_eq!(vm.speaker_name(), &[37, 76, 67, 0x65e5, 0x5411]);
+    }
+    #[test]
+    fn named_speaker_rejects_unverified_flags_and_formatting_before_submission() {
+        for bytes in [
+            b"\x15Alice\0\xff".as_slice(),
+            b"\x15Alice\0\x01",
+            b"\x15A%KB\0\0",
+            b"\x15%LCA%KB\0\0",
+            b"\x15%LCA%LCB\0\0",
+            b"\x15A\\nB\0\0",
+        ] {
+            let p = NativeProgram::decode(bytes, 10).unwrap();
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 8);
+            vm.speaker_name = vec![90];
+            let mut host = NamedHost {
+                decode_fails: false,
+                submit_fails: false,
+                missing: false,
+                submitted: vec![],
+            };
+            assert!(matches!(
+                vm.step_speaker(&mut host),
+                Err(SpeakerError::Unsupported { pc: 0 })
+            ));
+            assert_eq!(vm.control().pc(), 0);
+            assert_eq!(vm.speaker_name(), &[90]);
+            assert!(host.submitted.is_empty());
         }
     }
     #[test]
@@ -142,7 +360,7 @@ mod tests {
     #[test]
     fn unsupported_name_lookahead_and_translation_do_not_call_host() {
         for (b, translated) in [
-            (vec![0x15, b'A', 0, 0, 0x14, 0, 0, 0, 0, 0, 0, 0], false),
+            (vec![0x15, b'A', 0, 255, 0x14, 0, 0, 0, 0, 0, 0, 0], false),
             (vec![0x15, 0, 0, 0x15, 0, 0], false),
             (vec![0x15, 0, 0, 0x14, 0, 0, 0, 0, 0, 0, 0], true),
         ] {

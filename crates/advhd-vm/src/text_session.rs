@@ -54,6 +54,10 @@ pub trait TextHost<'program, 'bytes> {
     type Checkpoint: Clone;
     /// Explicit game encoding; must reject decoding errors, not replace bytes.
     fn decode_text(&self, bytes: &[u8]) -> Result<Vec<u16>, Self::Error>;
+    /// Current game/Lua isUseNameWindow result. Nonempty cached names require
+    /// true in this subset; false has a distinct native inline-name submission
+    /// before the body (457951..457AAB) and is not implemented here.
+    fn use_name_window(&self) -> bool;
     /// Must validate real configuration: audio/config/text component exist;
     /// no translation, skip/auto, voice/BGV association, history override or
     /// alternate dispatch mode; normal text flag 0, checkpoint path E0=0.
@@ -159,7 +163,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             .map_err(|e| TextError::Session(SessionError::Control(e)))?;
         let i = self.control.program.instructions[index];
         let p = TextParameters::parse(i.operands).expect("validated 14 layout");
-        if p.flag != 0 || !self.speaker_name.is_empty() {
+        if p.flag != 0 || (!self.speaker_name.is_empty() && !host.use_name_window()) {
             return Err(TextError::Unsupported { pc });
         }
         let raw_text = host.decode_text(p.text).map_err(TextError::Host)?;

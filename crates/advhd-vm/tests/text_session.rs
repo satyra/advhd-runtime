@@ -14,6 +14,7 @@ struct Host {
     reject_capture: bool,
     colors: Vec<bool>,
     finishes: usize,
+    use_name_window: bool,
 }
 impl TextAdvanceHost for Host {
     type Error = &'static str;
@@ -33,6 +34,9 @@ impl<'p, 'b: 'p> TextHost<'p, 'b> for Host {
             return Err("encoding");
         }
         Ok(bytes.iter().map(|&b| u16::from(b)).collect())
+    }
+    fn use_name_window(&self) -> bool {
+        self.use_name_window
     }
     fn prepare_unvoiced_text(
         &self,
@@ -221,4 +225,106 @@ fn advance_is_atomic_and_duplicate_input_cannot_consume_next_wait() {
     assert_eq!(vm.pending_text(), Some(second));
     assert_eq!(text.history.records().len(), 2);
     assert!(text.current.as_ref().unwrap().had_history);
+}
+
+impl SpeakerHost for Host {
+    type Error = &'static str;
+    fn translation_enabled(&self) -> bool {
+        false
+    }
+    fn decode_name(&self, bytes: &[u8]) -> Result<Vec<u16>, Self::Error> {
+        assert!(bytes.is_ascii());
+        Ok(bytes.iter().map(|&byte| u16::from(byte)).collect())
+    }
+    fn show_name_component(
+        &mut self,
+        raw: &[u16],
+        display: &[u16],
+        alignment: u16,
+    ) -> Result<bool, Self::Error> {
+        assert_eq!(raw, "%LCAlice".encode_utf16().collect::<Vec<_>>());
+        assert_eq!(display, "Alice".encode_utf16().collect::<Vec<_>>());
+        assert_eq!(alignment, 1);
+        Ok(true)
+    }
+    fn clear_name_component_and_hide(&mut self) -> Result<(), Self::Error> {
+        panic!("unexpected clear")
+    }
+}
+
+#[test]
+fn named_text_with_name_window_preserves_raw_name_in_history_and_checkpoint() {
+    let mut bytes = b"\x15%LCAlice\0\0".to_vec();
+    bytes.extend(body(b"Body%K%P", 0));
+    let program = NativeProgram::decode(&bytes, 8).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![false], 0).unwrap(), 4);
+    let mut host = Host {
+        use_name_window: true,
+        ..Default::default()
+    };
+    vm.step_speaker(&mut host).unwrap();
+    let raw_name = "%LCAlice".encode_utf16().collect::<Vec<_>>();
+    let mut state = TextState::default();
+    state.read_lines.insert(vec![83], ReadLines::new(1));
+    let ScriptStepOutcome::TextDispatched(wait) =
+        vm.step_text(&mut state, &mut host, &[83]).unwrap()
+    else {
+        panic!()
+    };
+    let record = &state.history.records()[0];
+    assert_eq!(record.speaker, raw_name);
+    assert_eq!(state.history.previous().unwrap().speaker, raw_name);
+    assert_eq!(vm.speaker_name(), raw_name);
+    let saved = record.checkpoint.as_ref().unwrap();
+    assert_eq!(saved.vm.speaker_name(), raw_name);
+    assert_eq!(saved.vm.pending_text(), Some(wait));
+    assert_eq!(saved.pending, record.entries);
+    assert_eq!(
+        saved.current.markup.text,
+        "Body".encode_utf16().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        saved.current.raw_text,
+        "Body%K%P".encode_utf16().collect::<Vec<_>>()
+    );
+    assert_eq!(host.colors, [false]);
+}
+
+#[test]
+fn named_inline_mode_and_host_failures_preserve_name_pc_read_and_history() {
+    for (use_name_window, reject_prepare, reject_capture) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let mut bytes = b"\x15%LCAlice\0\0".to_vec();
+        let text_pc = bytes.len();
+        bytes.extend(body(b"Body%K%P", 0));
+        let program = NativeProgram::decode(&bytes, 8).unwrap();
+        let mut vm =
+            NativeScriptVm::new(NativeControlVm::new(&program, vec![false], 0).unwrap(), 4);
+        let mut host = Host {
+            use_name_window,
+            reject_prepare,
+            reject_capture,
+            ..Default::default()
+        };
+        vm.step_speaker(&mut host).unwrap();
+        let name = vm.speaker_name().to_vec();
+        let mut state = TextState::default();
+        state.read_lines.insert(vec![83], ReadLines::new(1));
+        let result = vm.step_text(&mut state, &mut host, &[83]);
+        if use_name_window {
+            assert!(matches!(result, Err(TextError::Host(_))));
+        } else {
+            assert!(matches!(result, Err(TextError::Unsupported { pc }) if pc == text_pc));
+        }
+        assert_eq!(vm.control().pc(), text_pc);
+        assert_eq!(vm.speaker_name(), name);
+        assert!(vm.pending_text().is_none());
+        assert!(!state.read_lines[&vec![83]].was_read(0).unwrap());
+        assert!(state.current.is_none());
+        assert!(state.history.pending().is_empty() && state.history.records().is_empty());
+        assert!(host.colors.is_empty());
+    }
 }

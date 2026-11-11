@@ -40,6 +40,7 @@ fn start(root: String) -> Result<(), String> {
         "Rio.arc",
         "Bgm.arc",
         "Se.arc",
+        "Voice.arc",
     ] {
         if !Path::new(&root).join(name).is_file() {
             return Err(format!("Missing {name} in {root}"));
@@ -53,7 +54,7 @@ fn start(root: String) -> Result<(), String> {
         let result = std::panic::catch_unwind(|| {
             advhd_probe::run_opening_scene_probe_with_audio(
                 &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
-                advhd_probe::ProbeScope::through_opening_bgm_stop(),
+                advhd_probe::ProbeScope::first_twenty_one_pages(),
                 |text, wait, can_continue, frame| {
                     let body = String::from_utf16(&text.markup.text).expect("validated text");
                     if events
@@ -79,19 +80,27 @@ fn start(root: String) -> Result<(), String> {
                 |bgm| {
                     let event = match bgm {
                         advhd_probe::AudioEvent::Play(track) => format!(
-                            "A\t{}\t{}\t{}\t{}\t{}",
-                            track.slot, track.archive, track.offset, track.length, track.looping
+                            "A\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                            track.slot,
+                            track.archive,
+                            track.offset,
+                            track.length,
+                            track.looping,
+                            track.base_volume,
+                            track.fade_in_ticks,
+                            track.delay_ticks
                         ),
                         advhd_probe::AudioEvent::Stop { slot, fade_ticks } => {
                             format!("F\t{slot}\t{fade_ticks}")
                         }
+                        advhd_probe::AudioEvent::Speaker { name } => format!("N\t{name}"),
                     };
                     let _ = events.send((event, None));
                 },
             )
         });
         let outcome = match result {
-            Ok(true) => "D\t已到达 PC8396 · 开场音乐淡出".into(),
+            Ok(true) => "D\t已到达第二十一句".into(),
             Ok(false) => "D\t已停止".into(),
             Err(error) => format!(
                 "E\tProbe failed: {}",

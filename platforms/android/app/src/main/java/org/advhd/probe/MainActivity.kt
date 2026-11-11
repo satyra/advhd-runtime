@@ -35,17 +35,20 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var status: TextView
     private lateinit var subtitle: TextView
+    private lateinit var speaker: TextView
     private lateinit var background: ImageView
     private lateinit var saveButton: Button
     private lateinit var loadButton: Button
     private var waitId: Long? = null
     private var currentPc: Int? = null
     private var restorePc: Int? = null
+    private val restoredSounds = mutableMapOf<String, String>()
     private val saves by lazy { getSharedPreferences("opening_checkpoint_v1", MODE_PRIVATE) }
 
-    private fun sampleIdentity(): String =
-        listOf("AdvHD.cmv", "Chip1.arc", "Chip2.arc", "Chip3.arc", "Chip4.arc",
-            "Chip7.arc", "Rio.arc", "Bgm.arc", "Se.arc").joinToString(":") {
+    private fun sampleIdentity(pc: Int): String =
+        (listOf("AdvHD.cmv", "Chip1.arc", "Chip2.arc", "Chip3.arc", "Chip4.arc",
+            "Chip7.arc", "Rio.arc", "Bgm.arc", "Se.arc") +
+            if (pc >= 9435) listOf("Voice.arc") else emptyList()).joinToString(":") {
             val file = File(gameRoot, it)
             "${file.length()}@${file.lastModified()}"
         }
@@ -58,10 +61,13 @@ class MainActivity : Activity() {
         waitId = null
         currentPc = null
         restorePc = target
+        restoredSounds.clear()
         subtitle.isClickable = false
         saveButton.isEnabled = false
         background.setImageDrawable(null)
         subtitle.text = ""
+        speaker.text = ""
+        speaker.visibility = android.view.View.GONE
         nativeStart(gameRoot.absolutePath)
         running = true
         status.text = if (target == null) "正在开始游戏…" else "正在恢复存档…"
@@ -71,6 +77,8 @@ class MainActivity : Activity() {
     private lateinit var gameRoot: File
     private class AudioVoice(val player: MediaPlayer) {
         var ready = false
+        var started = false
+        var gain = 1f
         var fade: ValueAnimator? = null
     }
 
@@ -96,7 +104,10 @@ class MainActivity : Activity() {
         val slot = fields[1]
         val archive = fields[2]
         val music = archive == "Bgm.arc"
-        if (!music && restorePc != null) return
+        if (!music && restorePc != null) {
+            if (archive == "Voice.arc" || fields[5].toBooleanStrict()) restoredSounds[slot] = event
+            return
+        }
         audioSlots[slot]?.let(::releaseVoice)
         val player = MediaPlayer()
         val voice = AudioVoice(player)
@@ -104,7 +115,7 @@ class MainActivity : Activity() {
         audioVoices.add(voice)
         player.setAudioAttributes(AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_GAME)
-            .setContentType(if (music) AudioAttributes.CONTENT_TYPE_MUSIC else AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .setContentType(if (music) AudioAttributes.CONTENT_TYPE_MUSIC else if (archive == "Voice.arc") AudioAttributes.CONTENT_TYPE_SPEECH else AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build())
         FileInputStream(File(gameRoot, archive)).use {
             player.setDataSource(it.fd, fields[3].toLong(), fields[4].toLong())
@@ -112,7 +123,34 @@ class MainActivity : Activity() {
         player.isLooping = fields[5].toBooleanStrict()
         player.setOnPreparedListener {
             voice.ready = true
-            if (foreground) it.start()
+            val base = fields[6].toInt()
+            val fadeTicks = fields[7].toLong()
+            val delayTicks = fields[8].toLong()
+            voice.gain = if (fadeTicks == 0L) base / 1000f else 0f
+            it.setVolume(voice.gain, voice.gain)
+            if (fadeTicks == 0L && delayTicks == 0L) {
+                voice.started = true
+                if (foreground) it.start()
+            } else {
+                val fade = ValueAnimator.ofInt(0, base).apply {
+                    startDelay = delayTicks
+                    duration = fadeTicks
+                    interpolator = LinearInterpolator()
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationStart(animation: Animator) {
+                            voice.started = true
+                            if (foreground) player.start()
+                        }
+                    })
+                    addUpdateListener { animation ->
+                        voice.gain = (animation.animatedValue as Int) / 1000f
+                        player.setVolume(voice.gain, voice.gain)
+                    }
+                }
+                voice.fade = fade
+                fade.start()
+                if (!foreground) fade.pause()
+            }
         }
         player.setOnCompletionListener { releaseVoice(voice) }
         player.setOnErrorListener { _, what, extra ->
@@ -125,17 +163,20 @@ class MainActivity : Activity() {
 
     private fun stopAudio(event: String) {
         val fields = event.split('\t')
+        restoredSounds.remove(fields[1])
         val voice = audioSlots.remove(fields[1]) ?: return
         val fadeMillis = fields[2].toLong()
         if (fadeMillis == 0L) {
             releaseVoice(voice)
             return
         }
-        val fade = ValueAnimator.ofFloat(1f, 0f).apply {
+        voice.fade?.cancel()
+        val fade = ValueAnimator.ofFloat(voice.gain, 0f).apply {
             duration = fadeMillis
             interpolator = LinearInterpolator()
             addUpdateListener {
                 val gain = it.animatedValue as Float
+                voice.gain = gain
                 voice.player.setVolume(gain, gain)
             }
             addListener(object : AnimatorListenerAdapter() {
@@ -160,6 +201,7 @@ class MainActivity : Activity() {
                 if (event.isNotEmpty()) {
                     when (event.substringBefore('\t')) {
                         "A" -> playAudio(event)
+                        "N" -> { speaker.text = event.substringAfter('\t'); speaker.visibility = if (speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE }
                         "F" -> stopAudio(event)
                         "T" -> {
                             val fields = event.split('\t', limit = 5)
@@ -172,6 +214,9 @@ class MainActivity : Activity() {
                                 return
                             }
                             restorePc = null
+                            val pendingSounds = restoredSounds.values.toList()
+                            restoredSounds.clear()
+                            pendingSounds.forEach(::playAudio)
                             currentPc = pc
                             val pixels = nativeTakeFrame()
                             val image = Bitmap.createBitmap(pixels, 2, pixels[0], pixels[0], pixels[1], Bitmap.Config.ARGB_8888)
@@ -179,7 +224,7 @@ class MainActivity : Activity() {
                             subtitle.text = fields[4]
                             waitId = if (fields[3].toBooleanStrict()) fields[1].toLong() else null
                             status.text = "真实脚本 · PC ${fields[2]} · " +
-                                if (waitId != null) "点击字幕继续" else "第十六句已显示"
+                                if (waitId != null) "点击字幕继续" else "第二十一句已显示"
                             subtitle.isClickable = waitId != null
                             saveButton.isEnabled = true
                         }
@@ -228,7 +273,7 @@ class MainActivity : Activity() {
             isEnabled = false
             setOnClickListener {
                 val pc = currentPc ?: return@setOnClickListener
-                val saved = saves.edit().putInt("pc", pc).putString("sample", sampleIdentity()).commit()
+                val saved = saves.edit().putInt("pc", pc).putString("sample", sampleIdentity(pc)).commit()
                 if (saved) loadButton.isEnabled = true
                 status.text = if (saved) "已存档 · PC $pc" else "写入存档失败"
             }
@@ -237,7 +282,7 @@ class MainActivity : Activity() {
             text = "读档"
             isEnabled = saves.contains("pc")
             setOnClickListener {
-                if (saves.getString("sample", null) != sampleIdentity()) {
+                if (saves.getString("sample", null) != sampleIdentity(saves.getInt("pc", 0))) {
                     status.text = "游戏资源与存档记录不匹配"
                     return@setOnClickListener
                 }
@@ -285,6 +330,13 @@ class MainActivity : Activity() {
             }
         }
         layout.addView(menu, LinearLayout.LayoutParams(-1, -2))
+        speaker = TextView(this).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            visibility = android.view.View.GONE
+        }
+        layout.addView(speaker, LinearLayout.LayoutParams(-1, -2))
         val scene = FrameLayout(this)
         background = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -299,7 +351,7 @@ class MainActivity : Activity() {
         super.onResume()
         foreground = true
         for (voice in audioVoices.toList()) {
-            if (voice.ready) voice.player.start()
+            if (voice.ready && voice.started) voice.player.start()
             voice.fade?.resume()
         }
     }
@@ -308,7 +360,7 @@ class MainActivity : Activity() {
         foreground = false
         for (voice in audioVoices) {
             voice.fade?.pause()
-            if (voice.ready) voice.player.pause()
+            if (voice.ready && voice.started) voice.player.pause()
         }
         super.onPause()
     }

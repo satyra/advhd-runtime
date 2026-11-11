@@ -1,5 +1,6 @@
 //! Read-only structural decoding of already restored WS2 bytes.
 
+pub mod native_noise;
 use std::{error::Error, fmt};
 
 mod envelope;

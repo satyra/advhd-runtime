@@ -1119,3 +1119,80 @@ fn real_opening_normal_mode_fades_bgm_after_page_sixteen() {
         ]
     ));
 }
+
+#[test]
+#[ignore = "requires legally supplied original game archives including Voice.arc"]
+fn real_opening_seventeen_pages_with_voice_and_name() {
+    let mut pages = Vec::new();
+    let mut speakers = Vec::new();
+    let mut voices = 0;
+    assert!(advhd_probe::run_opening_scene_probe_with_audio(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::first_seventeen_pages(),
+        |text, wait, can_continue, _| {
+            pages.push((text.line_id, wait.next_pc));
+            can_continue
+        },
+        |event| match event {
+            advhd_probe::AudioEvent::Speaker { name } if !name.is_empty() => speakers.push(name),
+            advhd_probe::AudioEvent::Play(track) if track.archive == "Voice.arc" => voices += 1,
+            _ => {}
+        },
+    ));
+    assert_eq!(pages.len(), 17);
+    assert_eq!(pages.last(), Some(&(16, 9435)));
+    assert_eq!(voices, 1);
+    assert_eq!(speakers.len(), 1);
+}
+
+#[test]
+#[ignore = "requires legally supplied original game archives including Voice.arc"]
+fn real_opening_twenty_one_pages_with_rain() {
+    let mut pages = Vec::new();
+    let mut loops = Vec::new();
+    assert!(advhd_probe::run_opening_scene_probe_with_audio(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::first_twenty_one_pages(),
+        |text, wait, can_continue, _| {
+            pages.push((text.line_id, wait.next_pc));
+            can_continue
+        },
+        |event| {
+            if let advhd_probe::AudioEvent::Play(track) = event {
+                if track.archive == "Se.arc" && track.looping {
+                    loops.push(track);
+                }
+            }
+        },
+    ));
+    assert_eq!(loops.len(), 1);
+    assert_eq!(
+        (
+            loops[0].base_volume,
+            loops[0].fade_in_ticks,
+            loops[0].delay_ticks
+        ),
+        (500, 1500, 0)
+    );
+    assert_eq!(pages.len(), 21);
+    assert_eq!(pages.last(), Some(&(20, 10269)));
+}
+
+#[test]
+#[ignore = "requires legally supplied original game archives including Voice.arc"]
+fn real_opening_rain_sound_fade_and_effect_removal() {
+    let mut stops = Vec::new();
+    assert!(advhd_probe::run_opening_scene_probe_with_audio(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::through_rain_removal(),
+        |_, _, can_continue, _| can_continue,
+        |event| {
+            if let advhd_probe::AudioEvent::Stop { slot, fade_ticks } = event {
+                if slot == "se01" {
+                    stops.push(fade_ticks);
+                }
+            }
+        },
+    ));
+    assert!(stops.contains(&1000));
+}

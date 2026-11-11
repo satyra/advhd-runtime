@@ -19,8 +19,9 @@ pub struct SoundStart {
 /// and archive functions are the shared native sound configuration boundaries.
 pub trait SoundHost: BgmHost {
     /// Must verify that skip/mute are off, scene associations and stored slot
-    /// associations are absent, slot matches neither voice nor BGV key, and
-    /// getUseBGMCut is 100. Other environments must return an error. This is
+    /// associations are absent and getUseBGMCut is 100. A voice-key match
+    /// additionally requires the verified empty voice postprocessing list.
+    /// BGV handling needs separate evidence. Other environments return an error. This is
     /// not a default no-op: production adapters must inspect their actual state.
     fn prepare_unassociated_sound(
         &mut self,

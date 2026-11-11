@@ -56,6 +56,27 @@ pub struct ProbeScope {
     pub extended_stop: usize,
 }
 impl ProbeScope {
+    pub fn through_rain_removal() -> Self {
+        Self {
+            extended_stop: 10503,
+            ..Self::first_twenty_one_pages()
+        }
+    }
+
+    pub fn first_twenty_one_pages() -> Self {
+        Self {
+            extended_stop: 10269,
+            ..Self::first_seventeen_pages()
+        }
+    }
+
+    pub fn first_seventeen_pages() -> Self {
+        Self {
+            extended_stop: 9435,
+            ..Self::first_sixteen_pages()
+        }
+    }
+
     pub fn through_opening_bgm_stop() -> Self {
         Self {
             extended_stop: 8396,
@@ -133,12 +154,16 @@ pub struct AudioPlayback {
     pub offset: u64,
     pub length: u64,
     pub looping: bool,
+    pub base_volume: u16,
+    pub fade_in_ticks: u32,
+    pub delay_ticks: u32,
 }
 
 #[derive(Clone)]
 pub enum AudioEvent {
     Play(AudioPlayback),
     Stop { slot: String, fade_ticks: u32 },
+    Speaker { name: String },
 }
 
 pub fn run_opening_scene_probe_with_audio(
@@ -696,6 +721,25 @@ pub fn run_opening_scene_probe_with_audio(
         fn translation_enabled(&self) -> bool {
             false
         }
+        fn decode_name(&self, bytes: &[u8]) -> Result<Vec<u16>, ()> {
+            encoding_rs::GBK
+                .decode_without_bom_handling_and_without_replacement(bytes)
+                .map(|name| name.encode_utf16().collect())
+                .ok_or(())
+        }
+        fn show_name_component(
+            &mut self,
+            _raw_name: &[u16],
+            name: &[u16],
+            alignment: u16,
+        ) -> Result<bool, ()> {
+            assert!(matches!(alignment, 0 | 1));
+            // Explicit configured name-component fixture.
+            self.text = name.to_vec();
+            self.visible = true;
+            self.calls.push("show_name_component");
+            Ok(true)
+        }
         fn clear_name_component_and_hide(&mut self) -> Result<(), ()> {
             self.text.clear();
             self.calls.push("clear_name_component");
@@ -746,6 +790,9 @@ pub fn run_opening_scene_probe_with_audio(
     impl<'p, 'b: 'p> TextHost<'p, 'b> for MessageHost<'_> {
         type Error = &'static str;
         type Checkpoint = Option<Rc<OpeningCheckpoint<'p, 'b>>>;
+        fn use_name_window(&self) -> bool {
+            true
+        }
         fn decode_text(&self, bytes: &[u8]) -> Result<Vec<u16>, Self::Error> {
             encoding_rs::GBK
                 .decode_without_bom_handling_and_without_replacement(bytes)
@@ -761,11 +808,6 @@ pub fn run_opening_scene_probe_with_audio(
                 || self.audio.mute
                 || self.audio.associated_scene_objects != 0
                 || self.audio.stored_sound_associations != 0
-                || self
-                    .audio
-                    .sounds
-                    .keys()
-                    .any(|n| n == &text.voice_slot || n == &self.audio.other_voice_key)
             {
                 return Err("unsupported message configuration or voice association");
             }
@@ -842,7 +884,7 @@ pub fn run_opening_scene_probe_with_audio(
     };
     let mut message_calls = vec![];
     struct AdvanceHost<'a> {
-        audio: &'a OpeningAudioFixture,
+        audio: &'a mut OpeningAudioFixture,
         message: &'a mut MessageComponent,
         calls: &'a mut Vec<&'static str>,
     }
@@ -852,15 +894,15 @@ pub fn run_opening_scene_probe_with_audio(
             // Original Lua initializes getClickVoice=true, getVoiceAllKey="char".
             // getVoiceAllKey is a literal regex search, not all sound slots.
             // Unrelated SE must survive a click. Voice matches remain unsupported.
-            if self.audio.sounds.keys().any(|name| {
-                name.windows(self.audio.voice_key.len())
-                    .any(|s| s == self.audio.voice_key)
-            }) || self.audio.stored_sound_associations != 0
-            {
-                return Err("voice-stop branch requires additional evidence");
+            if self.audio.stored_sound_associations != 0 {
+                return Err("stored voice associations require additional evidence");
             }
+            let pattern = self.audio.voice_key.clone();
+            self.audio
+                .stop_literal_matches(&pattern, AudioStop::Immediate)
+                .map_err(|_| "voice stop failed")?;
             self.message.text.clear();
-            self.calls.push("stop_click_voice(no_match)");
+            self.calls.push("stop_click_voice");
             self.calls.extend(["clear_page", "stopClickWaitAnimation"]);
             Ok(())
         }
@@ -868,6 +910,7 @@ pub fn run_opening_scene_probe_with_audio(
     let mut delivered_input = None;
     let mut queued_input = None;
     let mut executed = vec![];
+    let mut noise_effects: BTreeMap<Vec<u16>, advhd_vm::noise::NoiseEffect> = BTreeMap::new();
     let mut shake_draws = Vec::new();
     let mut shake_completions = 0;
     let mut unsealed_animation_batch = false;
@@ -909,7 +952,7 @@ pub fn run_opening_scene_probe_with_audio(
             assert!(extended_stop >= 2323);
             assert!(message.active && !message.text.is_empty());
             let mut input_host = AdvanceHost {
-                audio: audio.as_ref().unwrap(),
+                audio: audio.as_mut().unwrap(),
                 message: &mut message,
                 calls: &mut message_calls,
             };
@@ -917,8 +960,24 @@ pub fn run_opening_scene_probe_with_audio(
                 vm.advance_text(wait, &mut input_host).unwrap(),
                 TextAdvance::Resumed { pc: wait.next_pc }
             );
+            for event in audio.as_mut().unwrap().playback.drain(..) {
+                on_audio(event);
+            }
             delivered_input = Some(wait);
             continue;
+        }
+        if location.opcode == Some(0x14) && vm.transition_active() {
+            // The static-frame probe settles an in-flight nonblocking
+            // transition before handing the page to the presenter.
+            let mut settled = false;
+            for _ in 0..1000 {
+                if vm.advance_transition(16).completion_event {
+                    assert!(vm.consume_transition_completion(&mut host, true));
+                    settled = true;
+                    break;
+                }
+            }
+            assert!(settled, "nonblocking transition exceeded frame budget");
         }
         if location.opcode == Some(0x14) {
             let mut text_host = MessageHost {
@@ -960,6 +1019,12 @@ pub fn run_opening_scene_probe_with_audio(
                     g.color,
                     &g.effects,
                 );
+                for effect in noise_effects.values() {
+                    if &effect.first_layer == name {
+                        assert_eq!(effect.first_layer, effect.second_layer);
+                        frame.film_noise(effect);
+                    }
+                }
             }
             let advance = present(
                 text_state.current.as_ref().unwrap(),
@@ -977,6 +1042,15 @@ pub fn run_opening_scene_probe_with_audio(
             }
             continue;
         }
+        if matches!(location.opcode, Some(0x56 | 0x5c)) {
+            vm.step_noise(&mut noise_effects, |bytes| {
+                assert!(bytes.is_ascii());
+                bytes.iter().map(|b| u16::from(*b)).collect()
+            })
+            .unwrap();
+            executed.push(location.opcode.unwrap());
+            continue;
+        }
         if location.opcode == Some(0x66) {
             vm.step_transition_mask(&mut host).unwrap();
             executed.push(0x66);
@@ -984,6 +1058,9 @@ pub fn run_opening_scene_probe_with_audio(
         }
         if location.opcode == Some(0x15) {
             vm.step_speaker(&mut name_host).unwrap();
+            on_audio(AudioEvent::Speaker {
+                name: String::from_utf16(&name_host.text).unwrap(),
+            });
             executed.push(0x15);
             continue;
         }
@@ -1002,14 +1079,15 @@ pub fn run_opening_scene_probe_with_audio(
             executed.push(0x1c);
             continue;
         }
-        if let Some(opcode @ (0x1f | 0x29)) = location.opcode {
+        if let Some(opcode @ (0x1f | 0x29 | 0x2e)) = location.opcode {
             let audio = audio.as_mut().unwrap();
-            vm.step_audio_stop(
+            vm.step_audio_stop_with_voice_key(
                 audio,
                 StringLimits {
                     max_expansions: 128,
                     max_units: 32768,
                 },
+                Some(b"char"),
             )
             .unwrap();
             for event in audio.playback.drain(..) {
@@ -1290,14 +1368,17 @@ pub fn run_opening_scene_probe_with_audio(
                 executed.push(0x65);
                 continue;
             }
-            assert!(matches!(
-                result,
-                ScriptStepOutcome::TransitionDispatched {
-                    started: true,
-                    batch_end: true,
-                    ..
-                }
-            ));
+            assert!(
+                matches!(
+                    result,
+                    ScriptStepOutcome::TransitionDispatched {
+                        started: true,
+                        batch_end: true,
+                        ..
+                    }
+                ),
+                "transition at {location:?}: {result:?}"
+            );
             if transition_parameters.mode == 0 {
                 // Mode zero starts the controller and ends this batch, but
                 // does not register a wait. No completion event is invented.
@@ -1452,6 +1533,33 @@ pub fn run_opening_scene_probe_with_audio(
             ))) => break,
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
+    }
+    if extended_stop == 10503 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert!(vm.pending_text().is_none());
+        assert_eq!(text_state.history.records().len(), 21);
+        assert!(noise_effects.is_empty());
+        assert!(!audio
+            .as_ref()
+            .unwrap()
+            .sounds
+            .keys()
+            .any(|s| s == &"se01".encode_utf16().collect::<Vec<_>>()));
+        return true;
+    }
+    if extended_stop == 10269 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert!(vm.pending_text().is_some());
+        assert_eq!(text_state.history.records().len(), 21);
+        assert_eq!(noise_effects.len(), 1);
+        return true;
+    }
+    if extended_stop == 9435 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert!(vm.pending_text().is_some());
+        assert_eq!(text_state.history.records().len(), 17);
+        assert!(!vm.speaker_name().is_empty());
+        return true;
     }
     if extended_stop == 8396 {
         assert_eq!(vm.location().pc, extended_stop);
@@ -1727,7 +1835,7 @@ pub fn run_opening_scene_probe_with_audio(
             vm.advance_text(
                 first,
                 &mut AdvanceHost {
-                    audio: audio.as_ref().unwrap(),
+                    audio: audio.as_mut().unwrap(),
                     message: &mut message,
                     calls: &mut message_calls
                 }
@@ -2070,7 +2178,7 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
         self.decode_slot(bytes)
     }
     fn configuration_volume(&mut self, _: &[u16]) -> Result<i32, String> {
-        Ok(100)
+        Ok(1000)
     }
     fn same_resource(&mut self, slot: &[u16], resource: &[u16]) -> Result<bool, String> {
         Ok(self
@@ -2083,6 +2191,9 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
         let path = match slot.as_str() {
             "bgm01" => &self.archive,
             "se01" | "se02" => self.se_archive.as_ref().ok_or("Se route not provided")?,
+            name if name.to_ascii_lowercase().contains("char") => {
+                return Ok("Voice.arc".encode_utf16().collect());
+            }
             _ => return Err("fixture has no Lua route for this slot".into()),
         };
         Ok(path
@@ -2093,7 +2204,7 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
             .collect())
     }
     fn update_volume(&mut self, _: &[u16], volume: i32, level: i16) -> Result<(), String> {
-        if volume != 100 || level != 10 {
+        if volume != 1000 || level != 10 {
             return Err("fixture only supports unchanged unity volume".into());
         }
         Ok(())
@@ -2105,7 +2216,7 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
         resource: &[u16],
         p: advhd_vm::BgmStart,
     ) -> Result<(), String> {
-        if p.configuration_volume != 100
+        if p.configuration_volume != 1000
             || p.level != 10
             || p.first_positive
             || p.first_ticks != 0
@@ -2140,6 +2251,9 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
             offset,
             length: bytes.len() as u64,
             looping: true,
+            base_volume: 1000,
+            fade_in_ticks: 0,
+            delay_ticks: 0,
         }));
         Ok(())
     }
@@ -2147,6 +2261,7 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
 
 #[derive(Clone)]
 struct FixtureSound {
+    base_volume: u16,
     voice: advhd_audio::PcmVoice,
     associated_name: Vec<u16>,
     associated_context: i32,
@@ -2160,7 +2275,6 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
             || self.bgm_cut != 100
             || self.associated_scene_objects != 0
             || self.stored_sound_associations != 0
-            || contains(&self.voice_key)
             || contains(&self.other_voice_key)
         {
             return Err("unsupported sound context".into());
@@ -2174,20 +2288,28 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
         resource: &[u16],
         p: advhd_vm::SoundStart,
     ) -> Result<(), String> {
-        if p.configuration_volume != 100
-            || p.level != 10
-            || p.repeats != 0
-            || p.first_nonzero
-            || p.first_ticks != 0
-            || p.second_ticks != 0
+        if p.configuration_volume != 1000
+            || !(0..=10).contains(&p.level)
+            || !matches!(p.repeats, -1 | 0)
+            || p.first_ticks < 0
+            || p.second_ticks < 0
             || p.control_a != 0
             || p.control_b != 0
-            || p.control_u8 != 1
+            || p.control_u8 > 1
             || p.control_u32 != 0
         {
             return Err("unsupported sound device controls".into());
         }
-        let path = self.se_archive.as_ref().ok_or("Se archive not supplied")?;
+        let archive_name = String::from_utf16(archive).map_err(|e| e.to_string())?;
+        let path = match archive_name.as_str() {
+            "Se.arc" => self
+                .se_archive
+                .as_ref()
+                .ok_or("Se archive not supplied")?
+                .clone(),
+            "Voice.arc" => self.archive.with_file_name("Voice.arc"),
+            _ => return Err("unsupported sound archive".into()),
+        };
         let expected: Vec<u16> = path
             .file_name()
             .unwrap()
@@ -2198,14 +2320,23 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
             return Err("sound archive identity mismatch".into());
         }
         let name = String::from_utf16(resource).map_err(|e| e.to_string())?;
-        let (bytes, offset) = read_streamed_resource(path, &name).map_err(|e| e.to_string())?;
+        let (bytes, offset) = read_streamed_resource(&path, &name).map_err(|e| e.to_string())?;
         let clip = advhd_audio::PcmClip::decode_vorbis(&bytes, 44_100 * 60 * 10)
             .map_err(|e| format!("{e:?}"))?;
         let voice = advhd_audio::PcmVoice::new(clip, p.repeats).map_err(|e| format!("{e:?}"))?;
+        let envelope = advhd_audio::StartEnvelope::new(
+            0,
+            p.first_ticks,
+            p.second_ticks,
+            p.configuration_volume as u16,
+            p.level,
+        )
+        .map_err(|e| format!("{e:?}"))?;
         let slot_name = String::from_utf16(slot).map_err(|e| e.to_string())?;
         self.sounds.insert(
             slot.to_vec(),
             FixtureSound {
+                base_volume: envelope.base_volume(),
                 voice,
                 associated_name: vec![],
                 associated_context: 0,
@@ -2214,10 +2345,17 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
         );
         self.playback.push(AudioEvent::Play(AudioPlayback {
             slot: slot_name,
-            archive: "Se.arc",
+            archive: if archive_name == "Voice.arc" {
+                "Voice.arc"
+            } else {
+                "Se.arc"
+            },
             offset,
             length: bytes.len() as u64,
-            looping: false,
+            looping: p.repeats == -1,
+            base_volume: envelope.base_volume(),
+            fade_in_ticks: p.first_ticks as u32,
+            delay_ticks: p.second_ticks as u32,
         }));
         Ok(())
     }
@@ -2292,7 +2430,7 @@ impl advhd_vm::AudioStopHost for OpeningAudioFixture {
                 // Explicit relative tick origin and unity-volume CPU fixture.
                 // No device acknowledgement or completed fade is invented.
                 let fade = std::num::NonZeroU32::new(ticks)
-                    .map(|d| advhd_audio::FadeOut::new(0, d, 1000).unwrap());
+                    .map(|d| advhd_audio::FadeOut::new(0, d, sound.base_volume).unwrap());
                 self.detached_sounds.push((sound, fade));
             }
         }

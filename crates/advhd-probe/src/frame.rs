@@ -20,6 +20,30 @@ impl Frame {
         }
     }
 
+    /// Verified opacity-one FilmTex pass after its attached layer. The duplicate
+    /// node uses the same pre-effect input, so it must not multiply twice.
+    pub fn film_noise(&mut self, effect: &advhd_vm::noise::NoiseEffect) {
+        assert_eq!(effect.opacity, 1.0);
+        let dimensions = [self.width, self.height];
+        let texture = effect.film_texture(self.width, self.height);
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let (_, uv) = effect.sample_coordinates(
+                    [x as f32 / self.width as f32, y as f32 / self.height as f32],
+                    dimensions,
+                );
+                let gain = advhd_vm::noise::sample_film_texture(&texture, dimensions, uv);
+                let pixel = &mut self.argb[(y * self.width + x) as usize];
+                let source = *pixel as u32;
+                let mut shaded = 0xff000000u32;
+                for shift in [16, 8, 0] {
+                    shaded |= ((((source >> shift) & 255) as f32 * gain).round() as u32) << shift;
+                }
+                *pixel = shaded as i32;
+            }
+        }
+    }
+
     /// Native 48B560 + standard-image default pivots from 4E65A8:
     /// image centre remains at (position + image centre) while scaling.
     pub fn standard(

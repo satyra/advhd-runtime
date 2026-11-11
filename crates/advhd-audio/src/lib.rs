@@ -2,8 +2,10 @@
 use lewton::{inside_ogg::OggStreamReader, VorbisError};
 use std::io::Cursor;
 mod fade;
+mod start_envelope;
 mod voice;
 pub use fade::{FadeError, FadeOut, FadeTick};
+pub use start_envelope::{StartEnvelope, StartEnvelopeError, StartEnvelopeTick};
 pub use voice::{PcmVoice, VoiceError};
 
 #[derive(Debug)]
