@@ -80,6 +80,8 @@ fn reuse_preserves_payload_enabled_association_and_events_replacement_keeps_slot
             SceneLayer {
                 associated_name: vec![],
                 payload: StandardGraphic {
+                    secondary_mask: None,
+                    secondary_mask_offset: [0.0; 2],
                     kind: GraphicKind::Standard,
                     pna: None,
                     animations: Default::default(),
@@ -133,6 +135,8 @@ fn replacement_preserves_association_and_failed_prepare_keeps_old_state() {
             SceneLayer {
                 associated_name: wide(b"parent"),
                 payload: StandardGraphic {
+                    secondary_mask: None,
+                    secondary_mask_offset: [0.0; 2],
                     kind: GraphicKind::Standard,
                     pna: None,
                     animations: Default::default(),
@@ -354,6 +358,8 @@ fn read_vectors_match_native_bits_and_ordered_alias_writes() {
                 SceneLayer {
                     associated_name: vec![],
                     payload: StandardGraphic {
+                        secondary_mask: None,
+                        secondary_mask_offset: [0.0; 2],
                         kind: GraphicKind::Standard,
                         pna: None,
                         animations: Default::default(),

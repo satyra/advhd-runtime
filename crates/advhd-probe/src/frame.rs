@@ -131,6 +131,7 @@ impl Frame {
             },
             color,
             effects,
+            None,
         );
     }
 
@@ -141,6 +142,7 @@ impl Frame {
         transform: LayerTransform,
         color: [f32; 4],
         effects: &[advhd_vm::LayerEffect],
+        mask: Option<(&advhd_image::DecodedImage, [f32; 2])>,
     ) {
         let LayerTransform {
             position,
@@ -162,6 +164,26 @@ impl Frame {
         let postprocess = effects
             .iter()
             .any(|effect| *effect != advhd_vm::LayerEffect::Monochrome);
+        assert!(
+            mask.is_none() || !postprocess,
+            "mask with postprocessing is unverified"
+        );
+        let mask = mask.map(|(image, offset)| {
+            let mask_width = image.width() as f32;
+            let mask_height = image.height() as f32;
+            let fits = image.width() <= w && image.height() <= h;
+            // Native 4C4D44/4C4E3A choose the sign for both axes together.
+            let sign = if fits { -1.0 } else { 1.0 };
+            let scale = [
+                (w as f32 / mask_width).min(1.0),
+                (h as f32 / mask_height).min(1.0),
+            ];
+            let shift = [
+                sign * offset[0] / mask_width,
+                sign * offset[1] / mask_height,
+            ];
+            (image, scale, shift)
+        });
         let mut target = if postprocess {
             vec![0; self.argb.len() * 4]
         } else {
@@ -215,7 +237,12 @@ impl Frame {
                         _ => unreachable!("blur uses its render target path"),
                     }
                 }
-                let a = u32::from(sample[3]);
+                let mut a = u32::from(sample[3]);
+                if let Some((mask, scale, shift)) = mask {
+                    let u = (sx + 0.5) / w as f32 * scale[0] + shift[0];
+                    let v = (sy + 0.5) / h as f32 * scale[1] + shift[1];
+                    a = (a as f32 * sample_mask_red(mask, u, v) / 255.0).round() as u32;
+                }
                 let old = *dst as u32;
                 let mut result = 0xff000000;
                 for (channel, shift) in [(0, 16), (1, 8), (2, 0)] {
@@ -301,6 +328,21 @@ impl Frame {
     }
 }
 
+fn sample_mask_red(mask: &advhd_image::DecodedImage, u: f32, v: f32) -> f32 {
+    let w = mask.width() as usize;
+    let h = mask.height() as usize;
+    let x = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+    let y = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+    let x0 = x as usize;
+    let y0 = y as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let red = |x, y| f32::from(mask.rgba()[(y * w + x) * 4]);
+    let top = red(x0, y0) + (red(x1, y0) - red(x0, y0)) * x.fract();
+    let bottom = red(x0, y1) + (red(x1, y1) - red(x0, y1)) * x.fract();
+    top + (bottom - top) * y.fract()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +378,38 @@ mod tests {
         assert_eq!(rgb(5, 0), 0);
     }
     #[test]
+    fn secondary_layer_mask_uses_red_and_spans_the_source_quad() {
+        let png = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 244, 34, 127, 138, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 96, 96,
+            248, 255, 255, 255, 127, 6, 6, 0, 17, 247, 3, 253, 191, 193, 40, 184, 0, 0, 0, 0, 73,
+            69, 78, 68, 174, 66, 96, 130,
+        ];
+        let mask = advhd_image::decode_png_rgba8(&png, Default::default()).unwrap();
+        let mut frame = Frame::black(4, 1);
+        frame.standard_transformed(
+            [4, 1],
+            &[255, 0, 0, 255].repeat(4),
+            LayerTransform {
+                position: [0.0; 2],
+                scale: [1.0; 2],
+                z_degrees: 0.0,
+            },
+            [1.0; 4],
+            &[],
+            Some((&mask, [0.0; 2])),
+        );
+        assert_eq!(
+            frame
+                .argb
+                .iter()
+                .map(|pixel| (pixel >> 16) & 255)
+                .collect::<Vec<_>>(),
+            [0, 64, 191, 255]
+        );
+    }
+
+    #[test]
     fn positive_z_rotation_moves_right_of_centre_up() {
         let mut frame = Frame::black(3, 3);
         let mut rgba = [0; 36];
@@ -350,6 +424,7 @@ mod tests {
             },
             [1.0; 4],
             &[],
+            None,
         );
         assert_eq!(frame.argb[1], 0xffff0000_u32 as i32);
         assert_eq!(frame.argb[5], 0xff000000_u32 as i32);

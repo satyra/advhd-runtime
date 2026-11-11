@@ -58,6 +58,13 @@ pub struct ProbeScope {
     pub retain_history_checkpoints: bool,
 }
 impl ProbeScope {
+    pub fn through_layer_mask_sequence() -> Self {
+        Self {
+            extended_stop: 0x1fd24,
+            ..Self::through_scene_shake_sequence()
+        }
+    }
+
     pub fn through_scene_shake_sequence() -> Self {
         Self {
             extended_stop: 0x13c57,
@@ -536,6 +543,12 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     image
                 }
             };
+            let mask = g.secondary_mask.as_ref().map(|mask| {
+                let ImagePayload::Standard(mask) = mask else {
+                    unreachable!("layer mask loader uses PNG")
+                };
+                (mask.as_ref(), g.secondary_mask_offset)
+            });
             frame.standard_transformed(
                 [image.width(), image.height()],
                 image.rgba(),
@@ -546,6 +559,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 },
                 g.color,
                 &g.effects,
+                mask,
             );
             for effect in noise_effects.values() {
                 if &effect.first_layer == name {
@@ -1508,6 +1522,36 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             }
             continue;
         }
+        if location.opcode == Some(0x40) {
+            vm.step_layer_mask(
+                &mut scene,
+                |bytes| {
+                    if !bytes.is_ascii() {
+                        return Err("unverified layer mask name encoding".to_owned());
+                    }
+                    Ok(bytes.iter().map(|&byte| u16::from(byte)).collect())
+                },
+                |_, resource| {
+                    let name = String::from_utf16(resource).map_err(|e| e.to_string())?;
+                    // The sample's original Lua sends LAYERMASK_* to Chip1.
+                    if !name.to_ascii_lowercase().starts_with("layermask_") {
+                        return Err(format!("unverified layer mask archive route: {name}"));
+                    }
+                    let data = streamed_resource_payload(&host.mask_archive, &name)
+                        .map_err(|error| error.to_string())?;
+                    let decoded = advhd_image::decode_png_rgba8(&data, Default::default())
+                        .map_err(|error| error.to_string())?;
+                    Ok(ImagePayload::Standard(Rc::new(decoded)))
+                },
+                StringLimits {
+                    max_expansions: 128,
+                    max_units: 32768,
+                },
+            )
+            .unwrap_or_else(|error| panic!("layer mask at {location:?}: {error:?}"));
+            executed.push(0x40);
+            continue;
+        }
         if location.opcode == Some(0x32) {
             vm.step_face(&mut host).unwrap();
             executed.push(0x32);
@@ -1735,7 +1779,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             }
             assert!(!selected.is_empty());
             assert_eq!(vm.consume_pna_events(), 0);
-            println!("OPENING_PNA_PLAY selected_frames={selected:?} normal_clock=true event_type=10 completion_injected=false renderer=false");
+            println!("OPENING_PNA_PLAY selected_frames={selected:?} normal_clock=true event_type=10 completion_injected=false motion_events={pacing_scene}");
             continue;
         }
         if include_pna && location.opcode == Some(0x51) {
@@ -2229,7 +2273,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
     }
-    if extended_stop == 0x13c57 {
+    if matches!(extended_stop, 0x13c57 | 0x1fd24) {
         assert_eq!(vm.location().pc, extended_stop);
         assert_eq!(text_state.history.records().len(), 250);
         return true;

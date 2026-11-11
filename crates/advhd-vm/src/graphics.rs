@@ -4,7 +4,7 @@ use crate::{
     NativeProgram, NativeScriptVm, SceneLayer, SceneState, ScriptStepOutcome, SessionError,
     StepOutcome,
 };
-use advhd_script::native_graphics::GraphicsLoadParameters;
+use advhd_script::native_graphics::{GraphicsLoadParameters, LayerMaskParameters};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphicIdentity {
@@ -52,6 +52,8 @@ pub struct StandardGraphic<P> {
     pub color: [f32; 4],
     pub effects: Vec<LayerEffect>,
     pub payload: P,
+    pub secondary_mask: Option<P>,
+    pub secondary_mask_offset: [f32; 2],
     pub animations: crate::PositionAnimationBank,
 }
 
@@ -125,6 +127,9 @@ pub enum GraphicsStepError<E> {
     Session(SessionError),
     Host(E),
     Name(crate::NamedStringError),
+    InvalidLayerMask { pc: usize },
+    UnsupportedLayerMask { pc: usize, slot: u8 },
+    MissingLayerMaskTarget { pc: usize, name: Vec<u16> },
     UnsupportedLayerEffect { pc: usize, id: i16 },
     UnsupportedSceneEffect { pc: usize, id: i16 },
     UnsupportedCharacterParts { pc: usize, mode: u8, visible: u8 },
@@ -214,6 +219,64 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             },
             H::create_standard,
         )
+    }
+
+    pub fn step_layer_mask<P, E, H>(
+        &mut self,
+        scene: &mut SceneState<StandardGraphic<P>, E>,
+        mut decode: impl FnMut(&[u8]) -> Result<Vec<u16>, H>,
+        mut load: impl FnMut(&[u16], &[u16]) -> Result<P, H>,
+        limits: crate::StringLimits,
+    ) -> Result<ScriptStepOutcome, GraphicsStepError<H>> {
+        if self.pending_text.is_some()
+            || self.pending_window.is_some()
+            || self.pending_capture.is_some()
+            || self.transition.waiting
+            || self.timers.waiting.is_some()
+            || self.animations.waiting.is_some()
+            || self.pna_session.waiting.is_some()
+            || self.has_pending_shake_wait()
+        {
+            return self.step(|_| None).map_err(GraphicsStepError::Session);
+        }
+        let pc = self.control.pc;
+        let index = self
+            .control
+            .program
+            .index(pc)
+            .map_err(|error| GraphicsStepError::Session(SessionError::Control(error)))?;
+        let instruction = self.control.program.instructions[index];
+        if instruction.opcode != 0x40 {
+            return Err(GraphicsStepError::InvalidLayerMask { pc });
+        }
+        let p = LayerMaskParameters::parse(instruction.operands)
+            .map_err(|_| GraphicsStepError::InvalidLayerMask { pc })?;
+        if p.slot != 0 {
+            return Err(GraphicsStepError::UnsupportedLayerMask { pc, slot: p.slot });
+        }
+        let mut resolve = |bytes| {
+            let name = decode(bytes).map_err(GraphicsStepError::Host)?;
+            self.named_strings
+                .resolve(&name, crate::StringMode::Expanded, limits)
+                .map_err(GraphicsStepError::Name)
+        };
+        let layer = resolve(p.layer)?;
+        let resource = resolve(p.resource)?;
+        let graphic = scene.layers.get_mut(&layer).ok_or_else(|| {
+            GraphicsStepError::MissingLayerMaskTarget {
+                pc,
+                name: layer.clone(),
+            }
+        })?;
+        graphic.payload.secondary_mask =
+            Some(load(&layer, &resource).map_err(GraphicsStepError::Host)?);
+        graphic.payload.secondary_mask_offset = [0.0; 2];
+        self.control.pc = instruction.next_pc;
+        Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+            from: pc,
+            to: instruction.next_pc,
+            opcode: 0x40,
+        }))
     }
 
     pub fn step_pna_graphics<H: PnaGraphicsHost, E>(
@@ -386,6 +449,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             let layer = SceneLayer {
                 associated_name,
                 payload: StandardGraphic {
+                    secondary_mask: None,
+                    secondary_mask_offset: [0.0; 2],
                     kind,
                     pna: (kind == GraphicKind::Pna).then(crate::PnaAnimationBank::default),
                     identity: resolved.identity,
@@ -553,6 +618,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             match property {
                 0..=2 => layer.payload.vectors[usize::from(property)].copy_from_slice(&values[..3]),
                 6 => layer.payload.color = values,
+                10 => layer.payload.secondary_mask_offset = [values[0], values[1]],
                 _ => {
                     return Err(GraphicsStepError::Session(
                         SessionError::UnsupportedLayerProperty { pc: from, property },

@@ -58,7 +58,7 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
         // Android restores via script replay and does not retain decoded scenes in history.
         let scope = advhd_probe::ProbeScope {
             retain_history_checkpoints: false,
-            ..advhd_probe::ProbeScope::through_scene_shake_sequence()
+            ..advhd_probe::ProbeScope::through_layer_mask_sequence()
         };
         let end_pc = scope.extended_stop;
         let foreground = Cell::new(initially_foreground);

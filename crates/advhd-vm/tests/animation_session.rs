@@ -42,6 +42,8 @@ fn scene() -> SceneState<StandardGraphic<()>, ()> {
             SceneLayer {
                 associated_name: vec![],
                 payload: StandardGraphic {
+                    secondary_mask: None,
+                    secondary_mask_offset: [0.0; 2],
                     kind: GraphicKind::Standard,
                     pna: None,
                     identity: GraphicIdentity {
@@ -526,4 +528,64 @@ fn mode_three_wait_survives_failed_mode_two_preparation_and_explicit_batch_end()
             ..
         }
     ));
+}
+
+#[test]
+fn secondary_mask_offset_and_position_animate_in_one_named_wait() {
+    let mut bytes = register(b"effect", 10, 0, [0.0, 30.0, 0.0, 0.0], 0.5, 0.0);
+    bytes.extend(register(b"effect", 1, 0, [10.0, 20.0, 0.0, 0.0], 0.5, 0.0));
+    bytes.extend(start(b"effect", 0, 2));
+    let program = NativeProgram::decode(&bytes, 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+    let mut scene = scene();
+    for _ in 0..3 {
+        vm.step_animation(&mut scene, wide, || Ok(())).unwrap();
+    }
+
+    assert_eq!(vm.advance_animations(&mut scene, 16, 16, -1), 0);
+    assert_eq!(vm.advance_animations(&mut scene, 234, 16, -1), 0);
+    let graphic = &scene.layer(&[97]).unwrap().payload;
+    assert!((graphic.secondary_mask_offset[1] - 21.213203).abs() < 0.00001);
+    assert!((graphic.vectors[0][0] - 7.071068).abs() < 0.00001);
+    assert!(vm.has_pending_animation_wait());
+
+    assert_eq!(vm.advance_animations(&mut scene, 250, 16, -1), 1);
+    let graphic = &scene.layer(&[97]).unwrap().payload;
+    assert_eq!(graphic.secondary_mask_offset, [0.0, 30.0]);
+    assert_eq!(graphic.vectors[0], [10.0, 20.0, 0.0]);
+    assert_eq!(
+        vm.consume_animation_events(|_, _, _| Ok::<_, ()>(()))
+            .unwrap(),
+        1
+    );
+    assert!(!vm.has_pending_animation_wait());
+}
+
+#[test]
+fn negative_start_override_accumulates_whole_sequence_without_completion() {
+    let mut bytes = register(b"effect", 2, 0, [0.2, -0.1, 0.0, 0.0], 0.2, 0.0);
+    bytes.extend(start(b"effect", -1, 0));
+    bytes.extend(b"\x37*\0");
+    let program = NativeProgram::decode(&bytes, 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+    let mut scene = scene();
+    for _ in 0..2 {
+        vm.step_animation(&mut scene, wide, || -> Result<(), &'static str> {
+            panic!("nonblocking replay cannot prepare a wait")
+        })
+        .unwrap();
+    }
+    for cycle in 1..=3 {
+        for ticks in [16, 84, 100] {
+            assert_eq!(vm.advance_animations(&mut scene, ticks, 16, -1), 0);
+        }
+        let graphic = &scene.layer(&[97]).unwrap().payload;
+        assert!((graphic.vectors[2][0] - (1.0 + 0.2 * cycle as f32)).abs() < 0.00001);
+        assert!((graphic.vectors[2][1] - (1.0 - 0.1 * cycle as f32)).abs() < 0.00001);
+        assert!(graphic.animations.is_running());
+        assert!(!vm.has_pending_animation_wait());
+    }
+    vm.step_with_scene(&mut scene, |_| None).unwrap();
+    assert!(scene.layer_order().is_empty());
+    assert_eq!(vm.advance_animations(&mut scene, 200, 16, -1), 0);
 }

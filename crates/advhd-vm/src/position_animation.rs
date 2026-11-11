@@ -91,7 +91,8 @@ impl ScalarTrack {
 struct NamedPositionAnimation {
     channels: BTreeMap<usize, ScalarTrack>,
     running: bool,
-    remaining_replays: u16,
+    /// -1 repeats the whole named sequence indefinitely.
+    remaining_replays: i32,
 }
 
 /// Layer alpha, position/scale XY, and finite whole-sequence replays.
@@ -204,7 +205,7 @@ impl PositionAnimationBank {
     pub(crate) fn check_start_with_replays(
         &self,
         name: &[u16],
-        replays: u16,
+        replays: i32,
     ) -> Result<(), PositionAnimationError> {
         let animation = self
             .named
@@ -220,6 +221,14 @@ impl PositionAnimationBank {
         Ok(())
     }
     pub fn start(&mut self, name: &[u16], replays: u16) -> Result<(), PositionAnimationError> {
+        self.start_with_override(name, i32::from(replays))
+    }
+
+    pub(crate) fn start_with_override(
+        &mut self,
+        name: &[u16],
+        replays: i32,
+    ) -> Result<(), PositionAnimationError> {
         self.check_start_with_replays(name, replays)?;
         let animation = self.named.get_mut(name).unwrap();
         for track in animation.channels.values_mut() {
@@ -248,7 +257,8 @@ impl PositionAnimationBank {
             "use advance_layer for non-position channels"
         );
         let mut vectors = [*position, [0.0; 3], [0.0; 3]];
-        let completed = self.advance_layer(&mut vectors, &mut 0.0, delta, first_tick_cap);
+        let completed =
+            self.advance_layer(&mut vectors, &mut 0.0, &mut [0.0; 2], delta, first_tick_cap);
         *position = vectors[0];
         completed
     }
@@ -256,6 +266,7 @@ impl PositionAnimationBank {
         &mut self,
         vectors: &mut [[f32; 3]; 3],
         alpha: &mut f32,
+        mask_offset: &mut [f32; 2],
         delta: u32,
         first_tick_cap: u32,
     ) -> Vec<Vec<u16>> {
@@ -270,11 +281,18 @@ impl PositionAnimationBank {
             }
             let mut finished = true;
             for (&channel, track) in &mut animation.channels {
-                finished &= track.advance(values[channel], delta, first_tick_cap);
+                let value = match channel {
+                    0..=7 => &mut *values[channel],
+                    22..=23 => &mut mask_offset[channel - 22],
+                    _ => unreachable!("channel is validated at registration"),
+                };
+                finished &= track.advance(value, delta, first_tick_cap);
             }
             if finished {
                 if animation.remaining_replays != 0 {
-                    animation.remaining_replays -= 1;
+                    if animation.remaining_replays > 0 {
+                        animation.remaining_replays -= 1;
+                    }
                     for track in animation.channels.values_mut() {
                         track.next_segment = 0;
                     }
@@ -365,17 +383,17 @@ mod tests {
         )
         .unwrap();
         bank.start(&name, 0).unwrap();
-        bank.advance_layer(&mut vectors, &mut alpha, 16, 16);
-        bank.advance_layer(&mut vectors, &mut alpha, 1984, 16);
+        bank.advance_layer(&mut vectors, &mut alpha, &mut [0.0; 2], 16, 16);
+        bank.advance_layer(&mut vectors, &mut alpha, &mut [0.0; 2], 1984, 16);
         bank.register_channels(name.clone(), 0, &[-1.0], AnimationCurve::Linear, 4_000, 0)
             .unwrap();
-        bank.advance_layer(&mut vectors, &mut alpha, 16, 16);
-        bank.advance_layer(&mut vectors, &mut alpha, 984, 16);
+        bank.advance_layer(&mut vectors, &mut alpha, &mut [0.0; 2], 16, 16);
+        bank.advance_layer(&mut vectors, &mut alpha, &mut [0.0; 2], 984, 16);
         assert_eq!(vectors[0][0], -20.0);
         assert_eq!(alpha, 1.0);
         bank.start(&name, 0).unwrap();
-        bank.advance_layer(&mut vectors, &mut alpha, 16, 16);
-        bank.advance_layer(&mut vectors, &mut alpha, 1984, 16);
+        bank.advance_layer(&mut vectors, &mut alpha, &mut [0.0; 2], 16, 16);
+        bank.advance_layer(&mut vectors, &mut alpha, &mut [0.0; 2], 1984, 16);
         assert!((vectors[0][0] - -33.333_332).abs() < 0.000_01);
         assert_eq!(alpha, 0.5);
         assert!(bank.contains(&name));

@@ -211,7 +211,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             let p = AnimationParameters::parse(instruction.operands).expect("validated 47 layout");
             let curve = AnimationCurve::try_from(p.curve)
                 .map_err(|_| AnimationError::UnsupportedParameters { pc: from })?;
-            if p.group > 3 || !matches!(p.repeat, -1 | 0) {
+            if !matches!(p.group, 0..=3 | 10) || !matches!(p.repeat, -1 | 0) {
                 return Err(AnimationError::UnsupportedParameters { pc: from });
             }
             let mut values = [
@@ -253,6 +253,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     1 => (1, &values[..2]),
                     2 => (3, &values[..2]),
                     3 => (5, &rotation[..]),
+                    10 => (22, &values[..2]),
                     _ => unreachable!(),
                 };
                 let bank = &mut layer.payload.animations;
@@ -276,7 +277,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             if p.flag != 0
                 || !p.callback.is_empty()
                 || !matches!(p.wait_mode, 0 | 2 | 3)
-                || p.repeat_override < 0
+                || p.repeat_override < -1
+                || (p.repeat_override == -1 && p.wait_mode != 0)
             {
                 return Err(AnimationError::UnsupportedParameters { pc: from });
             }
@@ -291,7 +293,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 layer
                     .payload
                     .animations
-                    .check_start_with_replays(&animation, p.repeat_override as u16)
+                    .check_start_with_replays(&animation, i32::from(p.repeat_override))
                     .map_err(|error| AnimationError::Bank { pc: from, error })?;
                 if p.wait_mode != 0 {
                     prepare_wait().map_err(AnimationError::Host)?;
@@ -299,7 +301,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 layer
                     .payload
                     .animations
-                    .start(&animation, p.repeat_override as u16)
+                    .start_with_override(&animation, i32::from(p.repeat_override))
                     .map_err(|error| AnimationError::Bank { pc: from, error })?;
                 if p.wait_mode != 0 {
                     self.animations.same_batch_waits.push(AnimationKey {
@@ -355,6 +357,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         for animation in scene.camera_animations.advance_layer(
             &mut scene.camera_vectors,
             &mut 1.0,
+            &mut [0.0; 2],
             delta,
             first_tick_cap,
         ) {
@@ -370,6 +373,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             for animation in graphic.animations.advance_layer(
                 &mut graphic.vectors,
                 &mut graphic.color[3],
+                &mut graphic.secondary_mask_offset,
                 delta,
                 first_tick_cap,
             ) {

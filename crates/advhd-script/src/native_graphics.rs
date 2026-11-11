@@ -44,6 +44,36 @@ impl<'a> GraphicsLoadParameters<'a> {
     }
 }
 
+/// Native opcode 40 selects one of the layer's two mask texture slots.
+pub struct LayerMaskParameters<'a> {
+    pub layer: &'a [u8],
+    pub resource: &'a [u8],
+    pub slot: u8,
+}
+
+impl<'a> LayerMaskParameters<'a> {
+    pub fn parse(operands: &'a [u8]) -> Result<Self, GraphicsParameterError> {
+        let first = operands
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(GraphicsParameterError::MissingLayerTerminator)?;
+        let rest = &operands[first + 1..];
+        let second = rest
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(GraphicsParameterError::MissingResourceTerminator)?;
+        let tail = &rest[second + 1..];
+        let &[slot] = tail else {
+            return Err(GraphicsParameterError::InvalidTrailingLength { actual: tail.len() });
+        };
+        Ok(Self {
+            layer: &operands[..first],
+            resource: &rest[..second],
+            slot,
+        })
+    }
+}
+
 /// Observed caller branches after 0x4960D0, not a renderer implementation.
 /// Zero reports failure; negative reuse leaves events alone; positive creation
 /// calls exact-name event cancellation before proceeding.

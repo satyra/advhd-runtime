@@ -77,6 +77,8 @@ fn scene(enabled: bool) -> SceneState<StandardGraphic<Vec<i16>>, ()> {
             SceneLayer {
                 associated_name: vec![],
                 payload: StandardGraphic {
+                    secondary_mask: None,
+                    secondary_mask_offset: [0.0; 2],
                     kind: GraphicKind::Pna,
                     pna: Some(bank),
                     identity: GraphicIdentity {
