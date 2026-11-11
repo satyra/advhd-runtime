@@ -2,6 +2,27 @@ use crate::message_window::{MessageWindowRequest, PendingWindow};
 use crate::scene_capture::{PendingCapture, SceneCaptureRequest};
 use crate::{NativeControlVm, NativeProgram, StepOutcome, VmError};
 
+#[derive(Clone, Copy, Default)]
+struct ShortcutState {
+    gestures_disabled: bool,
+    data_disabled: bool,
+    disable_data_backup: bool,
+}
+
+impl ShortcutState {
+    fn apply_disable_sc(&mut self, disabled: bool) {
+        self.gestures_disabled = disabled;
+        if disabled && !self.data_disabled {
+            self.data_disabled = true;
+            self.disable_data_backup = true;
+        } else if !disabled && self.disable_data_backup {
+            // The Lua closure calls SetGameState(10), which toggles the
+            // native data flag. Its Lua backup value is retained.
+            self.data_disabled = !self.data_disabled;
+        }
+    }
+}
+
 /// Immutable-program call subset. The host owns name resolution and script versions.
 /// Clone captures all VM-owned mutable state independently. Programs remain
 /// shared immutable references. This is an in-memory VM checkpoint only:
@@ -22,6 +43,7 @@ pub struct NativeScriptVm<'program, 'bytes> {
     pub(crate) control: NativeControlVm<'program, 'bytes>,
     pub(crate) frames: Vec<(&'program NativeProgram<'bytes>, usize)>,
     max_depth: usize,
+    shortcuts: ShortcutState,
     pub(crate) parallel: Option<crate::parallel::ParallelExecution<'program, 'bytes>>,
     pub(crate) pending_window: Option<PendingWindow>,
     pub(crate) next_window_id: u64,
@@ -45,6 +67,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             control,
             frames: Vec::new(),
             max_depth,
+            shortcuts: ShortcutState::default(),
             parallel: None,
             pending_window: None,
             next_window_id: 0,
@@ -68,7 +91,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     }
 
     /// Executes the verified GetMsgSkip callback using the host's current
-    /// message-skip state. Other Lua callbacks remain unsupported.
+    /// message-skip state and dispatches the verified DisableSC subset.
     pub fn step_with_message_skip(
         &mut self,
         mut resolve: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
@@ -118,18 +141,22 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                         .flag_index(&[*lo, *hi])
                         .map_err(SessionError::Control)?;
                     self.control.flags[index] = skip;
-                    self.control.pc = instruction.next_pc;
-                    Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
-                        from: pc,
-                        to: instruction.next_pc,
-                        opcode: 0x1c,
-                    }))
+                } else if let Some([value @ (0 | 1), 0, 1]) =
+                    instruction.operands.strip_prefix(b"DisableSC\0\0")
+                {
+                    self.shortcuts.apply_disable_sc(*value == 1);
                 } else {
-                    Err(SessionError::Control(VmError::UnsupportedOpcode {
+                    return Err(SessionError::Control(VmError::UnsupportedOpcode {
                         pc,
                         opcode: 0x1c,
-                    }))
+                    }));
                 }
+                self.control.pc = instruction.next_pc;
+                Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+                    from: pc,
+                    to: instruction.next_pc,
+                    opcode: 0x1c,
+                }))
             }
             0x64 => self
                 .begin_scene_capture(instruction.operands[0], instruction.next_pc)
@@ -289,7 +316,7 @@ impl std::error::Error for SessionError {
 }
 
 #[cfg(test)]
-mod message_skip_tests {
+mod lua_callback_tests {
     use super::*;
 
     #[test]
@@ -307,5 +334,19 @@ mod message_skip_tests {
             vm.step(|_| None).unwrap();
             assert_eq!(vm.control().pc(), if skip { 32 } else { 33 });
         }
+    }
+
+    #[test]
+    fn disable_sc_preserves_native_gesture_and_data_toggle_state() {
+        let bytes =
+            b"\x1cDisableSC\0\0\x01\0\x01\x1cDisableSC\0\0\x01\0\x01\x1cDisableSC\0\0\0\0\x01\xff";
+        let program = NativeProgram::decode(bytes, 8).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        for (gesture, data) in [(true, true), (true, true), (false, false)] {
+            vm.step(|_| None).unwrap();
+            assert_eq!(vm.shortcuts.gestures_disabled, gesture);
+            assert_eq!(vm.shortcuts.data_disabled, data);
+        }
+        assert!(vm.shortcuts.disable_data_backup);
     }
 }
