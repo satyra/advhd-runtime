@@ -480,6 +480,10 @@ pub enum SceneUpdate<'a> {
     },
     ClearDialogue,
     ClearTextHistory,
+    TitleMenu {
+        completed_anna: bool,
+        frame: Frame,
+    },
     Tick(u32),
 }
 
@@ -1625,6 +1629,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         }
     }
     let mut delivered_input = None;
+    let mut prepared_title = None;
     let mut queued_input = None;
     let mut executed = vec![];
     let mut noise_effects = noise::NamedEffects::default();
@@ -3070,13 +3075,44 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             },
         );
         match outcome {
-            Ok(ScriptStepOutcome::MessageWindowRequested(request)) => {
-                assert_eq!(request.raw, [0, 0]);
-                assert_eq!(
-                    vm.message_window_applied(request.id, true).unwrap(),
-                    MessageWindowProgress::WaitingForEffect
+            Ok(ScriptStepOutcome::TitlePreloadRequested) => {
+                prepared_title = Some(
+                    opening_title_background(opening_path.parent().unwrap())
+                        .unwrap_or_else(|error| panic!("title artwork at {location:?}: {error}")),
                 );
-                vm.message_window_effect_changed(request.id, false).unwrap();
+                executed.push(0x00);
+            }
+            Ok(ScriptStepOutcome::TitleMessageWindowReset) => {
+                if !update(SceneUpdate::ClearDialogue) {
+                    return false;
+                }
+                executed.push(0x1d);
+            }
+            Ok(ScriptStepOutcome::TitleMenuRequested) => {
+                return update(SceneUpdate::TitleMenu {
+                    completed_anna: vm.control().flags()[1008],
+                    frame: prepared_title
+                        .take()
+                        .expect("TITLE prepared the title artwork"),
+                });
+            }
+            Ok(ScriptStepOutcome::MessageWindowRequested(request)) => {
+                match request.raw {
+                    [0, 0] => {
+                        assert_eq!(
+                            vm.message_window_applied(request.id, true).unwrap(),
+                            MessageWindowProgress::WaitingForEffect
+                        );
+                        vm.message_window_effect_changed(request.id, false).unwrap();
+                    }
+                    [0xff, 1] if location.origin == Some("TITLE") => {
+                        vm.message_window_applied(request.id, false).unwrap();
+                        if !update(SceneUpdate::ClearDialogue) {
+                            return false;
+                        }
+                    }
+                    _ => panic!("unverified message window at {location:?}: {request:?}"),
+                }
                 executed.push(0x16);
             }
             Ok(ScriptStepOutcome::SceneCaptureRequested(request)) => {

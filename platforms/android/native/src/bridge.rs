@@ -82,7 +82,7 @@ fn start(
         let has_movie = Path::new(&root).join("OP.cmv").is_file();
         let scope = advhd_probe::ProbeScope {
             retain_history_checkpoints: false,
-            transferred_text_limit: has_movie.then_some(6183),
+            transferred_text_limit: has_movie.then_some(8344),
             extended_stop: if has_movie { 0x35b36 } else { 0x359d1 },
             ..advhd_probe::ProbeScope::through_composited_transitions()
         };
@@ -379,6 +379,12 @@ fn start(
                         advhd_probe::SceneUpdate::ClearTextHistory => {
                             events.send(("I".into(), None)).is_ok()
                         }
+                        advhd_probe::SceneUpdate::TitleMenu {
+                            completed_anna,
+                            frame,
+                        } => events
+                            .send((format!("R\t{completed_anna}"), Some(frame)))
+                            .is_ok(),
                         advhd_probe::SceneUpdate::Tick(delta) => {
                             wait_scene_tick(&input, &foreground, &deferred_advance, delta)
                         }

@@ -87,12 +87,6 @@ impl NativeScriptVm<'_, '_> {
         } else {
             decoded
         };
-        if pattern
-            .iter()
-            .any(|&c| c > 127 || b".\\^$*+?()[]{}|".contains(&(c as u8)))
-        {
-            return Err(AudioStopError::UnsupportedPattern { pc });
-        }
         if !p.seconds.is_finite() || (i.opcode == 0x1f && p.seconds < 0.0) {
             return Err(AudioStopError::UnsupportedTime {
                 pc,
@@ -113,9 +107,25 @@ impl NativeScriptVm<'_, '_> {
         } else {
             AudioStop::Immediate
         };
+        // 4EBC10 has a separate match-all path for exactly "*". Both
+        // 1F and 29 use it for immediate stops. Other regexes stay explicit.
+        let pattern = if matches!(i.opcode, 0x1f | 0x29)
+            && request == AudioStop::Immediate
+            && pattern == [u16::from(b'*')]
+        {
+            &[]
+        } else {
+            if pattern
+                .iter()
+                .any(|&c| c > 127 || b".\\^$*+?()[]{}|".contains(&(c as u8)))
+            {
+                return Err(AudioStopError::UnsupportedPattern { pc });
+            }
+            pattern.as_slice()
+        };
         match (i.opcode, request) {
-            (0x1f, AudioStop::Fade { ticks }) => host.fade_exact_slot(&pattern, ticks),
-            _ => host.stop_literal_matches(&pattern, request),
+            (0x1f, AudioStop::Fade { ticks }) => host.fade_exact_slot(pattern, ticks),
+            _ => host.stop_literal_matches(pattern, request),
         }
         .map_err(AudioStopError::Host)?;
         self.control.pc = i.next_pc;
@@ -170,6 +180,21 @@ mod voice_key_tests {
         StringLimits {
             max_expansions: 4,
             max_units: 64,
+        }
+    }
+
+    #[test]
+    fn immediate_star_stops_every_named_slot() {
+        for opcode in [0x1f, 0x29] {
+            let bytes = [opcode, b'*', 0, 0, 0, 0, 0];
+            let program = NativeProgram::decode(&bytes, 1).unwrap();
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+            let mut host = host();
+            let previous = host.active.clone();
+            vm.step_audio_stop(&mut host, limits()).unwrap();
+            assert_eq!(vm.control().pc(), bytes.len());
+            assert_eq!(host.stopped, previous);
+            assert!(host.active.is_empty());
         }
     }
 

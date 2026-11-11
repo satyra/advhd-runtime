@@ -141,6 +141,22 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             return Ok(ScriptStepOutcome::Control(StepOutcome::AtEndOfBody));
         };
         match instruction.opcode {
+            0x00 if self.control.program.origin.as_deref() == Some("TITLE") => {
+                self.control.pc = instruction.next_pc;
+                Ok(ScriptStepOutcome::TitlePreloadRequested)
+            }
+            0x1d if self.control.program.origin.as_deref() == Some("TITLE")
+                && instruction.operands == [0xff, 0xff] =>
+            {
+                self.control.pc = instruction.next_pc;
+                Ok(ScriptStepOutcome::TitleMessageWindowReset)
+            }
+            0x1a if self.control.program.origin.as_deref() == Some("MAINMENU")
+                && instruction.operands == b"openTitle\0" =>
+            {
+                self.control.pc = instruction.next_pc;
+                Ok(ScriptStepOutcome::TitleMenuRequested)
+            }
             0x1c => {
                 if let (Some(skip), Some([lo, hi, 1])) = (
                     message_skip,
@@ -250,6 +266,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptStepOutcome {
+    TitlePreloadRequested,
+    TitleMessageWindowReset,
+    TitleMenuRequested,
     TextDispatched(crate::TextWait),
     TextArchived,
     EmptyTextPageCompleted,
@@ -360,6 +379,40 @@ impl std::error::Error for SessionError {
 #[cfg(test)]
 mod lua_callback_tests {
     use super::*;
+
+    #[test]
+    fn title_callbacks_are_limited_to_the_verified_root_and_arguments() {
+        let title = NativeProgram::decode(&[0, 0x1d, 0xff, 0xff], 4)
+            .unwrap()
+            .with_origin("TITLE".into());
+        let menu = NativeProgram::decode(b"\x1aopenTitle\0", 4)
+            .unwrap()
+            .with_origin("MAINMENU".into());
+        let unrelated = NativeProgram::decode(b"\x1aopenTitle\0", 4).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&title, vec![], 0).unwrap(), 2);
+        assert_eq!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::TitlePreloadRequested
+        );
+        assert_eq!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::TitleMessageWindowReset
+        );
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&menu, vec![], 0).unwrap(), 2);
+        assert_eq!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::TitleMenuRequested
+        );
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&unrelated, vec![], 0).unwrap(), 2);
+        assert!(matches!(
+            vm.step(|_| None),
+            Err(SessionError::Control(VmError::UnsupportedOpcode {
+                opcode: 0x1a,
+                ..
+            }))
+        ));
+        assert_eq!(vm.control().pc(), 0);
+    }
 
     #[test]
     fn verified_callback_writes_the_flag_consumed_by_the_following_branch() {

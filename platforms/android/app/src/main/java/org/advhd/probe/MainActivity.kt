@@ -76,6 +76,7 @@ class MainActivity : Activity() {
     private var currentSpeaker = ""
     private val restoredSounds = mutableMapOf<String, String>()
     private val saves by lazy { getSharedPreferences("opening_checkpoint_v1", MODE_PRIVATE) }
+    private fun annaCompletionKey() = "anna_completed:${sampleIdentity(0, "ANNA_1_11")}"
 
     private fun sampleIdentity(pc: Int, script: String = "CO_01", missingRouteArchive: Boolean = false): String =
         (listOf("AdvHD.cmv", "Chip1.arc", "Chip2.arc", "Chip3.arc", "Chip4.arc",
@@ -664,6 +665,17 @@ class MainActivity : Activity() {
                                 }
                             )
                         }
+                        "R" -> {
+                            val returnedTitle = nativeBitmap(nativeTakeFrame())
+                            val annaCompleted = event.substringAfter('\t').toBooleanStrict()
+                            if (annaCompleted) saves.edit().putBoolean(annaCompletionKey(), true).apply()
+                            clearOpening()
+                            titleBackground = returnedTitle
+                            showTitle()
+                            status.text = if (annaCompleted) "安娜线已通关" else "AdvHD · 开场"
+                            loadButton.isEnabled = true
+                            return
+                        }
                         "D", "E" -> {
                             if (event.startsWith("E")) releaseAudio()
                             status.text = event.substringAfter('\t')
@@ -876,6 +888,7 @@ class MainActivity : Activity() {
             try {
                 titleBackground = nativeBitmap(nativeSystemArtwork(gameRoot.absolutePath, title = true))
                 showTitle()
+                if (saves.getBoolean(annaCompletionKey(), false)) status.text = "安娜线已通关"
             } catch (e: IllegalStateException) {
                 status.text = "原版标题画面加载失败：${e.message}"
             }
