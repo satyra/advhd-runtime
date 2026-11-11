@@ -10,6 +10,7 @@ import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.TypedValue
 import android.graphics.Color
 import android.graphics.Bitmap
 import android.widget.ImageView
@@ -21,6 +22,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import java.io.File
 import java.io.FileInputStream
+import kotlin.math.roundToInt
 
 /** Development still-frame/text adapter, not the production scene renderer.
  * Rust owns decoding, VM state, history and the input wait. Android lays out
@@ -35,12 +37,17 @@ class MainActivity : Activity() {
     private external fun nativeAdvance(id: Long)
     private external fun nativeStop()
     private external fun nativeSystemSound(root: String, cue: String): String
+    private external fun nativeSystemArtwork(root: String, title: Boolean): IntArray
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var status: TextView
     private lateinit var subtitle: TextView
     private lateinit var speaker: TextView
     private lateinit var background: ImageView
+    private var titleBackground: Bitmap? = null
     private lateinit var transitionOverlay: ImageView
+    private lateinit var messageBackground: ImageView
+    private var originalMessageBackground = false
+    private var messageScale = 1f
     private var capturedFrame: Bitmap? = null
     private var crossfade: ValueAnimator? = null
     private lateinit var saveButton: Button
@@ -113,8 +120,24 @@ class MainActivity : Activity() {
     }
 
     private fun applyDialogueSettings() {
-        subtitle.textSize = settings.getInt("text_size", 24).toFloat()
-        subtitle.setBackgroundColor(Color.argb(settings.getInt("dialogue_alpha", 190), 22, 26, 35))
+        val size = settings.getInt("text_size", 24).toFloat()
+        if (originalMessageBackground) {
+            subtitle.setTextSize(TypedValue.COMPLEX_UNIT_PX, size * messageScale)
+            subtitle.setShadowLayer(2 * messageScale, 0f, 0f, Color.BLACK)
+        } else {
+            subtitle.textSize = size
+        }
+        val alpha = settings.getInt("dialogue_alpha", 190)
+        subtitle.setBackgroundColor(if (originalMessageBackground) Color.TRANSPARENT else Color.argb(alpha, 22, 26, 35))
+        if (originalMessageBackground) messageBackground.alpha = alpha / 255f
+    }
+
+    private fun showMessageBackground(visible: Boolean) {
+        messageBackground.visibility = if (originalMessageBackground && visible) {
+            android.view.View.VISIBLE
+        } else {
+            android.view.View.INVISIBLE
+        }
     }
 
     private fun noteDisplayedPage(pc: Int) {
@@ -217,12 +240,14 @@ class MainActivity : Activity() {
         capturedFrame = null
         subtitle.text = ""
         subtitle.visibility = android.view.View.VISIBLE
+        showMessageBackground(false)
         speaker.text = ""
         speaker.visibility = android.view.View.GONE
     }
 
     private fun startOpening(target: Int? = null) {
         clearOpening()
+        background.contentDescription = "Rust 虚拟机当前场景"
         restorePc = target
         seenIdentity = sampleIdentity(9435)
         seenPages = if (settings.getString("seen_identity", "") == seenIdentity) {
@@ -406,6 +431,12 @@ class MainActivity : Activity() {
                         "F" -> stopAudio(event)
                         "H" -> dialogueHistory.add(event.substringAfter('\t'))
                         "C" -> capturedFrame = nativeBitmap(nativeTakeFrame())
+                        "M" -> {
+                            val pc = event.substringAfter('\t')
+                            val pixels = applyNativeFrame()
+                            android.util.Log.d("AdvHDFrame", "motion pc=$pc pixels=$pixels")
+                            status.text = "演出 · PC $pc"
+                        }
                         "V" -> {
                             val fields = event.split('\t')
                             clearCrossfade()
@@ -414,6 +445,7 @@ class MainActivity : Activity() {
                             if (duration != 0L) startCrossfade(duration, fields[3].toLong())
                             subtitle.text = ""
                             subtitle.visibility = android.view.View.INVISIBLE
+                            showMessageBackground(false)
                             speaker.visibility = android.view.View.GONE
                             status.text = "演出 · PC ${fields[1]}"
                         }
@@ -440,6 +472,7 @@ class MainActivity : Activity() {
                             android.util.Log.d("AdvHDFrame", "pc=$pc pixels=$pixelHash")
                             subtitle.text = fields[4]
                             subtitle.visibility = if (dialogueHidden) android.view.View.INVISIBLE else android.view.View.VISIBLE
+                            showMessageBackground(!dialogueHidden)
                             speaker.visibility = if (dialogueHidden || speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
                             waitId = if (fields[3].toBooleanStrict()) fields[1].toLong() else null
                             status.text = "真实脚本 · PC ${fields[2]} · " +
@@ -541,17 +574,20 @@ class MainActivity : Activity() {
                         "隐藏对话" -> {
                             dialogueHidden = true
                             subtitle.visibility = android.view.View.INVISIBLE
+                            showMessageBackground(false)
                             speaker.visibility = android.view.View.INVISIBLE
                         }
                         "显示对话" -> {
                             dialogueHidden = false
                             subtitle.visibility = android.view.View.VISIBLE
+                            showMessageBackground(true)
                             speaker.visibility = if (speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
                         }
                         "返回开始画面" -> AlertDialog.Builder(this@MainActivity)
                             .setMessage("返回开始画面？")
                             .setPositiveButton("返回") { _, _ ->
                                 clearOpening()
+                                showTitle()
                                 status.text = "AdvHD · 开场"
                             }
                             .setNegativeButton("取消", null).show()
@@ -583,7 +619,6 @@ class MainActivity : Activity() {
             }
             isClickable = false
         }
-        applyDialogueSettings()
         start.setOnClickListener {
             try {
                 startOpening()
@@ -616,10 +651,60 @@ class MainActivity : Activity() {
             importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         scene.addView(transitionOverlay, FrameLayout.LayoutParams(-1, -1))
+        messageBackground = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            visibility = android.view.View.INVISIBLE
+            contentDescription = "原版对话框背景"
+        }
+        scene.addView(messageBackground, FrameLayout.LayoutParams(-1, -1))
         scene.addView(subtitle, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        if (File(gameRoot, "SysGraphic.arc").isFile) {
+            try {
+                messageBackground.setImageBitmap(nativeBitmap(nativeSystemArtwork(gameRoot.absolutePath, title = false)))
+                originalMessageBackground = true
+                scene.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+                    val width = r - l
+                    val height = b - t
+                    if (width != oldR - oldL || height != oldB - oldT) {
+                        val scale = minOf(width / 1280f, height / 720f)
+                        messageScale = scale
+                        val left = (width - 1280 * scale) / 2f
+                        val top = (height - 720 * scale) / 2f
+                        subtitle.layoutParams = FrameLayout.LayoutParams(
+                            (810 * scale).roundToInt(), (140 * scale).roundToInt(),
+                            Gravity.TOP or Gravity.LEFT
+                        ).apply {
+                            leftMargin = (left + 195 * scale).roundToInt()
+                            topMargin = (top + 570 * scale).roundToInt()
+                        }
+                        subtitle.setPadding((100 * scale).roundToInt(), (5 * scale).roundToInt(),
+                            (20 * scale).roundToInt(), (5 * scale).roundToInt())
+                        applyDialogueSettings()
+                    }
+                }
+                subtitle.gravity = Gravity.TOP
+                subtitle.includeFontPadding = false
+            } catch (e: IllegalStateException) {
+                status.text = "原版对话框加载失败：${e.message}"
+            }
+            try {
+                titleBackground = nativeBitmap(nativeSystemArtwork(gameRoot.absolutePath, title = true))
+                showTitle()
+            } catch (e: IllegalStateException) {
+                status.text = "原版标题画面加载失败：${e.message}"
+            }
+        }
+        applyDialogueSettings()
         layout.addView(scene, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(layout)
     }
+
+    private fun showTitle() {
+        val title = titleBackground ?: return
+        background.setImageBitmap(title)
+        background.contentDescription = "原版标题画面"
+    }
+
     override fun onResume() {
         super.onResume()
         foreground = true

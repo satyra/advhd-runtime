@@ -57,6 +57,13 @@ pub struct ProbeScope {
     pub extended_stop: usize,
 }
 impl ProbeScope {
+    pub fn through_memory_scene() -> Self {
+        Self {
+            extended_stop: 26200,
+            ..Self::through_white_flash()
+        }
+    }
+
     pub fn through_white_flash() -> Self {
         Self {
             extended_stop: 23883,
@@ -259,6 +266,78 @@ pub fn opening_system_sound(root: &Path, cue: &str) -> Result<AudioPlayback, Str
     })
 }
 
+/// Original default, non-novel message background for the sample's UI type.
+/// LegacyGame creates Msg01 from SYS_MSW and selects MswLay.back1 (record 95).
+pub fn opening_message_background(root: &Path) -> Result<Frame, String> {
+    let (bytes, _) = read_streamed_resource(&root.join("SysGraphic.arc"), "SYS_MSW.pna")
+        .map_err(|error| error.to_string())?;
+    let pna = advhd_image::Pna::parse(&bytes).map_err(|error| format!("{error:?}"))?;
+    let (width, panel_height) = pna.canvas_size();
+    let part = pna.records().get(95).ok_or("SYS_MSW background missing")?;
+    if (width, panel_height) != (1280, 196)
+        || (part.x(), part.y(), part.width(), part.height()) != (0, 0, width, panel_height)
+        || part.raw_record()[..4] != [0; 4]
+    {
+        return Err("Unsupported SYS_MSW background layout".into());
+    }
+    let panel = advhd_image::decode_png_rgba8(part.payload(), Default::default())
+        .map_err(|error| format!("{error:?}"))?;
+    if (panel.width(), panel.height()) != (width, panel_height) {
+        return Err("SYS_MSW background PNG size mismatch".into());
+    }
+    let height = 720;
+    let mut argb = vec![0; (width * (height - panel_height)) as usize];
+    argb.extend(
+        panel
+            .rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[r, g, b, a]| i32::from_be_bytes([a, r, g, b])),
+    );
+    Ok(Frame {
+        width,
+        height,
+        argb,
+    })
+}
+
+/// Non-trial title artwork selected by LegacyGame.TitleMenuInit.
+pub fn opening_title_background(root: &Path) -> Result<Frame, String> {
+    let (bytes, _) = read_streamed_resource(&root.join("SysGraphic.arc"), "SYS_Title.pna")
+        .map_err(|error| error.to_string())?;
+    let pna = advhd_image::Pna::parse(&bytes).map_err(|error| format!("{error:?}"))?;
+    let (width, height) = pna.canvas_size();
+    if (width, height) != (1280, 720) {
+        return Err("Unsupported SYS_Title canvas".into());
+    }
+    let mut frame = Frame::black(width, height);
+    for index in [87, 45, 0] {
+        let part = pna.records().get(index).ok_or("SYS_Title layer missing")?;
+        let record = part.raw_record();
+        if record[..4] != [0; 4]
+            || record[24..28] != [0; 4]
+            || record[28..36] != 1.0f64.to_le_bytes()
+        {
+            return Err(format!("Unsupported SYS_Title layer {index}"));
+        }
+        let image = advhd_image::decode_png_rgba8(part.payload(), Default::default())
+            .map_err(|error| format!("{error:?}"))?;
+        if (image.width(), image.height()) != (part.width(), part.height()) {
+            return Err(format!("SYS_Title layer {index} PNG size mismatch"));
+        }
+        frame.standard(
+            [part.width(), part.height()],
+            image.rgba(),
+            [part.x() as f32, part.y() as f32],
+            [1.0; 2],
+            [1.0; 4],
+            &[],
+        );
+    }
+    Ok(frame)
+}
+
 #[derive(Clone)]
 pub enum AudioEvent {
     Play(AudioPlayback),
@@ -285,6 +364,10 @@ pub enum SceneUpdate<'a> {
     Picture {
         pc: usize,
         fade: Option<SceneFade>,
+        render: &'a dyn Fn() -> Frame,
+    },
+    Motion {
+        pc: usize,
         render: &'a dyn Fn() -> Frame,
     },
     Tick(u32),
@@ -1206,7 +1289,8 @@ pub fn run_opening_scene_probe_with_updates(
     let mut parallel_boundary = false;
     let mut parallel_clock_started = false;
     let mut pacing_scene = false;
-    for _ in 0..2000 {
+    // Includes host scheduling passes as well as WS2 dispatches.
+    for _ in 0..4000 {
         if parallel_boundary {
             vm.observe_parallel_batch().unwrap();
             if parallel_clock_started {
@@ -1635,11 +1719,22 @@ pub fn run_opening_scene_probe_with_updates(
                     0
                 );
                 let mut completed = false;
-                for _ in 0..1000 {
+                for tick in 0..1000 {
                     if pacing_scene && !update(SceneUpdate::Tick(16)) {
                         return false;
                     }
                     let count = vm.advance_animations(&mut scene, 16, 16, -1);
+                    if pacing_scene && (tick % 4 == 3 || count != 0) {
+                        let render = || {
+                            render_scene(&scene, &noise_effects, host.face.as_deref(), location.pc)
+                        };
+                        if !update(SceneUpdate::Motion {
+                            pc: location.pc,
+                            render: &render,
+                        }) {
+                            return false;
+                        }
+                    }
                     if vm.advance_transition(16).completion_event {
                         assert!(vm.consume_transition_completion(&mut host, true));
                     }
@@ -1925,6 +2020,11 @@ pub fn run_opening_scene_probe_with_updates(
             ))) => break,
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
+    }
+    if extended_stop == 26200 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert_eq!(text_state.history.records().len(), 91);
+        return true;
     }
     if extended_stop == 23883 {
         assert_eq!(vm.location().pc, extended_stop);

@@ -54,7 +54,7 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
     std::thread::spawn(move || {
         // Assertions belong to the shared regression probe. Catch only at this
         // development worker boundary, and expose failures to the UI explicitly.
-        let scope = advhd_probe::ProbeScope::through_tilted_character();
+        let scope = advhd_probe::ProbeScope::through_memory_scene();
         let end_pc = scope.extended_stop;
         let foreground = Cell::new(initially_foreground);
         let replaying = Cell::new(restore_to > 0);
@@ -114,6 +114,9 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
                             events
                                 .send((format!("V\t{pc}\t{duration}\t{delay}"), Some(render())))
                                 .is_ok()
+                        }
+                        advhd_probe::SceneUpdate::Motion { pc, render } => {
+                            events.send((format!("M\t{pc}"), Some(render()))).is_ok()
                         }
                         advhd_probe::SceneUpdate::Tick(delta) => {
                             wait_scene_tick(&input, &foreground, delta)
@@ -275,7 +278,42 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativePoll(
     }
 }
 /// Consume the frame paired with the most recent visual or text event. Header: width,
-/// height; remaining integers are opaque ARGB. No commercial resources in APK.
+/// height; remaining integers are ARGB. No commercial resources in APK.
+fn frame_array(env: &mut JNIEnv, frame: advhd_probe::Frame) -> Result<jintArray, String> {
+    let len = i32::try_from(frame.argb.len() + 2).map_err(|e| e.to_string())?;
+    let array = env.new_int_array(len).map_err(|e| e.to_string())?;
+    env.set_int_array_region(&array, 0, &[frame.width as i32, frame.height as i32])
+        .map_err(|e| e.to_string())?;
+    env.set_int_array_region(&array, 2, &frame.argb)
+        .map_err(|e| e.to_string())?;
+    Ok(array.into_raw())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeSystemArtwork(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    title: jboolean,
+) -> jintArray {
+    let result = (|| {
+        let root: String = env.get_string(&root).map_err(|e| e.to_string())?.into();
+        let frame = if title == 0 {
+            advhd_probe::opening_message_background(Path::new(&root))
+        } else {
+            advhd_probe::opening_title_background(Path::new(&root))
+        }?;
+        frame_array(&mut env, frame)
+    })();
+    match result {
+        Ok(array) => array,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeTakeFrame(
     mut env: JNIEnv,
@@ -290,13 +328,7 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeTakeFrame(
             .frame
             .take()
             .ok_or("No frame for event")?;
-        let len = i32::try_from(frame.argb.len() + 2).map_err(|e| e.to_string())?;
-        let array = env.new_int_array(len).map_err(|e| e.to_string())?;
-        env.set_int_array_region(&array, 0, &[frame.width as i32, frame.height as i32])
-            .map_err(|e| e.to_string())?;
-        env.set_int_array_region(&array, 2, &frame.argb)
-            .map_err(|e| e.to_string())?;
-        Ok(array.into_raw())
+        frame_array(&mut env, frame)
     })();
     match result {
         Ok(array) => array,

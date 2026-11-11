@@ -4,7 +4,7 @@
 pub struct Frame {
     pub width: u32,
     pub height: u32,
-    /// Opaque 0xAARRGGBB pixels in top-to-bottom order.
+    /// Straight-alpha 0xAARRGGBB pixels in top-to-bottom order.
     pub argb: Vec<i32>,
 }
 

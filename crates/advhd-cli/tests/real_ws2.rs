@@ -1382,16 +1382,33 @@ fn real_opening_continues_through_face_scene() {
 #[ignore = "requires legally supplied original archives including Chip5.arc and Voice.arc"]
 fn real_opening_continues_through_tilted_character() {
     let mut pages = Vec::new();
-    assert!(advhd_probe::run_opening_probe(
+    let mut previous_motion = None;
+    let mut changed_motion = false;
+    assert!(advhd_probe::run_opening_scene_probe_with_updates(
         &advhd_probe::OpeningFiles::from_env(),
         advhd_probe::ProbeScope::through_tilted_character(),
-        |_, wait, can_continue| {
+        |_, wait, can_continue, _| {
             pages.push(wait.next_pc);
             can_continue
+        },
+        |_| {},
+        |update| {
+            if let advhd_probe::SceneUpdate::Motion { pc: 22501, render } = update {
+                let frame = render().argb;
+                changed_motion |= previous_motion
+                    .as_ref()
+                    .is_some_and(|previous| previous != &frame);
+                previous_motion = Some(frame);
+            }
+            true
         },
     ));
     assert_eq!(pages.len(), 81);
     assert_eq!(pages.last(), Some(&23146));
+    assert!(
+        changed_motion,
+        "the original blocking animation did not move"
+    );
 }
 
 #[test]
@@ -1440,4 +1457,37 @@ fn real_opening_continues_through_white_flash() {
         },
     ));
     assert_eq!(&pages[80..], &[23146, 23648, 23883]);
+}
+
+#[test]
+#[ignore = "requires legally supplied original archives"]
+fn real_opening_continues_through_memory_scene() {
+    let mut pages = Vec::new();
+    assert!(advhd_probe::run_opening_probe(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::through_memory_scene(),
+        |_, wait, can_continue| {
+            pages.push(wait.next_pc);
+            can_continue
+        },
+    ));
+    assert_eq!(
+        &pages[82..],
+        &[23883, 24302, 24923, 25014, 25095, 25130, 25945, 26200]
+    );
+}
+
+#[test]
+#[ignore = "requires legally supplied SysGraphic.arc"]
+fn real_opening_loads_original_system_artwork() {
+    let files = advhd_probe::OpeningFiles::from_env();
+    let root = files.opening.parent().unwrap();
+    let frame = advhd_probe::opening_message_background(root).unwrap();
+    assert_eq!((frame.width, frame.height), (1280, 720));
+    assert!(frame.argb[..1280 * 524].iter().all(|&pixel| pixel == 0));
+    assert!(frame.argb[1280 * 524..].iter().any(|&pixel| pixel != 0));
+    let title = advhd_probe::opening_title_background(root).unwrap();
+    assert_eq!((title.width, title.height), (1280, 720));
+    assert!(title.argb.iter().all(|&pixel| (pixel as u32 >> 24) == 255));
+    assert!(title.argb.iter().any(|&pixel| pixel as u32 != 0xff000000));
 }
