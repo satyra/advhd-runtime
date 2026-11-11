@@ -46,6 +46,9 @@ impl TransitionClock {
     pub fn delay_elapsed(&self) -> u32 {
         self.delay_elapsed
     }
+    pub(crate) fn progress(&self) -> f32 {
+        (f64::from(self.elapsed) / f64::from(self.duration)) as f32
+    }
 
     pub fn advance(&mut self, mut delta: u32) -> TransitionClockPhase {
         if self.phase == TransitionClockPhase::Finished {

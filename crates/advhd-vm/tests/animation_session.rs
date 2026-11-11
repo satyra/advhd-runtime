@@ -199,7 +199,7 @@ fn unsupported_wait_mode_and_group_stop_before_start_or_registration() {
     assert_eq!(vm.advance_animations(&mut scene, 1000, 1000, -1), 0);
     assert_eq!(scene.layer(&[97]).unwrap().payload.vectors[0], [0.0; 3]);
     let mut bytes = body(0, 0.0, 0);
-    bytes[1 + b"a\0effect\0".len()] = 3;
+    bytes[1 + b"a\0effect\0".len()] = 4;
     let p = NativeProgram::decode(&bytes, 10).unwrap();
     let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
     assert!(matches!(
@@ -207,6 +207,32 @@ fn unsupported_wait_mode_and_group_stop_before_start_or_registration() {
         Err(AnimationError::UnsupportedParameters { pc: 0 })
     ));
     assert_eq!(vm.control().pc(), 0);
+}
+
+#[test]
+fn rotation_track_updates_the_native_xyz_axes_and_emits_completion() {
+    let mut bytes = register(b"effect", 3, 0, [1.0, 2.0, 12.0, 0.0], 0.36, 0.0);
+    bytes.extend(start(b"effect", 0, 0));
+    let program = NativeProgram::decode(&bytes, 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+    let mut scene = scene();
+    for _ in 0..2 {
+        vm.step_animation(&mut scene, wide, || Ok(())).unwrap();
+    }
+    assert_eq!(vm.advance_animations(&mut scene, 16, 16, -1), 0);
+    assert_eq!(vm.advance_animations(&mut scene, 164, 16, -1), 0);
+    let half = scene.layer(&[97]).unwrap().payload.vectors[1];
+    for (actual, expected) in half
+        .into_iter()
+        .zip([1.0, 2.0, 12.0].map(|value| value * std::f32::consts::FRAC_1_SQRT_2))
+    {
+        assert!((actual - expected).abs() < 1e-6);
+    }
+    assert_eq!(vm.advance_animations(&mut scene, 180, 16, -1), 1);
+    assert_eq!(
+        scene.layer(&[97]).unwrap().payload.vectors[1],
+        [1.0, 2.0, 12.0]
+    );
 }
 
 #[test]

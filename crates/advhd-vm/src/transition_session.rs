@@ -157,4 +157,11 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     pub fn transition_active(&self) -> bool {
         self.transition.active
     }
+
+    pub fn transition_progress(&self) -> Option<f32> {
+        self.transition
+            .driver
+            .clock()
+            .map(TransitionClock::progress)
+    }
 }

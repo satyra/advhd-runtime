@@ -266,8 +266,10 @@ impl PositionAnimationBank {
         delta: u32,
         first_tick_cap: u32,
     ) -> Vec<Vec<u16>> {
-        let [[x, y, _], _, [scale_x, scale_y, _]] = vectors;
-        let values = [alpha, x, y, scale_x, scale_y];
+        let [[x, y, _], [rotation_x, rotation_y, rotation_z], [scale_x, scale_y, _]] = vectors;
+        let values = [
+            alpha, x, y, scale_x, scale_y, rotation_z, rotation_y, rotation_x,
+        ];
         let mut completed = vec![];
         for (name, animation) in &mut self.named {
             if !animation.running {

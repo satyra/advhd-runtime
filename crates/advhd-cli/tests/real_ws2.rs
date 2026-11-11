@@ -1574,3 +1574,41 @@ fn real_opening_continues_through_scene_blur_sequence() {
         .iter()
         .any(|&pixel| pixel != 0xff00_0000u32 as i32));
 }
+
+#[test]
+#[ignore = "requires legally supplied original archives"]
+fn real_opening_continues_through_masked_scene_sequence() {
+    let mut pages = Vec::new();
+    let mut masked_progress = Vec::new();
+    assert!(advhd_probe::run_opening_scene_probe_with_lazy_frames(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::through_masked_scene_sequence(),
+        |_, wait, can_continue, render| {
+            pages.push(wait.next_pc);
+            if !can_continue {
+                assert!(render()
+                    .argb
+                    .iter()
+                    .any(|&pixel| pixel != 0xff00_0000u32 as i32));
+            }
+            can_continue
+        },
+        |_| {},
+        |update| {
+            if let advhd_probe::SceneUpdate::MaskedProgress {
+                pc: 0x974b,
+                progress,
+                ..
+            } = update
+            {
+                masked_progress.push(progress);
+            }
+            true
+        },
+    ));
+    assert_eq!(pages.len(), 179);
+    assert_eq!(pages.last(), Some(&0xb57f));
+    assert!(masked_progress.len() > 2);
+    assert!(masked_progress.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(masked_progress.last(), Some(&1.0));
+}

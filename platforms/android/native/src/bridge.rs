@@ -54,10 +54,12 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
     std::thread::spawn(move || {
         // Assertions belong to the shared regression probe. Catch only at this
         // development worker boundary, and expose failures to the UI explicitly.
-        let scope = advhd_probe::ProbeScope::through_scene_blur_sequence();
+        let scope = advhd_probe::ProbeScope::through_masked_scene_sequence();
         let end_pc = scope.extended_stop;
         let foreground = Cell::new(initially_foreground);
         let replaying = Cell::new(restore_to > 0);
+        let mut captured = None;
+        let mut masked_transition = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             advhd_probe::run_opening_scene_probe_with_lazy_frames(
                 &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
@@ -105,7 +107,9 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
                     }
                     match update {
                         advhd_probe::SceneUpdate::Capture { render } => {
-                            events.send(("C".into(), Some(render()))).is_ok()
+                            let frame = render();
+                            captured = Some(frame.clone());
+                            events.send(("C".into(), Some(frame))).is_ok()
                         }
                         advhd_probe::SceneUpdate::Picture { pc, fade, render } => {
                             let (duration, delay) = fade
@@ -117,6 +121,44 @@ fn start(root: String, restore_to: jint, initially_foreground: bool) -> Result<(
                         }
                         advhd_probe::SceneUpdate::Motion { pc, render } => {
                             events.send((format!("M\t{pc}"), Some(render()))).is_ok()
+                        }
+                        advhd_probe::SceneUpdate::MaskedStart { pc, mask, render } => {
+                            let previous =
+                                captured.take().expect("masked transition requires capture");
+                            assert_eq!(
+                                (mask.width(), mask.height()),
+                                (previous.width, previous.height)
+                            );
+                            let mask_red = mask
+                                .rgba()
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|pixel| pixel[0])
+                                .collect::<Vec<_>>();
+                            let initial = previous.clone();
+                            masked_transition = Some((previous, render(), mask_red));
+                            events
+                                .send((format!("V\t{pc}\t0\t0"), Some(initial)))
+                                .is_ok()
+                        }
+                        advhd_probe::SceneUpdate::MaskedProgress {
+                            pc,
+                            progress,
+                            complete,
+                        } => {
+                            let frame = if complete {
+                                masked_transition
+                                    .take()
+                                    .expect("masked transition started")
+                                    .1
+                            } else {
+                                let (previous, next, mask) = masked_transition
+                                    .as_ref()
+                                    .expect("masked transition started");
+                                previous.masked_transition(next, mask, progress)
+                            };
+                            events.send((format!("M\t{pc}"), Some(frame))).is_ok()
                         }
                         advhd_probe::SceneUpdate::Tick(delta) => {
                             wait_scene_tick(&input, &foreground, delta)

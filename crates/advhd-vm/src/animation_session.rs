@@ -40,7 +40,7 @@ pub enum AnimationError<E> {
 }
 
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
-    /// Groups 0..2, independent alpha and position/scale XY tracks
+    /// Groups 0..3, independent alpha, position/scale XY and rotation tracks
     /// under one name. Empty callback mode 0/2/3, flag zero, finite replays only.
     /// Mode 3 registers a wait without ending this dispatch batch. The host
     /// must call `end_animation_dispatch_batch` on other batch boundaries.
@@ -87,7 +87,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             let p = AnimationParameters::parse(instruction.operands).expect("validated 47 layout");
             let curve = AnimationCurve::try_from(p.curve)
                 .map_err(|_| AnimationError::UnsupportedParameters { pc: from })?;
-            if p.group > 2 || !matches!(p.repeat, -1 | 0) {
+            if p.group > 3 || !matches!(p.repeat, -1 | 0) {
                 return Err(AnimationError::UnsupportedParameters { pc: from });
             }
             let mut values = [
@@ -123,10 +123,12 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             let layer = resolve_name(p.layer_name).map_err(AnimationError::Host)?;
             let animation = resolve_name(p.animation_name).map_err(AnimationError::Host)?;
             if let Some(layer) = scene.layers.get_mut(&layer) {
+                let rotation = [values[2], values[1], values[0]];
                 let (channel, displacements) = match p.group {
                     0 => (0, &values[3..4]),
                     1 => (1, &values[..2]),
                     2 => (3, &values[..2]),
+                    3 => (5, &rotation[..]),
                     _ => unreachable!(),
                 };
                 let bank = &mut layer.payload.animations;

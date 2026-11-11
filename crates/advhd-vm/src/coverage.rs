@@ -96,7 +96,7 @@ impl NativeProgram<'_> {
                         instruction.operands,
                     )
                     .unwrap();
-                    if (p.group <= 2 && p.curve <= 3 && p.repeat == 0)
+                    if (p.group <= 3 && p.curve <= 3 && p.repeat == 0)
                         || (p.group == 1 && p.curve == 0 && p.repeat == -1)
                     {
                         AnimationHost

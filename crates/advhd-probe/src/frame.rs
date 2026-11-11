@@ -1,6 +1,7 @@
 //! CPU still-frame reference for the development probe. No platform APIs.
 //! Positive scale and planar rotation with nearest-neighbour CPU sampling.
 
+#[derive(Clone)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
@@ -15,6 +16,32 @@ pub(crate) struct LayerTransform {
 }
 
 impl Frame {
+    /// bltMask BasicTech P1 for the opaque, same-size captured canvas.
+    pub fn masked_transition(&self, next: &Self, mask_red: &[u8], progress: f32) -> Self {
+        assert_eq!((self.width, self.height), (next.width, next.height));
+        assert_eq!(self.argb.len(), mask_red.len());
+        let remaining = 1.0 - progress;
+        let argb = self
+            .argb
+            .iter()
+            .zip(&next.argb)
+            .zip(mask_red)
+            .map(|((&old, &new), &red)| {
+                let opacity = (f32::from(red) / 255.0 + 2.0 * remaining - 1.0).clamp(0.0, 1.0);
+                let [_, r0, g0, b0] = old.to_be_bytes();
+                let [_, r1, g1, b1] = new.to_be_bytes();
+                let mix =
+                    |a, b| (f32::from(a) * opacity + f32::from(b) * (1.0 - opacity)).round() as u8;
+                i32::from_be_bytes([255, mix(r0, r1), mix(g0, g1), mix(b0, b1)])
+            })
+            .collect();
+        Self {
+            width: self.width,
+            height: self.height,
+            argb,
+        }
+    }
+
     pub(crate) fn scene_effects(&mut self, effects: &[advhd_vm::LayerEffect]) {
         if effects.is_empty() {
             return;
@@ -258,6 +285,25 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_transition_uses_red_channel_and_keeps_both_endpoints() {
+        let mut old = Frame::black(3, 1);
+        old.argb.fill(0xffff0000u32 as i32);
+        let mut next = Frame::black(3, 1);
+        next.argb.fill(0xff0000ffu32 as i32);
+        let mask = [0, 128, 255];
+        assert_eq!(old.masked_transition(&next, &mask, 0.0).argb, old.argb);
+        assert_eq!(old.masked_transition(&next, &mask, 1.0).argb, next.argb);
+        assert_eq!(
+            old.masked_transition(&next, &mask, 0.5).argb,
+            [
+                0xff0000ffu32 as i32,
+                0xff80007fu32 as i32,
+                0xffff0000u32 as i32
+            ]
+        );
+    }
 
     #[test]
     fn scene_blur_filters_the_composited_canvas_in_pass_order() {

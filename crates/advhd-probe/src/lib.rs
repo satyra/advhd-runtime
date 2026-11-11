@@ -57,6 +57,13 @@ pub struct ProbeScope {
     pub extended_stop: usize,
 }
 impl ProbeScope {
+    pub fn through_masked_scene_sequence() -> Self {
+        Self {
+            extended_stop: 0xb57f,
+            ..Self::through_scene_blur_sequence()
+        }
+    }
+
     pub fn through_scene_blur_sequence() -> Self {
         Self {
             extended_stop: 0x91e3,
@@ -390,6 +397,16 @@ pub enum SceneUpdate<'a> {
     Motion {
         pc: usize,
         render: &'a dyn Fn() -> Frame,
+    },
+    MaskedStart {
+        pc: usize,
+        mask: &'a advhd_image::DecodedImage,
+        render: &'a dyn Fn() -> Frame,
+    },
+    MaskedProgress {
+        pc: usize,
+        progress: f32,
+        complete: bool,
     },
     Tick(u32),
 }
@@ -1826,33 +1843,51 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 opening_instructions[&location.pc].operands,
             )
             .unwrap();
+            let masked = pacing_scene
+                && !vm.parallel_active()
+                && transition_parameters.effective_index() == 100
+                && transition_parameters.mode != 0
+                && matches!(
+                    result,
+                    ScriptStepOutcome::TransitionDispatched { started: true, .. }
+                );
             if pacing_scene {
                 let render =
                     || render_scene(&scene, &noise_effects, host.face.as_deref(), location.pc);
-                let fade = if transition_parameters.effective_index() == 0
-                    && matches!(
-                        result,
-                        ScriptStepOutcome::TransitionDispatched { started: true, .. }
-                    ) {
-                    match transition_parameters.timing_plan(settings.speed).unwrap() {
-                        advhd_script::native_effects::TimingPlan::Start {
-                            primary_ticks,
-                            secondary_ticks,
-                        } => Some(SceneFade {
-                            duration_ticks: primary_ticks.max(1),
-                            delay_ticks: secondary_ticks,
-                        }),
-                        advhd_script::native_effects::TimingPlan::Clear => None,
+                if masked {
+                    if !update(SceneUpdate::MaskedStart {
+                        pc: location.pc,
+                        mask: host.mask.as_deref().unwrap(),
+                        render: &render,
+                    }) {
+                        return false;
                     }
                 } else {
-                    None
-                };
-                if !update(SceneUpdate::Picture {
-                    pc: location.pc,
-                    fade,
-                    render: &render,
-                }) {
-                    return false;
+                    let fade = if transition_parameters.effective_index() == 0
+                        && matches!(
+                            result,
+                            ScriptStepOutcome::TransitionDispatched { started: true, .. }
+                        ) {
+                        match transition_parameters.timing_plan(settings.speed).unwrap() {
+                            advhd_script::native_effects::TimingPlan::Start {
+                                primary_ticks,
+                                secondary_ticks,
+                            } => Some(SceneFade {
+                                duration_ticks: primary_ticks.max(1),
+                                delay_ticks: secondary_ticks,
+                            }),
+                            advhd_script::native_effects::TimingPlan::Clear => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if !update(SceneUpdate::Picture {
+                        pc: location.pc,
+                        fade,
+                        render: &render,
+                    }) {
+                        return false;
+                    }
                 }
             }
 
@@ -1912,11 +1947,21 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             );
             assert!(!vm.consume_transition_completion(&mut host, true));
             let mut completed = false;
-            for _ in 0..1000 {
+            for tick_index in 0..1000 {
                 if pacing_scene && !update(SceneUpdate::Tick(16)) {
                     return false;
                 }
                 let tick = vm.advance_transition(16);
+                if masked
+                    && (tick_index % 4 == 3 || tick.completion_event)
+                    && !update(SceneUpdate::MaskedProgress {
+                        pc: location.pc,
+                        progress: vm.transition_progress().unwrap_or(1.0),
+                        complete: tick.completion_event,
+                    })
+                {
+                    return false;
+                }
                 if tick.completion_event {
                     completed = true;
                     break;
@@ -2087,6 +2132,11 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             ))) => break,
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
+    }
+    if extended_stop == 0xb57f {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert_eq!(text_state.history.records().len(), 180);
+        return true;
     }
     if extended_stop == 0x91e3 {
         assert_eq!(vm.location().pc, extended_stop);
