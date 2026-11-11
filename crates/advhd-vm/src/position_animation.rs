@@ -27,6 +27,7 @@ struct ScalarSegment {
 #[derive(Default, Clone)]
 struct ScalarTrack {
     segments: Vec<ScalarSegment>,
+    replay_segments: usize,
     next_segment: usize,
     active: Option<OneShotAnimationScalar>,
     started: bool,
@@ -96,8 +97,8 @@ struct NamedPositionAnimation {
 }
 
 /// Layer alpha, position/scale XY, and finite whole-sequence replays.
-/// A disjoint channel can be staged during a nonrepeating sequence and
-/// started without resetting the active channels.
+/// An active sequence can accept appended segments and staged channels.
+/// Replays use the tracks and segments captured at the initial start.
 #[derive(Default, Clone)]
 pub struct PositionAnimationBank {
     named: BTreeMap<Vec<u16>, NamedPositionAnimation>,
@@ -150,7 +151,6 @@ impl PositionAnimationBank {
             .channels
             .values()
             .any(|track| track.looping.is_some())
-            || animation.running && animation.remaining_replays != 0
         {
             return Err(PositionAnimationError::AlreadyRunning);
         }
@@ -217,7 +217,6 @@ impl PositionAnimationBank {
             .ok_or(PositionAnimationError::MissingName)?;
         if animation.running
             && (replays != 0
-                || animation.remaining_replays != 0
                 || animation
                     .channels
                     .values()
@@ -239,9 +238,14 @@ impl PositionAnimationBank {
         self.check_start_with_replays(name, replays)?;
         let animation = self.named.get_mut(name).unwrap();
         for track in animation.channels.values_mut() {
+            if !animation.running {
+                track.replay_segments = track.segments.len();
+            }
             track.started = true;
         }
-        animation.remaining_replays = replays;
+        if !animation.running {
+            animation.remaining_replays = replays;
+        }
         animation.running = true;
         Ok(())
     }
@@ -300,9 +304,11 @@ impl PositionAnimationBank {
                     if animation.remaining_replays > 0 {
                         animation.remaining_replays -= 1;
                     }
-                    for track in animation.channels.values_mut() {
+                    animation.channels.retain(|_, track| {
+                        track.segments.truncate(track.replay_segments);
                         track.next_segment = 0;
-                    }
+                        track.replay_segments != 0
+                    });
                 } else {
                     completed.push(name.clone());
                 }
@@ -354,6 +360,55 @@ mod tests {
         assert_eq!(position[0], 96.0);
         assert_eq!(bank.advance(&mut position, 184, 16), [name]);
         assert_eq!(position[0], 50.0);
+    }
+
+    #[test]
+    fn repeating_sequence_replays_only_its_original_tracks_and_segments() {
+        let mut bank = PositionAnimationBank::default();
+        let name = vec![65];
+        let mut vectors = [[0.0; 3]; 3];
+        let register = |bank: &mut PositionAnimationBank, channel, displacement, duration| {
+            bank.register_channels(
+                name.clone(),
+                channel,
+                &[displacement],
+                AnimationCurve::Smooth,
+                duration,
+                0,
+            )
+            .unwrap();
+        };
+        register(&mut bank, 1, -5.0, 200);
+        register(&mut bank, 1, 5.0, 200);
+        bank.start(&name, 2).unwrap();
+        for delta in [16, 104] {
+            bank.advance_layer(&mut vectors, &mut 1.0, &mut [0.0; 2], delta, 16);
+        }
+        register(&mut bank, 1, 50.0, 300);
+        register(&mut bank, 1, -50.0, 300);
+        register(&mut bank, 3, -0.05, 300);
+        register(&mut bank, 3, 0.05, 300);
+        bank.start(&name, 0).unwrap();
+        for (delta, x, sx) in [
+            (16, -3.839567, -0.0003500991),
+            (64, -5.0, -0.008271735),
+            (200, -4.921458, -0.04945369),
+            (100, -1.878275, -0.05),
+            (200, 0.0, -0.0496499),
+            (100, 0.3500993, -0.0337143),
+            (200, 40.9356, 0.0),
+            (100, 50.0, 0.0),
+            (300, 49.6499, 0.0),
+            (300, 0.0, 0.0),
+            (300, -0.0785421, 0.0),
+            (300, -5.0, 0.0),
+        ] {
+            assert!(bank
+                .advance_layer(&mut vectors, &mut 1.0, &mut [0.0; 2], delta, 16)
+                .is_empty());
+            assert!((vectors[0][0] - x).abs() < 0.0001);
+            assert!((vectors[2][0] - sx).abs() < 0.0001);
+        }
     }
 
     #[test]

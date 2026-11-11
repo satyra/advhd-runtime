@@ -1019,7 +1019,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             // 37 -> 51CC20 and 39 -> 51CF40. Controller state only, no pixels.
             matches!(
                 index,
-                0 | 5..=7 | 9..=11 | 15..=17 | 22 | 23 | 25 | 28 | 30..=32 | 36 | 37 | 38 | 39 | 100
+                0 | 5..=7 | 9..=11 | 15..=17 | 22..=25 | 28 | 30..=32 | 36 | 37 | 38 | 39 | 100
                     ..=102
             ) || index == 13
         }
@@ -1282,6 +1282,14 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let calls_bytes = read_archive(&calls_path).unwrap();
     let calls = WillV2Archive::parse(&calls_bytes).unwrap();
     let call_scripts = ScriptArchive::new(&calls);
+    let system_roots = transferred_text_limit.map(|_| ScriptArchive::new(&calls));
+    let transfer_scripts = |name: &[u8]| {
+        // Verified getRioArcFileName routes for the sample's system scripts.
+        match name {
+            b"TITLE" | b"MAINMENU" | b"EVRET" => system_roots.as_ref().unwrap(),
+            _ => &root_scripts,
+        }
+    };
 
     let graphics_bytes = read_archive(&graphics_path).unwrap();
     let mut host = Host {
@@ -1727,7 +1735,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         if matches!(location.opcode, Some(0x07 | 0x0f)) && transferred_text_limit.is_some() {
             let target = if location.opcode == Some(0x07) {
                 let operands = opening_instructions[&location.pc].operands;
-                vm.step(|name| root_scripts.program(name, true))
+                vm.step(|name| transfer_scripts(name).program(name, true))
                     .unwrap_or_else(|error| panic!("script transfer at {location:?}: {error:?}"));
                 &operands[..operands.len() - 1]
             } else {
@@ -1757,7 +1765,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 }
                 let selection =
                     selection.unwrap_or_else(|| panic!("no choice confirmation at {location:?}"));
-                vm.choose_script(selection, |name| root_scripts.program(name, true))
+                vm.choose_script(selection, |name| transfer_scripts(name).program(name, true))
                     .unwrap_or_else(|error| {
                         panic!("choice confirmation at {location:?}: {error:?}")
                     });
@@ -1771,7 +1779,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             script_identity = vm.location().origin.unwrap().to_owned();
             script_units = script_identity.encode_utf16().collect();
             let mut target = Decoder::new(
-                root_scripts.body(target).unwrap(),
+                transfer_scripts(target).body(target).unwrap(),
                 Profile::AdvHd19910Candidate,
             );
             opening_instructions.clear();

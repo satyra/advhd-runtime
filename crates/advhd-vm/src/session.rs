@@ -168,6 +168,15 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     opcode: 0x1c,
                 }))
             }
+            0x71 => {
+                self.named_strings.clear();
+                self.control.pc = instruction.next_pc;
+                Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
+                    from: pc,
+                    to: instruction.next_pc,
+                    opcode: 0x71,
+                }))
+            }
             0x64 => self
                 .begin_scene_capture(instruction.operands[0], instruction.next_pc)
                 .map(ScriptStepOutcome::SceneCaptureRequested),
@@ -379,6 +388,26 @@ mod lua_callback_tests {
             assert_eq!(vm.shortcuts.data_disabled, data);
         }
         assert!(vm.shortcuts.disable_data_backup);
+    }
+
+    #[test]
+    fn clear_named_strings_keeps_number_and_flag_state() {
+        let program = NativeProgram::decode(b"\x71\xff", 2).unwrap();
+        let control = NativeControlVm::with_numbers(&program, vec![true], vec![42.0], 0).unwrap();
+        let mut vm = NativeScriptVm::new(control, 1);
+        vm.named_strings.assign(vec![64, 65], vec![66]).unwrap();
+        assert_eq!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::Control(StepOutcome::Advanced {
+                from: 0,
+                to: 1,
+                opcode: 0x71,
+            })
+        );
+        assert!(vm.named_strings().is_empty());
+        assert!(vm.named_strings().dirty());
+        assert_eq!(vm.control().flags(), &[true]);
+        assert_eq!(vm.control().numbers(), &[42.0]);
     }
 
     #[test]

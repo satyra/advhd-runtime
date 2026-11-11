@@ -47,6 +47,10 @@ impl NamedStrings {
     pub fn dirty(&self) -> bool {
         self.dirty
     }
+    pub(crate) fn clear(&mut self) {
+        self.values.clear();
+        self.dirty = true;
+    }
     pub fn resolve(
         &self,
         value: &[u16],

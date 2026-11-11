@@ -60,7 +60,7 @@ impl NativeProgram<'_> {
                 0x05 => ReturnFrame,
                 0x16 => MessageWindowHost,
                 0x1e => BgmHost,
-                0x6e => NamedStringState,
+                0x6e | 0x71 => NamedStringState,
                 0x28 => {
                     let p =
                         advhd_script::native_audio::SoundParameters::parse(instruction.operands)
