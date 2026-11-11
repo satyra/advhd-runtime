@@ -646,7 +646,7 @@ fn pna_failure_preserves_existing_layer_pc_and_notifications() {
 #[test]
 fn layer_effects_append_in_order_and_clear_without_replacing_image() {
     let program = NativeProgram::decode(
-        b"\x33st01\0one.png\0\x01\x01\x42st01\0\0\0\x42st01\0\0\0\x43st01\0\x42st01\0\x01\0",
+        b"\x33st01\0one.png\0\x01\x01\x42st01\0\0\0\x42st01\0\0\0\x43st01\0\x42st01\0\x01\0\x42st01\0\x10\0\x42st01\0\x11\0",
         10,
     )
     .unwrap();
@@ -662,10 +662,18 @@ fn layer_effects_append_in_order_and_clear_without_replacing_image() {
             vec![LayerEffect::Monochrome; count]
         );
     }
+    for _ in 0..2 {
+        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+            .unwrap();
+    }
+    assert_eq!(
+        scene.layer(&name).unwrap().payload.effects,
+        [LayerEffect::Inverse, LayerEffect::PositionMap]
+    );
     let pc = vm.control().pc();
     assert!(matches!(
         vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None),
-        Err(GraphicsStepError::UnsupportedLayerEffect { id: 1, .. })
+        Err(GraphicsStepError::UnsupportedLayerEffect { id: 17, .. })
     ));
     assert_eq!(vm.control().pc(), pc);
     assert_eq!(host.loads, 1);

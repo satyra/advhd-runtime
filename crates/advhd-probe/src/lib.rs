@@ -1059,8 +1059,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         | 39
                         | 100..=102,
                     0
-                ) | (15, 1)
-                    | (13 | 17 | 22, 2)
+                ) | (15 | 17 | 22, 1)
+                    | (13 | 17 | 22 | 100, 2)
             ) {
                 return Err("unverified fixture effect/style".into());
             }
@@ -2572,6 +2572,9 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             let captured_effect = match transition_parameters.effective_index() {
                 5 => Some(CapturedTransition::DiagonalStripeWipe),
                 6 => Some(CapturedTransition::ReverseDiagonalStripeWipe),
+                7 if pacing_scene && !vm.parallel_active() => {
+                    Some(CapturedTransition::StaggeredHorizontalWipe)
+                }
                 9 => Some(CapturedTransition::StaggeredVerticalWipe),
                 10 => Some(CapturedTransition::ReverseStaggeredVerticalWipe),
                 11 => Some(CapturedTransition::VerticalSlide),
@@ -2579,7 +2582,9 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 14 => Some(CapturedTransition::ReverseHorizontalSlide),
                 16 => Some(CapturedTransition::ZoomInTarget),
                 17 => Some(CapturedTransition::ZoomOutCapture),
-                22 if transition_parameters.style == 2 => Some(CapturedTransition::AdditiveFlash),
+                22 if pacing_scene && !vm.parallel_active() => {
+                    Some(CapturedTransition::AdditiveFlash)
+                }
                 23 => Some(CapturedTransition::TileReveal),
                 24 => Some(CapturedTransition::RadialShatter),
                 25 => Some(CapturedTransition::Mosaic),
@@ -2588,8 +2593,14 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 31 => Some(CapturedTransition::ReverseRotationTrail),
                 32 => Some(CapturedTransition::RolledWave),
                 36 => Some(CapturedTransition::VerticalCrop),
+                37 if pacing_scene && !vm.parallel_active() => {
+                    Some(CapturedTransition::ReverseVerticalCrop)
+                }
                 38 if pacing_scene && !vm.parallel_active() => {
                     Some(CapturedTransition::HorizontalCrop)
+                }
+                39 if pacing_scene && !vm.parallel_active() => {
+                    Some(CapturedTransition::ReverseHorizontalCrop)
                 }
                 _ => None,
             };
@@ -2605,7 +2616,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                                         CapturedTransition::RadialBlur
                                             | CapturedTransition::VerticalCrop
                                             | CapturedTransition::HorizontalCrop
+                                            | CapturedTransition::ReverseVerticalCrop
+                                            | CapturedTransition::ReverseHorizontalCrop
                                             | CapturedTransition::ReverseRotationTrail
+                                            | CapturedTransition::ReverseStaggeredVerticalWipe
                                             | CapturedTransition::ZoomOutCapture
                                             | CapturedTransition::TileReveal
                                             | CapturedTransition::AdditiveFlash
@@ -2613,7 +2627,15 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                                 )))
                         && transition_parameters.secondary == 0.0
                         && (transition_parameters.style == 0
-                            || (zoom && transition_parameters.style == 1)
+                            || (transition_parameters.style == 1
+                                && (zoom
+                                    || matches!(
+                                        captured_effect,
+                                        Some(
+                                            CapturedTransition::ZoomOutCapture
+                                                | CapturedTransition::AdditiveFlash
+                                        )
+                                    )))
                             || (matches!(
                                 captured_effect,
                                 Some(
@@ -4106,8 +4128,15 @@ impl advhd_vm::AudioStopHost for OpeningAudioFixture {
 // This sample's ARC PNGs can be aligned to 8 bytes with nonzero fill.
 // D3DX texture readback matched the IEND-delimited image for all such entries.
 fn decode_sample_png(bytes: &[u8]) -> Result<advhd_image::DecodedImage, String> {
-    let (image, tail) = advhd_image::decode_embedded_png_rgba8(bytes, Default::default())
-        .map_err(|e| e.to_string())?;
+    let (image, tail) = advhd_image::decode_embedded_png_rgba8(
+        bytes,
+        advhd_image::PngDecodeLimits {
+            // Chip4.arc's ST02_MV_O.png (4712 × 5170) needs 97,444,160 bytes.
+            max_output_bytes: 96 * 1024 * 1024,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
     if !tail.is_empty() && (tail.len() > 7 || !bytes.len().is_multiple_of(8)) {
         return Err(format!(
             "unverified sample PNG trailer: {} bytes",

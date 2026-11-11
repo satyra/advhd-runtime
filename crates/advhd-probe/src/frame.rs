@@ -17,6 +17,8 @@ pub enum CapturedTransition {
     ReverseRotationTrail,
     VerticalCrop,
     HorizontalCrop,
+    ReverseVerticalCrop,
+    ReverseHorizontalCrop,
     HorizontalSlide,
     ReverseHorizontalSlide,
     VerticalSlide,
@@ -24,6 +26,7 @@ pub enum CapturedTransition {
     ReverseDiagonalStripeWipe,
     StaggeredVerticalWipe,
     ReverseStaggeredVerticalWipe,
+    StaggeredHorizontalWipe,
     RolledWave,
     TileReveal,
     AdditiveFlash,
@@ -162,8 +165,18 @@ impl Frame {
             CapturedTransition::ReverseRotationTrail => {
                 self.rotation_trail_transition(next, progress, true)
             }
-            CapturedTransition::VerticalCrop => self.vertical_crop_transition(next, progress),
-            CapturedTransition::HorizontalCrop => self.horizontal_crop_transition(next, progress),
+            CapturedTransition::VerticalCrop => {
+                self.vertical_crop_transition(next, progress, false)
+            }
+            CapturedTransition::HorizontalCrop => {
+                self.horizontal_crop_transition(next, progress, true)
+            }
+            CapturedTransition::ReverseVerticalCrop => {
+                self.vertical_crop_transition(next, progress, true)
+            }
+            CapturedTransition::ReverseHorizontalCrop => {
+                self.horizontal_crop_transition(next, progress, false)
+            }
             CapturedTransition::HorizontalSlide => {
                 self.slide_transition(next, progress, false, 1.0)
             }
@@ -182,6 +195,9 @@ impl Frame {
             }
             CapturedTransition::ReverseStaggeredVerticalWipe => {
                 self.staggered_vertical_wipe(next, progress, true)
+            }
+            CapturedTransition::StaggeredHorizontalWipe => {
+                self.staggered_horizontal_wipe(next, progress)
             }
             CapturedTransition::RolledWave => self.rolled_wave_transition(next, progress),
             CapturedTransition::TileReveal => self.tile_reveal(next, progress),
@@ -354,6 +370,23 @@ impl Frame {
         frame
     }
 
+    fn staggered_horizontal_wipe(&self, next: &Self, progress: f32) -> Self {
+        let mut frame = next.clone();
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let stripe = 16;
+        let count = height.div_ceil(stripe);
+        let step = ((count + stripe - 1) as f64 * f64::from(progress)) as usize;
+        for i in 0..count {
+            let start = i * stripe;
+            let end = ((i + 1) * stripe).min(height);
+            let uncovered = step.saturating_sub(i).min(end - start);
+            let pixels = (start + uncovered) * width..end * width;
+            frame.argb[pixels.clone()].copy_from_slice(&self.argb[pixels]);
+        }
+        frame
+    }
+
     /// Effect 23 reveals growing, translucent squares from the new target.
     fn tile_reveal(&self, next: &Self, progress: f32) -> Self {
         let mut frame = self.clone();
@@ -449,19 +482,34 @@ impl Frame {
         frame
     }
 
-    /// Effect 36 draws a full-screen quad with a changing vertical UV range.
-    fn vertical_crop_transition(&self, next: &Self, progress: f32) -> Self {
+    fn crop_source<'a>(
+        &'a self,
+        next: &'a Self,
+        progress: f32,
+        from_end: bool,
+    ) -> (&'a Self, [f32; 2]) {
         let q = progress * 2.0;
         let half_pi = std::f64::consts::FRAC_PI_2;
-        let (source, top, bottom) = if q <= 1.0 {
-            (self, 0.0, (f64::from(1.0 - q) * half_pi).sin() as f32)
-        } else {
-            (
+        match (from_end, q <= 1.0) {
+            (false, true) => (self, [0.0, (f64::from(1.0 - q) * half_pi).sin() as f32]),
+            (false, false) => (
                 next,
-                (1.0 + (f64::from(2.0 - q) * half_pi - half_pi).sin()) as f32,
-                1.0,
-            )
-        };
+                [
+                    (1.0 + (f64::from(2.0 - q) * half_pi - half_pi).sin()) as f32,
+                    1.0,
+                ],
+            ),
+            (true, true) => (self, [(f64::from(q) * half_pi).sin() as f32, 1.0]),
+            (true, false) => (
+                next,
+                [0.0, (1.0 + (f64::from(q - 2.0) * half_pi).sin()) as f32],
+            ),
+        }
+    }
+
+    /// Effects 36 and 37 draw the quad with a changing vertical UV range.
+    fn vertical_crop_transition(&self, next: &Self, progress: f32, from_end: bool) -> Self {
+        let (source, [top, bottom]) = self.crop_source(next, progress, from_end);
         let mut frame = Self::black(self.width, self.height);
         let width = self.width as usize;
         let height = self.height as f32;
@@ -481,19 +529,9 @@ impl Frame {
         frame
     }
 
-    /// Effect 38 draws a full-screen quad with a changing horizontal UV range.
-    fn horizontal_crop_transition(&self, next: &Self, progress: f32) -> Self {
-        let q = progress * 2.0;
-        let half_pi = std::f64::consts::FRAC_PI_2;
-        let (source, left, right) = if q <= 1.0 {
-            (self, (f64::from(q) * half_pi).sin() as f32, 1.0)
-        } else {
-            (
-                next,
-                0.0,
-                (1.0 + (f64::from(q - 2.0) * half_pi).sin()) as f32,
-            )
-        };
+    /// Effects 38 and 39 draw the quad with a changing horizontal UV range.
+    fn horizontal_crop_transition(&self, next: &Self, progress: f32, from_end: bool) -> Self {
+        let (source, [left, right]) = self.crop_source(next, progress, from_end);
         let mut frame = Self::black(self.width, self.height);
         let width = self.width as usize;
         let samples: Vec<_> = (0..width)
@@ -720,7 +758,7 @@ impl Frame {
                 [r, g, b, a]
             })
             .collect();
-        self.composite_effects(rgba, effects);
+        self.composite_effects(rgba, effects, None);
     }
 
     pub fn black(width: u32, height: u32) -> Self {
@@ -821,23 +859,24 @@ impl Frame {
             .iter()
             .any(|effect| *effect != advhd_vm::LayerEffect::Monochrome);
         assert!(
-            mask.is_none() || !postprocess,
-            "mask with postprocessing is unverified"
-        );
-        assert!(
             !additive || (!postprocess && mask.is_none()),
             "additive draw with a mask or postprocessing is unverified"
         );
 
+        let [mask_target_width, mask_target_height] = if postprocess {
+            [self.width, self.height]
+        } else {
+            size
+        };
         let mask = mask.map(|(image, offset)| {
             let mask_width = image.width() as f32;
             let mask_height = image.height() as f32;
-            let fits = image.width() <= w && image.height() <= h;
+            let fits = image.width() <= mask_target_width && image.height() <= mask_target_height;
             // Native 4C4D44/4C4E3A choose the sign for both axes together.
             let sign = if fits { -1.0 } else { 1.0 };
             let scale = [
-                (w as f32 / mask_width).min(1.0),
-                (h as f32 / mask_height).min(1.0),
+                (mask_target_width as f32 / mask_width).min(1.0),
+                (mask_target_height as f32 / mask_height).min(1.0),
             ];
             let shift = [
                 sign * offset[0] / mask_width,
@@ -924,11 +963,16 @@ impl Frame {
             }
         }
         if postprocess {
-            self.composite_effects(target, effects);
+            self.composite_effects(target, effects, mask);
         }
     }
 
-    fn composite_effects(&mut self, mut source: Vec<u8>, effects: &[advhd_vm::LayerEffect]) {
+    fn composite_effects(
+        &mut self,
+        mut source: Vec<u8>,
+        effects: &[advhd_vm::LayerEffect],
+        mask: Option<(&advhd_image::DecodedImage, [f32; 2], [f32; 2])>,
+    ) {
         use crate::blur::{bloom_pass_rgba8, blur_pass_rgba8, BlurDirection};
         use advhd_vm::LayerEffect;
         let mut destination = vec![0; source.len()];
@@ -974,6 +1018,15 @@ impl Frame {
                     }
                     continue;
                 }
+                LayerEffect::PositionMap => {
+                    for pixel in source.as_chunks_mut::<4>().0 {
+                        // The 2D layer pipeline binds its current target to the
+                        // position sampler as well as the color sampler.
+                        let gray = ((u16::from(pixel[2]) + 1) / 3) as u8;
+                        pixel[..3].fill(gray);
+                    }
+                    continue;
+                }
                 LayerEffect::Monochrome => {
                     for pixel in source.as_chunks_mut::<4>().0 {
                         let luminance = f32::from(pixel[0]) * f32::from_bits(0x3e990afe)
@@ -997,10 +1050,26 @@ impl Frame {
             );
             std::mem::swap(&mut source, &mut destination);
         }
-        // bltBasic pass 1 composites the final effect target over the scene.
-        for (dst, sample) in self.argb.iter_mut().zip(source.as_chunks::<4>().0) {
+        // 4D9B31–4D9C60 passes the filtered target and mask to 4C4A80.
+        let width = self.width as usize;
+        for (index, (dst, sample)) in self
+            .argb
+            .iter_mut()
+            .zip(source.as_chunks::<4>().0)
+            .enumerate()
+        {
             let old = *dst as u32;
-            let alpha = u32::from(sample[3]);
+            let mut alpha = u32::from(sample[3]);
+            if let Some((image, scale, shift)) = mask {
+                let u = (index % width) as f32 + 0.5;
+                let v = (index / width) as f32 + 0.5;
+                let red = sample_mask_red(
+                    image,
+                    u / self.width as f32 * scale[0] + shift[0],
+                    v / self.height as f32 * scale[1] + shift[1],
+                );
+                alpha = (alpha as f32 * red / 255.0).round() as u32;
+            }
             let mut result = 0xff000000;
             for (channel, shift) in [(0, 16), (1, 8), (2, 0)] {
                 let mixed = (u32::from(sample[channel]) * alpha
@@ -1142,6 +1211,25 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0, 64, 191, 255]
         );
+
+        let mut filtered = Frame::black(4, 1);
+        filtered.standard_transformed(
+            [5, 1],
+            &[0, 255, 255, 255].repeat(5),
+            LayerTransform {
+                position: [-1.0, 0.0],
+                scale: [1.0; 2],
+                z_degrees: 0.0,
+            },
+            LayerPaint {
+                color: [1.0; 4],
+                additive: false,
+                source_rect: None,
+            },
+            &[advhd_vm::LayerEffect::Inverse],
+            Some((&mask, [0.0; 2])),
+        );
+        assert_eq!(filtered.argb, frame.argb);
     }
 
     #[test]
@@ -1231,6 +1319,63 @@ mod tests {
         assert_eq!(&reversed.argb[735..738], &[9, 5, 5]);
         assert_eq!(&reversed.argb[751..754], &[9, 5, 9]);
         assert_eq!(&reversed.argb[768..], &[9; 512]);
+    }
+
+    #[test]
+    fn horizontal_stagger_reveals_each_row_strip_from_its_top() {
+        let old = Frame::black(2, 64);
+        let mut next = Frame::black(2, 64);
+        next.argb.fill(0xffffffffu32.cast_signed());
+        let result = old.compose_transition(
+            &next,
+            super::CapturedTransition::StaggeredHorizontalWipe,
+            0.5,
+        );
+        for (row, revealed) in [
+            (8, true),
+            (9, false),
+            (23, true),
+            (24, false),
+            (38, true),
+            (39, false),
+        ] {
+            assert_eq!(
+                result.argb[row * 2],
+                if revealed { next.argb[0] } else { old.argb[0] }
+            );
+        }
+    }
+
+    #[test]
+    fn reverse_crop_effects_use_the_other_axis_without_changing_the_uv_range() {
+        let old = Frame::black(4, 4);
+        let next = Frame::black(4, 4);
+        for (progress, from_end, expected) in [
+            (0.25, true, [std::f32::consts::FRAC_1_SQRT_2, 1.0]),
+            (0.75, true, [0.0, 1.0 - std::f32::consts::FRAC_1_SQRT_2]),
+            (0.25, false, [0.0, std::f32::consts::FRAC_1_SQRT_2]),
+            (0.75, false, [1.0 - std::f32::consts::FRAC_1_SQRT_2, 1.0]),
+        ] {
+            let (_, interval) = old.crop_source(&next, progress, from_end);
+            for (actual, expected) in interval.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 0.000001);
+            }
+        }
+    }
+
+    #[test]
+    fn position_map_samples_blue_from_the_previous_layer_pass() {
+        use advhd_vm::LayerEffect;
+        let mut frame = Frame::black(2, 1);
+        frame.composite_effects(
+            vec![20, 40, 10, 100, 0, 255, 255, 255],
+            &[LayerEffect::Inverse, LayerEffect::PositionMap],
+            None,
+        );
+        assert_eq!(
+            frame.argb,
+            [0xff0c0c0cu32.cast_signed(), 0xff000000u32.cast_signed()]
+        );
     }
 
     #[test]

@@ -35,6 +35,7 @@ pub enum LayerEffect {
     BloomVertical,
     BloomSquare,
     ColorCombine,
+    PositionMap,
 }
 
 /// Common layer state; payload owns the kind-specific image resources.
@@ -640,12 +641,14 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 let id = i16::from_le_bytes(instruction.operands[end + 1..].try_into().unwrap());
                 let effect = match id {
                     0 => LayerEffect::Monochrome,
+                    1 => LayerEffect::Inverse,
                     2 => LayerEffect::BlurHorizontal,
                     3 => LayerEffect::BlurVertical,
                     4 => LayerEffect::BloomHorizontal,
                     5 => LayerEffect::BloomVertical,
                     19 => LayerEffect::BloomSquare,
                     11 => LayerEffect::ColorCombine,
+                    16 => LayerEffect::PositionMap,
                     _ => return Err(GraphicsStepError::UnsupportedLayerEffect { pc, id }),
                 };
                 layer.payload.effects.push(effect);
