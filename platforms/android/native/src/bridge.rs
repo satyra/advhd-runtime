@@ -372,6 +372,9 @@ fn start(
                                 None => false,
                             }
                         }
+                        advhd_probe::SceneUpdate::ClearDialogue => {
+                            events.send(("J".into(), None)).is_ok()
+                        }
                         advhd_probe::SceneUpdate::Tick(delta) => {
                             wait_scene_tick(&input, &foreground, &deferred_advance, delta)
                         }

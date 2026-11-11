@@ -18,6 +18,7 @@ pub enum CapturedTransition {
     VerticalCrop,
     HorizontalCrop,
     HorizontalSlide,
+    ReverseHorizontalSlide,
     VerticalSlide,
     DiagonalStripeWipe,
     ReverseDiagonalStripeWipe,
@@ -134,8 +135,13 @@ impl Frame {
             }
             CapturedTransition::VerticalCrop => self.vertical_crop_transition(next, progress),
             CapturedTransition::HorizontalCrop => self.horizontal_crop_transition(next, progress),
-            CapturedTransition::HorizontalSlide => self.slide_transition(next, progress, false),
-            CapturedTransition::VerticalSlide => self.slide_transition(next, progress, true),
+            CapturedTransition::HorizontalSlide => {
+                self.slide_transition(next, progress, false, 1.0)
+            }
+            CapturedTransition::ReverseHorizontalSlide => {
+                self.slide_transition(next, progress, false, -1.0)
+            }
+            CapturedTransition::VerticalSlide => self.slide_transition(next, progress, true, 1.0),
             CapturedTransition::DiagonalStripeWipe => {
                 self.diagonal_stripe_wipe(next, progress, false)
             }
@@ -368,16 +374,18 @@ impl Frame {
         frame
     }
 
-    /// Effects 11 and 13 draw an unshifted capture before the sliding pair.
-    fn slide_transition(&self, next: &Self, progress: f32, vertical: bool) -> Self {
+    /// Effects 11, 13 and 14 draw an unshifted capture before the sliding pair.
+    fn slide_transition(&self, next: &Self, progress: f32, vertical: bool, direction: f32) -> Self {
         let mut frame = self.clone();
         let extent = if vertical { self.height } else { self.width } as f32;
-        let seam = progress * extent;
+        let offset = direction * progress * extent;
         for (y, row) in frame.argb.chunks_exact_mut(self.width as usize).enumerate() {
             for (x, pixel) in row.iter_mut().enumerate() {
-                let coordinate = if vertical { y } else { x } as f32 - seam;
+                let coordinate = if vertical { y } else { x } as f32 - offset;
                 let (source, shifted) = if coordinate + 0.5 < 0.0 {
                     (next, coordinate + extent)
+                } else if coordinate + 0.5 >= extent {
+                    (next, coordinate - extent)
                 } else {
                     (self, coordinate)
                 };
@@ -1174,6 +1182,19 @@ mod tests {
         assert_eq!(&reversed.argb[735..738], &[9, 5, 5]);
         assert_eq!(&reversed.argb[751..754], &[9, 5, 9]);
         assert_eq!(&reversed.argb[768..], &[9; 512]);
+    }
+
+    #[test]
+    fn reverse_slide_reveals_target_from_the_right() {
+        let old = Frame::black(4, 1);
+        let mut next = Frame::black(4, 1);
+        next.argb.fill(0xffffffffu32.cast_signed());
+        let effect = super::CapturedTransition::ReverseHorizontalSlide;
+        assert_eq!(old.compose_transition(&next, effect, 0.0).argb, old.argb);
+        let halfway = old.compose_transition(&next, effect, 0.5);
+        assert_eq!(&halfway.argb[..2], &old.argb[..2]);
+        assert_eq!(&halfway.argb[2..], &[0xff808080u32.cast_signed(); 2]);
+        assert_eq!(old.compose_transition(&next, effect, 1.0).argb, next.argb);
     }
 
     #[test]

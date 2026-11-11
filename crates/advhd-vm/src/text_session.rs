@@ -80,6 +80,10 @@ pub trait TextHost<'program, 'bytes> {
         text: &TextState<Self::Checkpoint>,
     ) -> Result<Self::Checkpoint, Self::Error>;
 
+    /// Present a page marker with no glyphs and complete the component's
+    /// reveal wait. This does not consume a user input request.
+    fn complete_empty_page(&mut self, was_read: bool) -> Result<(), Self::Error>;
+
     /// FF archives the line without submitting or activating a text object.
     fn archive_and_capture(
         &mut self,
@@ -181,9 +185,14 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         }
         let raw_text = host.decode_text(p.text).map_err(TextError::Host)?;
         let markup = TextMarkup::parse(&raw_text).map_err(TextError::Markup)?;
-        if markup.input_wait == archive_only
-            || !markup.page_marker
-            || markup.text.iter().all(|&c| c == 10)
+        let empty_page = p.flag == 0
+            && p.voice_slot.is_empty()
+            && p.text == b"%P"
+            && self.speaker_name.is_empty();
+        if !empty_page
+            && (markup.input_wait == archive_only
+                || (!markup.page_marker && !self.speaker_name.is_empty())
+                || markup.text.iter().all(|&c| c == 10))
         {
             return Err(TextError::Unsupported { pc });
         }
@@ -215,12 +224,20 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             .unwrap()
             .mark_read(p.line_id)
             .map_err(TextError::ReadLine)?;
+        next.control.pc = i.next_pc;
+        if empty_page {
+            host.complete_empty_page(was_read)
+                .map_err(TextError::Host)?;
+            next_text.current = None;
+            *self = next;
+            *state = next_text;
+            return Ok(ScriptStepOutcome::EmptyTextPageCompleted);
+        }
         next_text.history.append(TextHistoryEntry {
             script: script.to_vec(),
             line_id: p.line_id,
             raw_text: submission.raw_text.clone(),
         });
-        next.control.pc = i.next_pc;
         let (outcome, checkpoint) = if archive_only {
             let checkpoint = host
                 .archive_and_capture(&next, &next_text, &submission)

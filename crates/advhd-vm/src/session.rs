@@ -252,6 +252,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 pub enum ScriptStepOutcome {
     TextDispatched(crate::TextWait),
     TextArchived,
+    EmptyTextPageCompleted,
     WaitingForText(crate::TextWait),
     WaitingForAnimation,
     WaitingForSceneShake,

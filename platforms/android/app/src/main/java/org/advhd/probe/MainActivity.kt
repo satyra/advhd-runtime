@@ -73,6 +73,7 @@ class MainActivity : Activity() {
     private var gesturesDisabled = false
     private var restorePc: Int? = null
     private val dialogueHistory = mutableListOf<String>()
+    private var currentSpeaker = ""
     private val restoredSounds = mutableMapOf<String, String>()
     private val saves by lazy { getSharedPreferences("opening_checkpoint_v1", MODE_PRIVATE) }
 
@@ -319,6 +320,7 @@ class MainActivity : Activity() {
         subtitle.text = ""
         subtitle.visibility = android.view.View.VISIBLE
         showMessageBackground(false)
+        currentSpeaker = ""
         speaker.text = ""
         speaker.visibility = android.view.View.GONE
     }
@@ -537,15 +539,24 @@ class MainActivity : Activity() {
     private val poll = object : Runnable {
         override fun run() {
             if (!running) return
+            var hadEvent = false
             try {
                 val event = nativePoll()
-                if (event.isNotEmpty()) {
+                hadEvent = event.isNotEmpty()
+                if (hadEvent) {
                     when (event.substringBefore('\t')) {
                         "A" -> playAudio(event)
-                        "N" -> { speaker.text = event.substringAfter('\t'); speaker.visibility = if (dialogueHidden || speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE }
+                        "N" -> {
+                            currentSpeaker = event.substringAfter('\t')
+                            if (restorePc == null) {
+                                speaker.text = currentSpeaker
+                                speaker.visibility = if (dialogueHidden || currentSpeaker.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+                            }
+                        }
                         "F" -> stopAudio(event)
                         "S" -> android.util.Log.i("AdvHDText", "Native span preserved, presentation pending: " + event.substringAfter('\t'))
                         "H" -> dialogueHistory.add(event.substringAfter('\t'))
+                        "J" -> subtitle.text = ""
                         "K" -> showStoryChoices(event)
                         "C" -> capturedFrame = nativeBitmap(nativeTakeFrame())
                         "M" -> {
@@ -572,8 +583,7 @@ class MainActivity : Activity() {
                         "T" -> {
                             val fields = event.split('\t', limit = 7)
                             val pc = fields[2].toInt()
-                            val name = speaker.text.toString()
-                            dialogueHistory.add(if (name.isEmpty()) fields[6] else "$name\n${fields[6]}")
+                            dialogueHistory.add(if (currentSpeaker.isEmpty()) fields[6] else "$currentSpeaker\n${fields[6]}")
                             val script = fields[4]
                             val target = restorePc
                             if (target != null && (pc != target || script != restoreScript)) {
@@ -583,6 +593,7 @@ class MainActivity : Activity() {
                                 return
                             }
                             restorePc = null
+                            if (target != null) speaker.text = currentSpeaker
                             val pendingSounds = restoredSounds.values.toList()
                             restoredSounds.clear()
                             pendingSounds.forEach { playAudio(it) }
@@ -663,7 +674,10 @@ class MainActivity : Activity() {
                 releaseAudio()
                 nativeStop()
             }
-            if (running) handler.postDelayed(this, if (restorePc != null) 10 else 50)
+            if (running) {
+                if (restorePc != null && hadEvent) handler.post(this)
+                else handler.postDelayed(this, if (restorePc != null) 10 else 50)
+            }
         }
     }
     override fun onCreate(savedInstanceState: Bundle?) {

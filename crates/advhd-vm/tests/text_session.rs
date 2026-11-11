@@ -69,6 +69,11 @@ impl<'p, 'b: 'p> TextHost<'p, 'b> for Host {
         self.colors.push(current.was_read);
         Ok(Some(Rc::new(snapshot)))
     }
+    fn complete_empty_page(&mut self, was_read: bool) -> Result<(), Self::Error> {
+        self.finish_unvoiced_page()?;
+        self.colors.push(was_read);
+        Ok(())
+    }
 }
 fn body(text: &[u8], flag: u8) -> Vec<u8> {
     let mut b = vec![0x14, 0, 0, 0, 0, 0];
@@ -142,11 +147,54 @@ fn text_checkpoint_precedes_archival_and_all_dispatch_stays_waiting() {
 }
 
 #[test]
+fn empty_page_completes_without_user_input_or_history_entry() {
+    let bytes = body(b"%P", 0);
+    let program = NativeProgram::decode(&bytes, 8).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![false], 0).unwrap(), 4);
+    let mut text = TextState::default();
+    text.read_lines.insert(vec![83], ReadLines::new(1));
+    let mut host = Host {
+        reject_capture: true,
+        ..Default::default()
+    };
+    assert!(vm.step_text(&mut text, &mut host, &[83]).is_err());
+    assert_eq!(vm.control().pc(), 0);
+    assert!(!text.read_lines[&vec![83]].was_read(0).unwrap());
+    host.reject_capture = false;
+    assert_eq!(
+        vm.step_text(&mut text, &mut host, &[83]).unwrap(),
+        ScriptStepOutcome::EmptyTextPageCompleted
+    );
+    assert!(vm.pending_text().is_none());
+    assert_eq!(host.finishes, 1);
+    assert!(text.read_lines[&vec![83]].was_read(0).unwrap());
+    assert!(text.history.records().is_empty());
+    assert!(text.current.is_none());
+    vm.step(|_| None).unwrap();
+    assert_eq!(vm.control().flags(), &[true]);
+}
+
+#[test]
+fn text_without_page_marker_can_wait_with_empty_speaker() {
+    let bytes = body(b"Choose%K", 0);
+    let program = NativeProgram::decode(&bytes, 8).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 4);
+    let mut text = TextState::default();
+    text.read_lines.insert(vec![83], ReadLines::new(1));
+    let mut host = Host::default();
+    let result = vm.step_text(&mut text, &mut host, &[83]).unwrap();
+    assert!(matches!(result, ScriptStepOutcome::TextDispatched(_)));
+    assert!(!text.current.unwrap().markup.page_marker);
+    assert!(text.read_lines[&vec![83]].was_read(0).unwrap());
+    assert_eq!(text.history.records().len(), 1);
+}
+
+#[test]
 fn text_failures_leave_pc_read_history_and_host_unchanged() {
     for (value, flag, prepare, capture) in [
         (&b"One%K%P"[..], 1, false, false),
         (&b"One%O%K%P"[..], 0, false, false),
-        (&b"One%K"[..], 0, false, false),
+        (&b"One%K"[..], 0xff, false, false),
         (&b"\\n%K%P"[..], 0, false, false),
         (&b"\xff%K%P"[..], 0, false, false),
         (&b"One%K%P"[..], 0, true, false),

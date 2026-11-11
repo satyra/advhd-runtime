@@ -478,6 +478,7 @@ pub enum SceneUpdate<'a> {
         mode: u8,
         last: &'a mut Option<Frame>,
     },
+    ClearDialogue,
     Tick(u32),
 }
 
@@ -1019,7 +1020,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             // 37 -> 51CC20 and 39 -> 51CF40. Controller state only, no pixels.
             matches!(
                 index,
-                0 | 5..=7 | 9..=11 | 15..=17 | 22..=25 | 28 | 30..=32 | 36 | 37 | 38 | 39 | 100
+                0 | 5..=7 | 9..=11 | 14..=17 | 22..=25 | 28 | 30..=32 | 36 | 37 | 38 | 39 | 100
                     ..=102
             ) || index == 13
         }
@@ -1029,7 +1030,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 (
                     0 | 5..=7
                         | 9..=11
-                        | 15..=17
+                        | 14..=17
                         | 22
                         | 23..=24
                         | 25
@@ -1422,7 +1423,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         retain_history_checkpoints: bool,
         script: &'a str,
         scene: &'a SceneState<StandardGraphic<ImagePayload>, ()>,
-        audio: &'a OpeningAudioFixture,
+        audio: &'a mut OpeningAudioFixture,
         name: &'a NameFixture,
         graphics: &'a Host<'a>,
         component: &'a mut MessageComponent,
@@ -1535,6 +1536,17 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 .extend(["setMessageColor(previous_read)", "capture_archived_text"]);
             Ok(Some(saved))
         }
+        fn complete_empty_page(&mut self, was_read: bool) -> Result<(), Self::Error> {
+            AdvanceHost {
+                audio: self.audio,
+                message: self.component,
+                calls: self.calls,
+                clear_page: true,
+            }
+            .finish_unvoiced_page()?;
+            self.component.read_color = was_read;
+            Ok(())
+        }
     }
     let mut text_state = TextState::default();
     let mut script_units: Vec<u16> = script_identity.encode_utf16().collect();
@@ -1567,6 +1579,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         audio: &'a mut OpeningAudioFixture,
         message: &'a mut MessageComponent,
         calls: &'a mut Vec<&'static str>,
+        clear_page: bool,
     }
     impl TextAdvanceHost for AdvanceHost<'_> {
         type Error = &'static str;
@@ -1581,9 +1594,12 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             self.audio
                 .stop_literal_matches(&pattern, AudioStop::Immediate)
                 .map_err(|_| "voice stop failed")?;
-            self.message.text.clear();
             self.calls.push("stop_click_voice");
-            self.calls.extend(["clear_page", "stopClickWaitAnimation"]);
+            if self.clear_page {
+                self.message.text.clear();
+                self.calls.push("clear_page");
+            }
+            self.calls.push("stopClickWaitAnimation");
             Ok(())
         }
     }
@@ -1630,6 +1646,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         audio: audio.as_mut().unwrap(),
                         message: &mut message,
                         calls: &mut message_calls,
+                        clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
                     };
                     assert_eq!(
                         vm.advance_parallel_root_text(wait, &mut advance_host)
@@ -1808,6 +1825,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 audio: audio.as_mut().unwrap(),
                 message: &mut message,
                 calls: &mut message_calls,
+                clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
             };
             assert_eq!(
                 vm.advance_text(wait, &mut input_host).unwrap(),
@@ -1849,7 +1867,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 retain_history_checkpoints,
                 script: &script_identity,
                 scene: &scene,
-                audio: audio.as_ref().unwrap(),
+                audio: audio.as_mut().unwrap(),
                 name: &name_host,
                 graphics: &host,
                 component: &mut message,
@@ -1858,6 +1876,16 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             let result = vm
                 .step_text(&mut text_state, &mut text_host, &script_units)
                 .unwrap_or_else(|error| panic!("text at {location:?}: {error:?}"));
+            if result == ScriptStepOutcome::EmptyTextPageCompleted {
+                for event in audio.as_mut().unwrap().playback.drain(..) {
+                    on_audio(event);
+                }
+                if !update(SceneUpdate::ClearDialogue) {
+                    return false;
+                }
+                executed.push(0x14);
+                continue;
+            }
             if result == ScriptStepOutcome::TextArchived {
                 let record = text_state.history.records().back().unwrap();
                 let markup =
@@ -2486,6 +2514,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 10 => Some(CapturedTransition::ReverseStaggeredVerticalWipe),
                 11 => Some(CapturedTransition::VerticalSlide),
                 13 => Some(CapturedTransition::HorizontalSlide),
+                14 => Some(CapturedTransition::ReverseHorizontalSlide),
                 16 => Some(CapturedTransition::ZoomInTarget),
                 17 => Some(CapturedTransition::ZoomOutCapture),
                 23 => Some(CapturedTransition::TileReveal),
@@ -3393,7 +3422,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 &mut AdvanceHost {
                     audio: audio.as_mut().unwrap(),
                     message: &mut message,
-                    calls: &mut message_calls
+                    calls: &mut message_calls,
+                    clear_page: true,
                 }
             )
             .unwrap(),
