@@ -73,7 +73,8 @@ fn unsupported_configuration_preserves_pc_and_map() {
     let mut effects = BTreeMap::new();
     assert!(matches!(
         vm.step_noise(&mut effects, name),
-        Err(NoiseStepError::UnsupportedParameters { pc: 0 })
+        Err(NoiseStepError::UnsupportedParameters { pc: 0, operands })
+            if operands == code[1..92]
     ));
     assert_eq!(vm.control().pc(), 0);
     assert!(effects.is_empty());

@@ -240,6 +240,7 @@ pub enum NoiseStepError {
     },
     UnsupportedParameters {
         pc: usize,
+        operands: Vec<u8>,
     },
 }
 impl crate::NativeScriptVm<'_, '_> {
@@ -271,8 +272,13 @@ impl crate::NativeScriptVm<'_, '_> {
             0x56 => {
                 let parameters = NoiseParameters::parse(instruction.operands)
                     .map_err(|error| NoiseStepError::Parameters { pc, error })?;
-                let effect = NoiseEffect::from_parameters(parameters, &mut decode)
-                    .map_err(|_| NoiseStepError::UnsupportedParameters { pc })?;
+                let effect =
+                    NoiseEffect::from_parameters(parameters, &mut decode).map_err(|_| {
+                        NoiseStepError::UnsupportedParameters {
+                            pc,
+                            operands: instruction.operands.to_vec(),
+                        }
+                    })?;
                 effects.insert(effect.name.clone(), effect);
             }
             0x5c => {

@@ -2047,7 +2047,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 assert!(bytes.is_ascii());
                 bytes.iter().map(|b| u16::from(*b)).collect()
             })
-            .unwrap();
+            .unwrap_or_else(|error| panic!("named effect at {location:?}: {error:02x?}"));
             executed.push(location.opcode.unwrap());
             continue;
         }
