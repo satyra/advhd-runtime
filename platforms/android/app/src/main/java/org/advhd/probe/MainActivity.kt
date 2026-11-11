@@ -340,8 +340,10 @@ class MainActivity : Activity() {
         val slot = fields[1]
         val archive = fields[2]
         val music = archive == "Bgm.arc"
-        if (!systemCue && !music && restorePc != null) {
-            if (archive == "Voice.arc" || fields[5].toBooleanStrict()) restoredSounds[slot] = event
+        if (!systemCue && restorePc != null) {
+            if (music || archive == "Voice.arc" || fields[5].toBooleanStrict()) {
+                restoredSounds[slot] = event
+            }
             return
         }
         audioSlots[slot]?.let(::releaseVoice)
@@ -395,6 +397,7 @@ class MainActivity : Activity() {
             true
         }
         player.prepareAsync()
+        android.util.Log.d("AdvHDAudio", "prepare slot=$slot archive=$archive offset=${fields[3]}")
     }
 
     private fun stopAudio(event: String) {

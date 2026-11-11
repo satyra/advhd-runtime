@@ -1509,3 +1509,39 @@ fn real_opening_continues_through_courtyard_exchange() {
         &[0x66c9, 0x679e, 0x67f3, 0x68e0, 0x6945, 0x6ae6, 0x6b33, 0x6c16, 0x6d11, 0x6d78]
     );
 }
+
+#[test]
+#[ignore = "requires legally supplied original archives"]
+fn real_opening_continues_through_next_courtyard_scene() {
+    let mut pages = Vec::new();
+    let mut first_frame = None;
+    let mut moved = false;
+    assert!(advhd_probe::run_opening_scene_probe_with_updates(
+        &advhd_probe::OpeningFiles::from_env(),
+        advhd_probe::ProbeScope::through_next_courtyard_scene(),
+        |_, wait, can_continue, _| {
+            pages.push(wait.next_pc);
+            can_continue
+        },
+        |_| {},
+        |update| {
+            if moved {
+                return true;
+            }
+            if let advhd_probe::SceneUpdate::Motion { pc: 0x73b6, render } = update {
+                let pixels = render().argb;
+                if let Some(first) = &first_frame {
+                    moved = first != &pixels;
+                } else {
+                    first_frame = Some(pixels);
+                }
+            }
+            true
+        },
+    ));
+    assert_eq!(
+        &pages[100..],
+        &[0x706e, 0x70bb, 0x7209, 0x745e, 0x74cb, 0x7544, 0x75b5, 0x7652]
+    );
+    assert!(moved, "background movement during the original timer wait");
+}

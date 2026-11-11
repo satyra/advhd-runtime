@@ -57,6 +57,13 @@ pub struct ProbeScope {
     pub extended_stop: usize,
 }
 impl ProbeScope {
+    pub fn through_next_courtyard_scene() -> Self {
+        Self {
+            extended_stop: 0x7652,
+            ..Self::through_courtyard_exchange()
+        }
+    }
+
     pub fn through_courtyard_exchange() -> Self {
         Self {
             extended_stop: 0x6d78,
@@ -1924,7 +1931,7 @@ pub fn run_opening_scene_probe_with_updates(
                 );
                 if extended_stop > 1207 {
                     let mut completed = false;
-                    for _ in 0..1000 {
+                    for tick in 0..1000 {
                         if pacing_scene && !update(SceneUpdate::Tick(16)) {
                             return false;
                         }
@@ -1940,13 +1947,36 @@ pub fn run_opening_scene_probe_with_updates(
                                 shake_draws.push(offset);
                             }
                         }
-                        vm.advance_animations(&mut scene, 16, 16, -1);
+                        let finished = vm.advance_animations(&mut scene, 16, 16, -1);
                         vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                             .unwrap();
                         if vm.advance_transition(16).completion_event {
                             assert!(vm.consume_transition_completion(&mut host, true));
                         }
-                        if vm.advance_timers(16) != 0 {
+                        let timer_ready = vm.advance_timers(16) != 0;
+                        if pacing_scene
+                            && (finished != 0
+                                || ((tick % 4 == 3 || timer_ready)
+                                    && scene.layer_order().iter().any(|name| {
+                                        scene.layer(name).unwrap().payload.animations.is_running()
+                                    })))
+                        {
+                            let render = || {
+                                render_scene(
+                                    &scene,
+                                    &noise_effects,
+                                    host.face.as_deref(),
+                                    location.pc,
+                                )
+                            };
+                            if !update(SceneUpdate::Motion {
+                                pc: location.pc,
+                                render: &render,
+                            }) {
+                                return false;
+                            }
+                        }
+                        if timer_ready {
                             assert_eq!(vm.consume_timer_events(), 1);
                             completed = true;
                             break;
@@ -2027,6 +2057,11 @@ pub fn run_opening_scene_probe_with_updates(
             ))) => break,
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
+    }
+    if extended_stop == 0x7652 {
+        assert_eq!(vm.location().pc, extended_stop);
+        assert_eq!(text_state.history.records().len(), 109);
+        return true;
     }
     if extended_stop == 0x6d78 {
         assert_eq!(vm.location().pc, extended_stop);

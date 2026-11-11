@@ -75,6 +75,10 @@ pub struct PositionAnimationBank {
 }
 
 impl PositionAnimationBank {
+    pub fn is_running(&self) -> bool {
+        self.named.values().any(|animation| animation.running)
+    }
+
     /// This bank never enables or captures native 0x68-byte history snapshots.
     /// The verified zero setter preserves that invariant. Nonzero/negative
     /// limits require the full snapshot producer and are explicitly unsupported.
