@@ -31,15 +31,13 @@ fn session() -> &'static Mutex<Option<Session>> {
     SESSION.get_or_init(|| Mutex::new(None))
 }
 
-fn start(
-    root: String,
-    restore_script: String,
-    restore_to: jint,
-    choices: String,
-    initially_foreground: bool,
-) -> Result<(), String> {
-    let replay_choices = choices
+fn parse_replay_choices(choices: &str) -> Result<VecDeque<(String, usize, u16)>, &'static str> {
+    choices
         .lines()
+        // Android's XML preference serializer can indent after the trailing
+        // newline in checkpoints written by older releases.
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
         .map(|line| {
             let mut fields = line.split(':');
             match (fields.next(), fields.next(), fields.next(), fields.next()) {
@@ -51,7 +49,35 @@ fn start(
                 _ => Err("invalid saved choice record"),
             }
         })
-        .collect::<Result<VecDeque<_>, _>>()?;
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_choices_survive_android_xml_whitespace() {
+        let expected = VecDeque::from([("CO_11_SELECT".to_owned(), 169, 1)]);
+        for encoded in ["CO_11_SELECT:169:1", "CO_11_SELECT:169:1\n    "] {
+            assert_eq!(parse_replay_choices(encoded), Ok(expected.clone()));
+        }
+        assert!(parse_replay_choices("").unwrap().is_empty());
+        assert_eq!(
+            parse_replay_choices("CO_11_SELECT:169:1\ninvalid"),
+            Err("invalid saved choice record")
+        );
+    }
+}
+
+fn start(
+    root: String,
+    restore_script: String,
+    restore_to: jint,
+    choices: String,
+    initially_foreground: bool,
+) -> Result<(), String> {
+    let replay_choices = parse_replay_choices(&choices)?;
     let mut current = session().lock().map_err(|e| e.to_string())?;
     if current.is_some() {
         return Err("Session already running; close this activity before restarting".into());

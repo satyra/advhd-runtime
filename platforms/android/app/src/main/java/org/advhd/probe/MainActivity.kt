@@ -534,7 +534,8 @@ class MainActivity : Activity() {
             .setTitle("选择剧情路线")
             .setItems(options.map { it[1] }.toTypedArray()) { _, index ->
                 val id = options[index][0].toInt()
-                choiceHistory += "$script:$pc:$id\n"
+                val choice = "$script:$pc:$id"
+                choiceHistory = choiceHistory.trimEnd().let { if (it.isEmpty()) choice else "$it\n$choice" }
                 nativeChoose(pc, id)
                 choiceDialog = null
             }
