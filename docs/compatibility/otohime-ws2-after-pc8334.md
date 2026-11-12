@@ -731,3 +731,31 @@ AUTOREMOVE的首个T边界本来是黑图，下一动画tick才出现非黑画�
 最终工作区375通过、0失败、73 ignored；四项真实资源callback组合、三项idle/变换场景及原庭院timer专项另行通过。fmt、Clippy及含影片APK构建通过。ARM64 Probe34/34、native8/8、Lua35/35通过，Probe两组重叠不相加为独立覆盖；native对最后计时修复重新编译、设备执行。原自动／快捷各六次写入保留最新五格、鼠标ON/OFF及坐标、Voice.arc关联pan与点击重播、设置暂停／后台策略、独立capture、冷恢复继续均保持通过。
 
 影响范围：VM timer注册和回调批次，Probe公共timer调度，JNI持久轨迹／恢复边界，Android会话生命周期、存档字段与完整CPU位图更新，以及针对性测试和规格。`round93-final-cleanup.json` 确认设置与存档XML和测试前逐字节SHA相同，原1280×720/density240不变，测试包、私有夹具及round93设备临时文件已移除，主APK保留。回想未进入，未新增其它平台宿主。后续仍需调查window/transition/capture/parallel等callback等待组合、影片之后的可确定恢复、精确动画／音频相位及真机慢帧；这些未标为完成。
+
+### round94：影片后回调持久恢复、PNA 阻塞组合与慢帧归因
+
+基线 `f251f6d`。新增F1保存影片当次实际交付的EOF帧，并在J1中记录准备资源、播放PC/模式、原skip决定及结果引用；恢复不再打开或播放影片，直接校验并载入末帧，由Rust重建影片图层。格式、原始指令全部参数和范围见[影片规格](../WS2_MOVIE_PARAMETERS.md)。F1保存在应用私有filesDir，使用内容SHA256、严格长度/尺寸/版本校验和原子发布；不写原资源、不自动GC，不随会话结束删除。J1与F1共同构成此类自有存档，缺失任一依赖不能退化为旧PC重放。当前只支持已验证的1280×720自然EOF结果，不新增播放中存档、跳影片或寻址，也不将None当作成功帧。
+
+真实资源构造影片夹具复用原OP.cmv及原PNA，先播放再进入T2278、callback24、两次输入返回2323。CPU合成末帧只验证解码参数与接线，7项外部资源CPU回归（含其它等待夹具）通过。独立Android验收则真正执行原OP完整3238帧自然EOF；该次模拟器live约191秒，慢于约108.5秒媒体时长，不能冒称影片已稳定原速。T90/W89保存后外部force-stop，冷恢复的完整画面hash及缩略图与发布边界一致，正文两次／空页一次输入返回原剧情，恢复日志无第二次影片播放/EOF。原电影、派生末帧、构造ARC及截图只留本机和专用模拟器，不进入仓库。
+
+PNA等待从单Option扩展为带全局registration序号的FIFO，与callback竞争同一type10通知时只处理最早匹配注册。原处理器证据确认ready callback优先于旧mode1 wait，return不结束当批；新mode1 PNA wait yield后所有残留文本/PNA等待共同阻塞。callback内52仅允许已确认的空callback、mode1组合，限制持续覆盖yield后的callback上下文；旧mode2输入等待、并行及其它未知阻塞组合仍明确拒绝。Probe仅将callback会话的PNA阻塞纳入公共调度，每tick继续更新等待与图层；无callback原52专用路径保持既有行为。
+
+两个真实资源CPU场景均250个16ms tick验证：旧T2278＋callback新PNA等待，需要点旧页才显示callback53，再点回2323；独立st03旧PNA等待3秒＋st02回调2秒再新PNA2秒，要两条都完成才首次显示callback53，点后回原T2278。st03复制原ANA039A.PNA及其四个解码关键帧，未移除同层多轨MultipleTracks保护。原码、参数及替身边界见[PNA规格](../WS2_PNA_ANIMATION.md)；这些是合法原资源上的构造控制流，不冒称原自然剧情存在非空callback。
+
+慢帧只读分析：round93一次66.667ms呈现间隔同窗出现gfx QueueBufferDuration54.438ms、随后SyncWait43.060ms，而native render≤13.693ms/apply≤8.804ms；另一次33.333ms与apply约41ms同窗。证据支持不同长尾来自不同阶段，不支持统一归咎Rust或GC，也不足以据此再改生产节奏。此LD的部分SF条目frameReady晚于actual_present（两窗56/419、77/402），因此只把跨源同窗视为相关证据，不宣称精确一帧一一绑定。分析工具 `round94-slow-present-detail.py/json` 保留本机，本轮不为一次模拟器buffer queue长尾盲改核心渲染。
+
+最终候选包已验证新J1只依赖资源内容校验：私有fixture仅改变mtime、字节不变仍成功冷恢复；旧无journal存档继续拒绝不匹配的sample身份。F1不存在或末帧文件单字节损坏均在恢复中明确报错、不重播影片；还原原文件后T/W再次成功恢复。最初负向runner曾因ADB字符串参数转义失败而没有进入instrumentation，随后仅恢复已保留夹具重跑，不将那次无效调用当作通过，也未重新播放108秒原片。
+
+### round94 最终验收与影响范围
+
+本轮修改共享VM的PNA等待注册/回调调度、Probe的混合等待循环、Android JNI影片结果持久化和J1读档资源校验；未修改影片解码器或生产贴帧策略。专用实例为LDPlayer index10 `advhd-runtime-qa-20261111`，ADB `emulator-5574`、ro.serialno `005e2fff`，未操作Neko。最终含影片ARM64 APK SHA256为 `d277343b8592f70390fab7369656e7edad9844acebf95098bcf032260861a3bd`，测试APK为 `4ad48a573abba78451d54cfe6b21d87b116499ec1e3112addbf1eb7e0a4f477b`。
+
+工作区389通过、0失败、76项外部样本测试默认忽略；本轮另行执行真实资源callback套件7/7通过。fmt、工作区全target Clippy通过。两组PNA混合等待、影片后T/W冷恢复、F1缺失/坏hash拒绝与修复恢复、mtime-only J1恢复和无J1旧档资源拒绝均通过。旧callback/AUTOREMOVE外部force-stop读档、旋转、鼠标、声像、CPU瓦片与软件画面一致性回归通过。PC113045动态图标、设置暂停/恢复、后台OFF冻结/ON继续、slot90落盘冷读及点击继续保持通过。
+
+最终quiet prepare/cold实际呈现分别59.423/59.479 FPS，帧间隔median与p95均16.667ms、max均33.333ms，各4个>25ms间隔；queue p95/max为0.506/1.719ms、0.498/3.893ms，dequeue为10.351/12.439ms、10.194/11.354ms。native render median/p95为5.892/11.047ms、4.844/8.745ms，apply为6.798/12.193ms、6.393/9.741ms。本次未复现此前54ms queue长尾，不能据此宣称已消除偶发卡顿，亦不代表真机性能。
+
+证据保存在本机 `D:/codex/analysis/`：`round94-final-apk.json`、`round94-final-movie-qa.log`、`round94-movie-result.json`、`round94-pna-qa.log`、`round94-legacy-negative-final-qa.log`、`round94-key-qa.log`、`round94-journal-qa.log`、`round94-final-pacing-summary.json`、`round94-final-slow-detail.json`、`round94-workspace-final.log`、`round94-clippy-final.log`、`round94-real-callback-all.log`。商业资源、构造ARC、影片末帧和测试截图均不入库。
+
+剩余：window/parallel/transition/capture等等待组合、旧mode2 PNA与普通callback组合、同层多轨、repeat/3D参数仍不能据本轮推导；恢复仍是发布T/W边界而非点击瞬间的动画相位或音频游标。影片中途保存、跳过/寻址、F1回收、真机与其他版本仍未完成。回想继续跳过。
+
+最终设备ARM测试：Probe 34、native 13、Lua 35全部通过，证据`round94-arm-probe.log`、`round94-arm-native.log`、`round94-arm-lua.log`。`round94-final-cleanup.json/.log`确认player_settings和opening_checkpoint_v1与本轮安装前逐字节一致（SHA256分别ff56725254bc349db01f1c659a0a155253308e0d63f278fcda9a0f9d94797a8f、dc3d4a375ac9eb2ae7a7e41688bc3b0cb0d90d60154c2093e5185321c2de436b），影片帧目录恢复原空清单，测试夹具、设备round94临时文件与测试包已清理；保留上述最终主APK及原1280×720/density240。

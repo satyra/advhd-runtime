@@ -324,7 +324,7 @@ impl crate::NativeScriptVm<'_, '_> {
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
             || self.animations.waiting.is_some()
-            || self.pna_session.waiting.is_some()
+            || !self.pna_session.waiting.is_empty()
     }
 
     pub fn parallel_child_at_bound(&self) -> bool {
@@ -367,7 +367,7 @@ impl crate::NativeScriptVm<'_, '_> {
         let unsupported_cancel_wait = self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
-            || self.pna_session.waiting.is_some();
+            || !self.pna_session.waiting.is_empty();
         let transition_active = self.transition_active();
         let Some(parallel) = &mut self.parallel else {
             return Ok(true);
@@ -410,7 +410,7 @@ impl crate::NativeScriptVm<'_, '_> {
                 let unsupported_first_wait = self.pending_window.is_some()
                     || self.pending_capture.is_some()
                     || self.animations.waiting.is_some()
-                    || self.pna_session.waiting.is_some()
+                    || !self.pna_session.waiting.is_empty()
                     || self.transition.waiting;
                 if first && unsupported_first_wait
                     || dispatch.cancel_child_events && unsupported_cancel_wait

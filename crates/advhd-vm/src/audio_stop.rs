@@ -59,7 +59,7 @@ impl NativeScriptVm<'_, '_> {
             || self.transition.waiting
             || self.timer_wait_blocks_dispatch()
             || self.animations.waiting.is_some()
-            || self.pna_session.waiting.is_some()
+            || self.pna_wait_blocks_dispatch()
         {
             return self.step(|_| None).map_err(AudioStopError::Session);
         }

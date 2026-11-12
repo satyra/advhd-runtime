@@ -38,24 +38,22 @@ pub(crate) struct PnaCallback {
 }
 #[derive(Default, Clone)]
 pub(crate) struct PnaSession {
-    pub(crate) waiting: Option<PnaWait>,
+    pub(crate) waiting: VecDeque<PnaWait>,
     events: VecDeque<PnaEvent>,
     callbacks: Vec<PnaCallback>,
     next_registration: u64,
 }
 impl PnaSession {
+    pub(crate) fn has_input_wait(&self) -> bool {
+        self.waiting.iter().any(|wait| wait.accepts_input)
+    }
+
     pub(crate) fn has_callbacks(&self) -> bool {
         !self.callbacks.is_empty()
     }
 
     pub(crate) fn cancel_layer_registrations(&mut self, selector: &[u16]) {
-        if self
-            .waiting
-            .as_ref()
-            .is_some_and(|wait| wait.event.layer == selector)
-        {
-            self.waiting = None;
-        }
+        self.waiting.retain(|wait| wait.event.layer != selector);
         self.callbacks
             .retain(|callback| callback.event.layer != selector);
     }
@@ -99,7 +97,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.transition.waiting
             || self.timer_wait_blocks_dispatch()
             || self.animations.waiting.is_some()
-            || self.pna_session.waiting.is_some()
+            || self.pna_wait_blocks_dispatch()
         {
             return self.step(|_| None).map_err(PnaPlaybackError::Session);
         }
@@ -153,6 +151,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 .map_err(PnaPlaybackError::Name)?;
             (!target.is_empty()).then_some(target)
         };
+        if self.callback_active_context() && (callback.is_some() || p.mode != 1) {
+            return Err(PnaPlaybackError::Play(PnaPlayError::UnsupportedParameters));
+        }
         if callback.is_none() && p.mode == 3 {
             return Err(PnaPlaybackError::Play(PnaPlayError::UnsupportedParameters));
         }
@@ -185,12 +186,13 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 });
                 self.pna_session.next_registration += 1;
             } else if p.mode != 0 {
-                self.pna_session.waiting = Some(PnaWait {
+                self.pna_session.waiting.push_back(PnaWait {
                     registration: self.pna_session.next_registration,
                     event: PnaEvent { layer, animation },
                     accepts_input: p.mode == 2,
                 });
                 self.pna_session.next_registration += 1;
+                self.finish_callback_batch();
                 self.control.pc = i.next_pc;
                 return Ok(ScriptStepOutcome::AnimationDispatched {
                     from,
@@ -245,14 +247,15 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             let wait = self
                 .pna_session
                 .waiting
-                .as_ref()
-                .filter(|wait| wait.event == event);
-            if wait.is_some_and(|wait| {
+                .iter()
+                .position(|wait| wait.event == event);
+            if wait.is_some_and(|index| {
+                let wait = &self.pna_session.waiting[index];
                 callback
                     .as_ref()
                     .is_none_or(|callback| wait.registration < callback.registration)
             }) {
-                self.pna_session.waiting = None;
+                self.pna_session.waiting.remove(wait.unwrap());
             } else if let Some(callback) = callback {
                 callback.ready = true;
             }
@@ -279,21 +282,30 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         })
     }
 
-    /// Dispatches a native input event to the current PNA wait. Type 0
-    /// releases mode 2 while the animation keeps running.
+    /// Reports live PNA registrations, including those bypassed by a callback batch.
+    pub fn has_pending_pna_wait(&self) -> bool {
+        !self.pna_session.waiting.is_empty()
+    }
+
+    /// Ready callbacks bypass old registrations until the next script yield.
+    pub fn pna_wait_blocks_dispatch(&self) -> bool {
+        !self.callback_batch && self.has_pending_pna_wait()
+    }
+
+    /// Type 0 releases the first input-accepting PNA registration. Playback continues.
     pub fn dispatch_pna_input_event(&mut self, kind: u32) -> bool {
-        if kind == 0
-            && self
+        if kind == 0 {
+            if let Some(index) = self
                 .pna_session
                 .waiting
-                .as_ref()
-                .is_some_and(|wait| wait.accepts_input)
-        {
-            self.pna_session.waiting = None;
-            true
-        } else {
-            false
+                .iter()
+                .position(|wait| wait.accepts_input)
+            {
+                self.pna_session.waiting.remove(index);
+                return true;
+            }
         }
+        false
     }
 }
 
@@ -311,7 +323,7 @@ mod tests {
                 .map(|s| s.parse().unwrap())
                 .collect();
             let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 1);
-            vm.pna_session.waiting = Some(PnaWait {
+            vm.pna_session.waiting.push_back(PnaWait {
                 registration: 0,
                 event: PnaEvent {
                     layer: vec![1],
@@ -324,7 +336,7 @@ mod tests {
                 animation: vec![if v[1] == 1 { 2 } else { 3 }],
             });
             assert_eq!(vm.consume_pna_events(), 1);
-            assert_eq!(u32::from(vm.pna_session.waiting.is_some()), v[3]);
+            assert_eq!(u32::from(!vm.pna_session.waiting.is_empty()), v[3]);
             assert_eq!(vm.consume_pna_events(), 0);
         }
     }
@@ -408,7 +420,7 @@ mod tests {
         };
         for wait_first in [false, true] {
             let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
-            vm.pna_session.waiting = Some(PnaWait {
+            vm.pna_session.waiting.push_back(PnaWait {
                 registration: u64::from(!wait_first),
                 event: event.clone(),
                 accepts_input: false,
@@ -421,7 +433,7 @@ mod tests {
             });
             vm.pna_session.events.push_back(event.clone());
             vm.consume_pna_events();
-            assert_eq!(vm.pna_session.waiting.is_none(), wait_first);
+            assert_eq!(vm.pna_session.waiting.is_empty(), wait_first);
             assert_eq!(vm.pending_pna_callback().is_none(), wait_first);
         }
     }
@@ -458,7 +470,7 @@ mod tests {
                         ready,
                     });
                 }
-                vm.pna_session.waiting = Some(PnaWait {
+                vm.pna_session.waiting.push_back(PnaWait {
                     registration: 2,
                     event: PnaEvent {
                         layer: vec![97],
@@ -502,7 +514,7 @@ mod tests {
                         .collect::<Vec<_>>(),
                     [2]
                 );
-                assert!(vm.pna_session.waiting.is_none());
+                assert!(vm.pna_session.waiting.is_empty());
                 assert!(vm.has_pending_timer_wait());
                 // Native 520F50 deletes all same-primary records. Its following
                 // 5205A0 also deletes the other layer if that record was ready.
@@ -547,5 +559,74 @@ mod tests {
             }
             assert!(!scene.take_dirty());
         }
+    }
+
+    #[test]
+    fn same_name_waits_and_callbacks_keep_one_global_registration_order() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let event = PnaEvent {
+            layer: vec![1],
+            animation: vec![2],
+        };
+        for registration in [0, 2] {
+            vm.pna_session.waiting.push_back(PnaWait {
+                registration,
+                event: event.clone(),
+                accepts_input: false,
+            });
+        }
+        vm.pna_session.callbacks.push(PnaCallback {
+            registration: 1,
+            event: event.clone(),
+            target: vec![10],
+            ready: false,
+        });
+        vm.pna_session.events.push_back(event.clone());
+        vm.consume_pna_events();
+        assert_eq!(vm.pna_session.waiting.len(), 1);
+        assert_eq!(vm.pna_session.waiting[0].registration, 2);
+        assert!(vm.pending_pna_callback().is_none());
+        // A ready callback still owns the first matching registration until dispatch.
+        for _ in 0..2 {
+            vm.pna_session.events.push_back(event.clone());
+            vm.consume_pna_events();
+            assert_eq!(vm.pending_pna_callback().unwrap().0, [10]);
+            assert_eq!(vm.pna_session.waiting.len(), 1);
+        }
+        let mut saved = vm.clone();
+        vm.pna_session.remove_ready_callback();
+        vm.pna_session.events.push_back(event.clone());
+        vm.consume_pna_events();
+        assert!(!vm.has_pending_pna_wait());
+        // Checkpoints preserve the unconsumed earlier callback, independently.
+        saved.pna_session.events.push_back(event);
+        saved.consume_pna_events();
+        assert!(saved.has_pending_pna_wait());
+        assert!(saved.pending_pna_callback().is_some());
+    }
+
+    #[test]
+    fn two_same_name_blocking_completions_remove_one_wait_at_a_time() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let event = PnaEvent {
+            layer: vec![1],
+            animation: vec![2],
+        };
+        for registration in 0..2 {
+            vm.pna_session.waiting.push_back(PnaWait {
+                registration,
+                event: event.clone(),
+                accepts_input: false,
+            });
+        }
+        vm.pna_session.events.push_back(event.clone());
+        vm.consume_pna_events();
+        assert!(vm.pna_wait_blocks_dispatch());
+        assert_eq!(vm.pna_session.waiting[0].registration, 1);
+        vm.pna_session.events.push_back(event);
+        vm.consume_pna_events();
+        assert!(!vm.has_pending_pna_wait());
     }
 }

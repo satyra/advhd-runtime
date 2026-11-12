@@ -1746,6 +1746,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let mut callback_session = false;
     let mut timer_wait_ticks = 0;
     let mut timer_wait_pc = 0;
+    let mut pna_wait_pc = 0;
     while execution_passes < execution_budget {
         update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
         if !callback_session && vm.has_pna_callbacks() {
@@ -1793,14 +1794,26 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         // the old opcode-12-only wait loop.
         if extended_stop > 1207
             && (vm.timer_wait_blocks_dispatch()
+                || (callback_session && vm.pna_wait_blocks_dispatch())
                 || (timer_wait_ticks != 0 && vm.has_pending_animation_wait()))
             && !vm.callback_batch_active()
             && !vm.parallel_active()
             && parallel_text_wait.is_none()
         {
             timer_wait_ticks += 1;
-            assert!(timer_wait_ticks <= 1000, "timer exceeded frame budget");
-            if (pacing_scene || callback_session) && !update(SceneUpdate::Tick(16)) {
+            assert!(timer_wait_ticks <= 1000, "timed wait exceeded frame budget");
+            let pna_only_wait = !vm.timer_wait_blocks_dispatch() && vm.pna_wait_blocks_dispatch();
+            let wait_pc = if pna_only_wait {
+                pna_wait_pc
+            } else {
+                timer_wait_pc
+            };
+            let tick = if pna_only_wait {
+                SceneUpdate::EffectTick(16)
+            } else {
+                SceneUpdate::Tick(16)
+            };
+            if (pacing_scene || callback_session) && !update(tick) {
                 return false;
             }
             if vm.advance_scene_shake(16) {
@@ -1834,7 +1847,9 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             }
             vm.advance_timers(16);
             vm.consume_timer_events();
-            let batch_ready = !vm.has_pending_timer_wait() && !vm.has_pending_animation_wait();
+            let batch_ready = !vm.has_pending_timer_wait()
+                && !vm.has_pending_pna_wait()
+                && !vm.has_pending_animation_wait();
             if (pacing_scene || callback_session)
                 && async_scene_transition.is_none()
                 && (finished != 0
@@ -1844,9 +1859,9 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                                 scene.layer(name).unwrap().payload.animations.is_running()
                             }))))
             {
-                let render = || render_scene(&scene, &noise_effects, &host, timer_wait_pc);
+                let render = || render_scene(&scene, &noise_effects, &host, wait_pc);
                 if !update(SceneUpdate::Motion {
-                    pc: timer_wait_pc,
+                    pc: wait_pc,
                     render: &render,
                 }) {
                     return false;
@@ -1854,7 +1869,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             }
             continue;
         }
-        if !vm.timer_wait_blocks_dispatch() && !vm.has_pending_animation_wait() {
+        if !vm.timer_wait_blocks_dispatch()
+            && !vm.pna_wait_blocks_dispatch()
+            && !vm.has_pending_animation_wait()
+        {
             timer_wait_ticks = 0;
         }
         if let Some(wait) = parallel_text_wait {
@@ -2554,10 +2572,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             continue;
         }
         if include_pna_play && location.opcode == Some(0x52) {
-            let p = advhd_script::native_pna::PnaPlayParameters::parse(
-                vm.active_instruction().unwrap().unwrap().operands,
-            )
-            .unwrap();
+            let operands = vm.active_instruction().unwrap().unwrap().operands;
+            let p = advhd_script::native_pna::PnaPlayParameters::parse(operands).unwrap();
             let limits = StringLimits {
                 max_expansions: 128,
                 max_units: 32768,
@@ -2588,13 +2604,29 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     },
                     16,
                 )
-                .unwrap();
+                .unwrap_or_else(|error| {
+                    panic!("PNA playback at {location:?} operands={operands:02x?}: {error:?}")
+                });
             executed.push(0x52);
             if matches!(
                 outcome,
                 ScriptStepOutcome::Control(advhd_vm::StepOutcome::Advanced { .. })
             ) {
                 // Native mode 0 starts the clock without a script wait.
+                continue;
+            }
+            if callback_session {
+                pna_wait_pc = location.pc;
+                timer_wait_ticks = 0;
+                if let Some(wait) = vm.pending_text() {
+                    parallel_text_wait = Some(wait);
+                    if !update(SceneUpdate::ParallelTextVisible {
+                        id: wait.id,
+                        parallel: false,
+                    }) {
+                        return false;
+                    }
+                }
                 continue;
             }
             assert_eq!(

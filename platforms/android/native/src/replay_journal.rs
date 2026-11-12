@@ -182,6 +182,37 @@ impl Journal {
 mod tests {
     use super::*;
     #[test]
+    fn movie_prepare_mode_result_and_skip_replay_before_text_or_wait_boundary() {
+        for mode in [1, 2] {
+            for result in [format!("F1:{}", "ab".repeat(32)), "none".to_owned()] {
+                for boundary in ["T:CO_01:2278:1", "W:CO_01:2278:2:true"] {
+                    let play = format!("movie:1273:{mode}");
+                    let completion = format!("movie-result:1273:{mode}");
+                    let mut journal = Journal::new("").unwrap();
+                    journal.observe("prepare:OP.cmv");
+                    assert_eq!(journal.exchange("skip", "false"), "false");
+                    journal.observe(&play);
+                    assert_eq!(journal.exchange("skip", "false"), "false");
+                    assert_eq!(journal.exchange(&completion, &result), result);
+                    journal.observe(boundary);
+                    let saved = journal.snapshot().unwrap();
+                    let mut replay = Journal::new(&saved).unwrap();
+                    replay.observe("prepare:OP.cmv");
+                    assert_eq!(replay.exchange("skip", "true"), "false");
+                    replay.observe(&play);
+                    assert_eq!(replay.exchange("skip", "true"), "false");
+                    assert_eq!(replay.exchange(&completion, "unused-live-result"), result);
+                    assert!(!replay.at_target());
+                    replay.observe(boundary);
+                    assert!(replay.at_target());
+                    assert_eq!(replay.snapshot().unwrap(), saved);
+                    replay.finish_restore();
+                    assert_eq!(replay.exchange("p:3", "true"), "true");
+                }
+            }
+        }
+    }
+    #[test]
     fn idle_runs_replay_exactly_and_continue_after_target() {
         let mut journal = Journal::new("").unwrap();
         for _ in 0..10000 {
@@ -202,7 +233,7 @@ mod tests {
         assert_eq!(replay.exchange("p:2", "true"), "true");
     }
     #[test]
-    fn interleaved_idle_runs_are_compact_and_movie_disables_snapshots() {
+    fn interleaved_idle_runs_are_compact_and_disabling_rejects_snapshots() {
         let mut journal = Journal::new("").unwrap();
         assert!(!journal.restoring());
         for _ in 0..10000 {

@@ -181,7 +181,7 @@ impl NativeScriptVm<'_, '_> {
             || self.transition.waiting
             || self.timer_wait_blocks_dispatch()
             || self.animations.waiting.is_some()
-            || self.pna_session.waiting.is_some()
+            || self.pna_wait_blocks_dispatch()
             || self.has_pending_shake_wait()
         {
             return self.step(|_| None).map_err(ShakeError::Session);

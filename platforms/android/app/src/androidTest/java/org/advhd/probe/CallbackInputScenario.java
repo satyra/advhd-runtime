@@ -30,10 +30,12 @@ final class CallbackInputScenario {
         SharedPreferences settings=test.getTargetContext().getSharedPreferences("player_settings",0);
         SharedPreferences saves=test.getTargetContext().getSharedPreferences("opening_checkpoint_v1",0);
         Map<String,?> oldSettings=new HashMap<>(settings.getAll()),oldSaves=new HashMap<>(saves.getAll());
-        boolean auto=args.containsKey("autoremove_callback"),timer=args.containsKey("timer_callback"),textTimer=args.containsKey("text_timer_callback");
+        boolean textPna=args.containsKey("text_pna_callback"),pnaWaits=args.containsKey("pna_waits_callback");
+        int callbackPc=textPna||pnaWaits?53:41;
+        boolean movie=args.containsKey("movie_callback"),auto=args.containsKey("autoremove_callback"),timer=args.containsKey("timer_callback")||pnaWaits,textTimer=args.containsKey("text_timer_callback")||textPna;
         String phase=args.getString("callback_journal_phase","");
         boolean prepare=phase.equals("prepare"),cold=phase.equals("cold");
-        File fixture=new File(test.getTargetContext().getFilesDir(),textTimer?"pna-text-timer-input-fixture":timer?"pna-timer-input-fixture":auto?"pna-autoremove-input-fixture":"pna-callback-input-fixture");
+        File fixture=new File(test.getTargetContext().getFilesDir(),movie?"movie-callback-input-fixture":textPna?"pna-text-callback-input-fixture":pnaWaits?"pna-waits-callback-input-fixture":textTimer?"pna-text-timer-input-fixture":timer?"pna-timer-input-fixture":auto?"pna-autoremove-input-fixture":"pna-callback-input-fixture");
         try {
             active[0]=launch(test);Activity target=active[0];
             if(cold)require(fixture.isDirectory(),"Cold callback fixture is absent");
@@ -56,62 +58,113 @@ final class CallbackInputScenario {
                     Thread.sleep(4500);
                     require(originalWait.equals(get(target,"waitId"))&&Integer.valueOf(2278).equals(get(target,"currentPc"))&&"CO_01".equals(get(target,"currentScript")),"Ready timer consumed its pending source T without input");
                     await(test,target,()->get(target,"textReveal")==null,30000);click(test,target);
-                    boundary(test,target,41,"CALLBACK_TEST",null);
+                    boundary(test,target,callbackPc,"CALLBACK_TEST",null);
                     await(test,target,()->get(target,"textReveal")==null,30000);click(test,target);returned(test,target);
                 } else if(timer) {
-                    boundary(test,target,41,"CALLBACK_TEST",null);
+                    boundary(test,target,callbackPc,"CALLBACK_TEST",null);
                     await(test,target,()->get(target,"textReveal")==null,30000);click(test,target);
                     await(test,target,()->Integer.valueOf(2278).equals(get(target,"currentPc"))&&"CO_01".equals(get(target,"currentScript"))&&get(target,"waitId")!=null,10000);
                 } else if(auto)prepareAuto(test,target,saves);
-                else prepareCallback(test,target,saves);
+                else prepareCallback(test,target,saves,movie?300000:120000,movie?fixture:null);
+                if(movie)recordMovieOracles(target,saves,fixture);
             }
             if(!prepare&&!timer&&!textTimer) {
                 // Restart Activity before loading: no live callback stack may help replay.
                 close(test,active[0]);active[0]=launch(test);field("gameRoot").set(active[0],fixture);
-                if(auto)restoreAuto(test,active[0],saves);
+                if(args.containsKey("legacy_sample_negative")) {
+                    rejectLegacySample(test,active[0],saves);
+                    result.putString("stream","LEGACY_SAMPLE_REJECTED before native playback\n");
+                } else if(auto)restoreAuto(test,active[0],saves);
                 else {
-                    if(args.containsKey("callback_negative"))rejectCorruption(test,active[0],saves,fixture);
-                    restoreCallback(test,active[0],saves,90,false);
-                    if(!args.containsKey("callback_restore_t_only")) {
-                        close(test,active[0]);active[0]=launch(test);field("gameRoot").set(active[0],fixture);
-                        restoreCallback(test,active[0],saves,89,true);
+                    if(movie&&args.containsKey("movie_frame_error")) {
+                        rejectMovieFrame(test,active[0],args.getString("movie_frame_error"));
+                        result.putString("stream","MOVIE_FRAME_REJECTED "+args.getString("movie_frame_error")+"\n");
+                    } else {
+                        if(args.containsKey("callback_negative"))rejectCorruption(test,active[0],saves,fixture);
+                        restoreCallback(test,active[0],saves,90,false,movie?fixture:null);
+                        if(!args.containsKey("callback_restore_t_only")) {
+                            close(test,active[0]);active[0]=launch(test);field("gameRoot").set(active[0],fixture);
+                            restoreCallback(test,active[0],saves,89,true,movie?fixture:null);
+                        }
                     }
                 }
             }
-            result.putString("stream",textTimer?"Pending CO_01 PC2278 T survived its ready four-second timer; click1 entered CALLBACK_TEST PC41 and click2 returned directly to CO_01 PC2323 without W.\n":timer?"Original timer callback entered CALLBACK_TEST PC41 after the timed source wait; one click returned to CO_01 PC2278.\n":(auto?"AUTOREMOVE":"CALLBACK_TEST")+" journal "+(prepare?"prepared persisted snapshots for external force-stop":cold?"restored after external force-stop and Activity restarts":"saved and restored across Activity restarts")+"; "+(auto||args.containsKey("callback_restore_t_only")?"T replay":"T/W replay")+", frozen snapshot thumbnails, click count, original story return and marker rejection passed.\n");
+            if(!result.containsKey("stream"))result.putString("stream",textPna?"Pending CO_01 PC2278 T survived its ready PNA callback for 4.5s; click1 entered CALLBACK_TEST PC53 and click2 returned directly to CO_01 PC2323 without W.\n":pnaWaits?"Competing old/new PNA waits dispatched CALLBACK_TEST PC53 first; one click returned to CO_01 PC2278.\n":textTimer?"Pending CO_01 PC2278 T survived its ready four-second timer; click1 entered CALLBACK_TEST PC"+callbackPc+" and click2 returned directly to CO_01 PC2323 without W.\n":timer?"Original timer callback entered CALLBACK_TEST PC"+callbackPc+" after the timed source wait; one click returned to CO_01 PC2278.\n":(auto?"AUTOREMOVE":"CALLBACK_TEST")+" journal "+(prepare?"prepared persisted snapshots for external force-stop":cold?"restored after external force-stop and Activity restarts":"saved and restored across Activity restarts")+"; "+(auto||args.containsKey("callback_restore_t_only")?"T replay":"T/W replay")+", frozen snapshot thumbnails, click count, original story return and marker rejection passed.\n");
         }catch(Throwable error){result.putString("stream","FAILED: "+android.util.Log.getStackTraceString(error));result.putString("error",error.toString());}
         finally {
             if(active[0]!=null)close(test,active[0]);
             AutoSaveMarkerScenario.restore(settings,oldSettings);
             if(!prepare||result.containsKey("error"))AutoSaveMarkerScenario.restore(saves,oldSaves);
             require(settings.getAll().equals(oldSettings)&&(prepare||saves.getAll().equals(oldSaves)),"Callback QA did not restore original player data");
-            if(!prepare||result.containsKey("error"))removeFixture(fixture);
+            if((!prepare&&!movie)||result.containsKey("error"))removeFixture(fixture);
         }
         test.finish(result.containsKey("error")?Activity.RESULT_CANCELED:Activity.RESULT_OK,result);
     }
-    private static void prepareCallback(Instrumentation test,Activity target,SharedPreferences saves)throws Exception {
-        boundary(test,target,24,"CALLBACK_TEST","Callback");
-        save(test,target,saves,90);String t=saves.getString("slot_90_journal","");
+    private static void prepareCallback(Instrumentation test,Activity target,SharedPreferences saves,long timeout,File movieFixture)throws Exception {
+        boundary(test,target,24,"CALLBACK_TEST","Callback",timeout);
+        save(test,target,saves,90);if(movieFixture!=null)recordMovieHash(target,movieFixture,90);String t=saves.getString("slot_90_journal","");
         rejectMarker(test,target,saves);
         Object first=get(target,"waitId");click(test,target);
         await(test,target,()->get(target,"waitId")!=null&&!first.equals(get(target,"waitId"))&&journalReady(target),10000);
         requireText(target,"");
         require(Integer.valueOf(24).equals(get(target,"currentPc"))&&"CALLBACK_TEST".equals(get(target,"currentScript")),"First callback click returned prematurely");
         require(((TextView)get(target,"subtitle")).getVisibility()==View.VISIBLE&&((TextView)get(target,"subtitle")).isClickable(),"Empty W page lost click area");
-        save(test,target,saves,89);require(!t.equals(saves.getString("slot_89_journal","")),"T and W snapshots share a journal");
+        save(test,target,saves,89);if(movieFixture!=null)recordMovieHash(target,movieFixture,89);require(!t.equals(saves.getString("slot_89_journal","")),"T and W snapshots share a journal");
         Object second=get(target,"waitId");Thread.sleep(350);require(second.equals(get(target,"waitId")),"W advanced without input");
         click(test,target);returned(test,target);
     }
-    private static void restoreCallback(Instrumentation test,Activity target,SharedPreferences saves,int slot,boolean blank)throws Exception {
+    private static void restoreCallback(Instrumentation test,Activity target,SharedPreferences saves,int slot,boolean blank,File movieFixture)throws Exception {
         load(test,target,slot);boundary(test,target,24,"CALLBACK_TEST",blank?"":"Callback");
         require(saves.getString("slot_"+slot+"_journal","").equals(get(target,"checkpointJournal")),"Restored boundary journal differs");
         requireThumbnail(target,saves,slot);
+        if(movieFixture!=null)requireMovieOracle(target,movieFixture,slot);
         if(!blank) {
             Object first=get(target,"waitId");click(test,target);
             await(test,target,()->get(target,"waitId")!=null&&!first.equals(get(target,"waitId"))&&journalReady(target),10000);requireText(target,"");
             require("CALLBACK_TEST".equals(get(target,"currentScript")),"Restored T skipped its W input");
         }
         click(test,target);returned(test,target);
+    }
+    private static void recordMovieHash(Activity target,File fixture,int slot)throws Exception {
+        Files.write(new File(fixture,"movie-slot-"+slot+".hash").toPath(),Integer.toString(hash(image(target,"checkpointImage"))).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+    private static void recordMovieOracles(Activity target,SharedPreferences saves,File fixture)throws Exception {
+        for(int slot:new int[]{90,89}) {
+            String journal=saves.getString("slot_"+slot+"_journal","");
+            require(journal.contains("movie-result:")&&journal.contains("F1:"),"Movie callback journal omitted retained EOF frame");
+            Files.write(new File(fixture,"movie-slot-"+slot+".thumbnail").toPath(),saves.getString("slot_"+slot+"_thumbnail","").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        android.util.Log.i("AdvHDQA","Movie callback live T90/W89 frozen image oracles persisted");
+    }
+    private static void requireMovieOracle(Activity target,File fixture,int slot)throws Exception {
+        Bitmap scaled=Bitmap.createScaledBitmap(image(target,"checkpointImage"),160,90,true);ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+        require(scaled.compress(Bitmap.CompressFormat.JPEG,80,bytes),"Movie snapshot JPEG failed");scaled.recycle();
+        String expected=new String(Files.readAllBytes(new File(fixture,"movie-slot-"+slot+".thumbnail").toPath()),java.nio.charset.StandardCharsets.UTF_8);
+        require(expected.equals(android.util.Base64.encodeToString(bytes.toByteArray(),android.util.Base64.NO_WRAP)),"Cold movie callback image differs from live slot "+slot);
+        int expectedHash=Integer.parseInt(new String(Files.readAllBytes(new File(fixture,"movie-slot-"+slot+".hash").toPath()),java.nio.charset.StandardCharsets.UTF_8));
+        require(hash(image(target,"checkpointImage"))==expectedHash,"Cold movie callback full frame hash differs from live slot "+slot);
+        require(get(target,"movie")==null,"Cold movie callback opened a decoder");
+        android.util.Log.i("AdvHDQA","Movie callback cold image matched live slot="+slot+" hash="+hash(image(target,"checkpointImage")));
+    }
+    private static void rejectLegacySample(Instrumentation test,Activity target,SharedPreferences saves) {
+        String journal=saves.getString("slot_90_journal",null),sample=saves.getString("slot_90_sample",null);
+        require(journal!=null&&sample!=null,"Legacy negative requires an owned prepared test slot");
+        require(saves.edit().putString("slot_90_journal","").putString("slot_90_sample","legacy-QA-mismatched-sample").commit(),"Cannot prepare legacy mismatch");
+        try {
+            String[] status={null};
+            test.runOnMainSync(()->{
+                invoke(target,"loadCheckpoint",new Class<?>[]{int.class},90);
+                status[0]=((TextView)get(target,"status")).getText().toString();
+            });
+            require(status[0].contains("\u6e38\u620f\u8d44\u6e90\u4e0e\u5b58\u6863\u8bb0\u5f55\u4e0d\u5339\u914d"),"Legacy mismatched sample was not rejected: status="+status[0]+" disabled="+get(target,"dataActionsDisabled")+" pc="+saves.getInt("slot_90_pc",-1)+" journal="+saves.getString("slot_90_journal",null)+" sample="+saves.getString("slot_90_sample",null));
+            require(get(target,"currentPc")==null&&get(target,"waitId")==null&&get(target,"movie")==null,"Legacy mismatch started runtime playback");
+        } finally {require(saves.edit().putString("slot_90_journal",journal).putString("slot_90_sample",sample).commit(),"Cannot restore legacy negative slot");}
+    }
+    private static void rejectMovieFrame(Instrumentation test,Activity target,String expected)throws Exception {
+        load(test,target,90);
+        await(test,target,()->((TextView)get(target,"status")).getText().toString().contains(expected),180000);
+        require(get(target,"currentPc")==null&&get(target,"waitId")==null,"Invalid movie frame advanced the script");
+        require(get(target,"movie")==null,"Invalid movie frame opened a decoder");
     }
     private static void prepareAuto(Instrumentation test,Activity target,SharedPreferences saves)throws Exception {
         boundary(test,target,2278,"CO_01",null);
@@ -133,8 +186,9 @@ final class CallbackInputScenario {
         android.util.Log.i("AdvHDQA","Restored AUTOREMOVE original T cleared after "+(SystemClock.uptimeMillis()-began)+"ms");
         require(wait.equals(get(target,"waitId")),"Restored AUTOREMOVE consumed the original T wait");await(test,target,()->get(target,"textReveal")==null,30000);click(test,target);returned(test,target);
     }
-    private static void boundary(Instrumentation test,Activity target,int pc,String script,String text)throws Exception {
-        await(test,target,()->Integer.valueOf(pc).equals(get(target,"currentPc"))&&script.equals(get(target,"currentScript"))&&get(target,"waitId")!=null&&(text==null||get(target,"textReveal")==null)&&journalReady(target)&&!(boolean)get(target,"restoringJournal"),120000);
+    private static void boundary(Instrumentation test,Activity target,int pc,String script,String text)throws Exception {boundary(test,target,pc,script,text,120000);}
+    private static void boundary(Instrumentation test,Activity target,int pc,String script,String text,long timeout)throws Exception {
+        await(test,target,()->Integer.valueOf(pc).equals(get(target,"currentPc"))&&script.equals(get(target,"currentScript"))&&get(target,"waitId")!=null&&(text==null||get(target,"textReveal")==null)&&journalReady(target)&&!(boolean)get(target,"restoringJournal"),timeout);
         require((boolean)get(target,"callbackRequiresJournal"),"Callback journal requirement was absent");
         require(((Button)get(target,"saveButton")).isEnabled(),"Published journal left save disabled");
         if(text!=null)requireText(target,text);

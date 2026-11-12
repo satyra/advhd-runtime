@@ -117,7 +117,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             return Ok(ScriptStepOutcome::WaitingForText(wait));
         }
         self.validate_callback_instruction()?;
-        if self.pna_session.waiting.is_some() {
+        if self.pna_wait_blocks_dispatch() {
             return Ok(ScriptStepOutcome::WaitingForPnaAnimation);
         }
         if self.animations.waiting.is_some() {

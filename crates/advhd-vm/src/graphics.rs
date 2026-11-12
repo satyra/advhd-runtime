@@ -189,7 +189,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.transition.waiting
             || self.timer_wait_blocks_dispatch()
             || self.animations.waiting.is_some()
-            || self.pna_session.waiting.is_some()
+            || self.pna_wait_blocks_dispatch()
         {
             return self
                 .step_with_scene(scene, resolve_script)
@@ -396,7 +396,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.transition.waiting
             || self.timer_wait_blocks_dispatch()
             || self.animations.waiting.is_some()
-            || self.pna_session.waiting.is_some()
+            || self.pna_wait_blocks_dispatch()
             || self.has_pending_shake_wait()
         {
             return self.step(|_| None).map_err(GraphicsStepError::Session);
@@ -456,7 +456,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.transition.waiting
             || self.timer_wait_blocks_dispatch()
             || self.animations.waiting.is_some()
-            || self.pna_session.waiting.is_some()
+            || self.pna_wait_blocks_dispatch()
             || self.location().opcode != Some(0x34)
         {
             return self.step_with_graphics(scene, host, state, limits, |_| None);

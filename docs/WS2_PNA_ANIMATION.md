@@ -182,3 +182,23 @@ VM 回归覆盖旧 timer 下嵌入 callback、return 后同批继续、批次结
 真实资源构造 timer 回归复用原 PNA 资源、原关键帧子程序和原 CO_01 首句，保留 round92 两个夹具的字节布局。新增夹具在 2 秒 PNA 非空 callback 注册后创建 `old` 3 秒 timer 并等待，暂未显示主线首句；callback 创建 `new` 2 秒 timer 并等待，再提交 `Callback%K%P`。CPU 外部测试实测第 250 个 16ms tick 首次显示 `CALLBACK_TEST PC41`，单次输入执行 return、原跳转并到 `CO_01 PC2278`。这证明 PNA 在旧 timer 阻塞中仍推进、callback 约第 125 tick 进入后可创建新 timer 并 yield，不能等旧 timer 完成才进入 callback（否则约第 313 tick 才会显示）。构造包 `round93-timer-{opening,calls}.arc` 与日志 `round93-real-pna-timer.log` 仅留本机，非商业自然剧情；Android 需单独验收，不能用此 CPU 结果代替。原双文本 callback 与 AUTOREMOVE 的两条外部回归也通过。
 
 Android 后续独立验收通过 `CALLBACK_TEST PC41 → CO_01 PC2278` 的旧timer组合。另一个真实资源构造场景先保留原PC2278文本，再由callback创建timer：CPU确认250tick后仍因旧文本等待而停留；专用APK保持原页与token，先点旧页才进入callback PC41，再点击直接回原PC2323。这条路径没有W事件，因为旧文本在新正文提交前已经消费。Probe在timer yield恢复旧文本注册时同步恢复原页poll，不把它误判为仅timer阻塞，也不跳过旧输入。此处文字补充的是已执行的独立验收，不改变上段CPU证据的性质。
+
+### round94：callback 与 PNA mode1 阻塞等待
+
+本节扩展上述 PNA mode1 等待限制，旧 PNA mode2 输入等待、window、transition、capture、图层属性动画、shake 和并行 callback 上下文仍保留显式拒绝。mode2 的原 type0 上层选中记录删除路径尚未在本组合完整验证，不能仅凭先进入 callback 的观测扩大支持。原 EXE 哈希不变。本机 `round94-callback-pna-wait-oracle.py/json` 执行原 `471900` 调度器、`460E90` PNA handler、`4565C0` return、`46C3A0/46C520` call/return、`51FFF0/520210` 注册以及 `5204C0/520600` 阻塞和事件匹配。场景查找 `4974C0` 返回构造的类型2图层，实际播放 `4D5690` 返回成功；参数解码、字符串、资源等替身沿用前述明确边界，fast-skip 返回0，marker 返回yield。完成 type10 事件由实验显式提供，这不是原动画时钟或原窗口验收。
+
+空 callback 的 `52` 参数布局不变：图层与动画名称、LE f32 duration、i16 repeat、f32 delay、u8 mode、NUL callback。mode1 在播放成功后注册 `context0 / field0c=0 / event10 / 双名称 / kind0 / input_accept=0`，handler 返回1形成批次边界。非空 callback 的固定 kind2 异步注册规则保持不变。新接入的 callback 活动上下文内 `52` 仅允许展开后空 callback、mode1、既有非负时长及 repeat0 等已验证参数组合；mode0、mode2、非空 callback 等尚未验证的组合在准备帧或播放前拒绝；等待 yield 后恢复执行仍检查此参数限制。
+
+已有 mode1 PNA wait 时，ready callback 先进入。callback 直接 return 后同一批继续 caller marker，旧 wait 不删除，下一批重新阻塞。callback 新建 mode1 wait 会 yield，旧、新 wait 同时留在事件链；不论 old→new 或 new→old 完成，都须全部等待删除才能 return。同双名称的两条阻塞注册由两个完成事件依次删除，每个事件只消费最早的一条。阻塞注册与 callback 使用同一个 registration 次序；较早 callback 已 ready 但尚未派发时，重复完成事件仍命中它，不能跨过它释放较晚同名 wait。重新播放同一轨道不凭空生成第二个完成事件，因此同名等待可能持续阻塞，不能把重复注册合并成一个。
+
+`round94-callback-pna-two-ready-oracle.py/json` 以不同图层的两条 ready callback 验证连续两个调度批次均可抢先进入旧 PNA wait，第三批才被旧 wait 阻塞。`round94-callback-pna-text-oracle.py/json` 和 `round94-callback-text-pna-oracle.py/json` 分别执行旧 PNA + 新正文、旧正文 + 新 PNA：任一新等待 yield 后全部残留注册重新阻塞，完成 PNA 不会消费正文，return 不恢复旧页。这两组使用原 text handler，但正文渲染仍为替身，具名 type0 完成事件直接提供。
+
+Rust 将 PNA 阻塞注册由单个 Option 改为 FIFO，完成事件仍独立排队，按双名称及全局 registration 与 callback 比较后只处理一条。`has_pending_pna_wait()` 报告真实注册，宿主调度使用 `pna_wait_blocks_dispatch()`；首批绕过阻塞时动画时钟与事件消费继续运行。成功注册新 mode1 wait 后调用 `finish_callback_batch()`，同时恢复先前暂存的正文等待供宿主重新建立 poll。VM clone 独立保留所有注册、首批状态和未消费事件，图层取消删除该层全部阻塞及 callback 注册，不删除已经发出的完成通知。
+
+VM 回归覆盖旧 PNA wait 的 return 后同批推进、批次恢复阻塞、新旧 PNA 两种完成顺序、同名 FIFO、callback 与 wait 的交错次序、两阶段 clone、旧正文 + 新 PNA yield、新正文 + 旧 PNA，以及未验证 callback `52` 参数在准备资源前拒绝。原码实验与合成 VM 测试不代替设备结果。
+
+真实资源 CPU 构造回归复用原 ANA039A.PNA 和原关键帧程序。`round94-text-pna-{opening,calls}.arc` 保留原 CO_01 PC2278 正文；2秒 callback 进入后重播 st02_ANIME，空 callback、mode1、2秒。第250个16ms tick 动画已完成但旧正文仍阻塞，首次输入才显示 CALLBACK_TEST PC53，第二次输入回 CO_01 PC2323。`round94-pna-waits-{opening,calls}.arc` 在原 ANA039A.ws2 的 return（PC0xB1）前加入同资源、原34选项1/1的独立 st03 图层；原51的四组 frame/fraction/flag `(0,0,false)、(1,0.25,false)、(2,0.5,false)、(3,0.75,false)` 复制到 st03_OLD，原四键及调用顺序保留。root 的 st02_ANIME 2秒 callback 与 st03_OLD 3秒 mode1 wait 并存，callback 再播放 st02_ANIME 2秒 mode1；第250tick首次显示 CALLBACK_TEST PC53，一次输入回原 CO_01 PC2278。若 callback 被旧3秒等待拦住，新等待结束应约在第313tick；实测250tick证明旧等待被抢先派发。这是构造脚本复用真实资源，不是商业自然剧情。
+
+同层多轨仍由原有 `MultipleTracks` 支持边界拒绝，以上双等待特意使用独立图层，不为测试删除该保护。普通速度0下的两条新增 CPU 外部测试和原正文／AUTOREMOVE／timer／movie callback 共7条外部回归通过，记录在本机 `round94-real-{text-pna,pna-waits,callback-all}.log`。持久化与 Android 需分别验收，不能以这些 CPU 结果代替；其他速度与快进的精确时长不在此次新证据范围。
+
+round94专用Android验收（effect_speed=0）：旧T2278＋callback新PNA完成后仍等待原文本输入，同token停留4.5秒，点击进入callback PC53，再点击返回原PC2323；独立图层旧PNA＋callback新PNA等待均完成后到callback PC53，点击回到原T2278。两场景均使用本机原资源构造夹具，不是原自然剧情新增非空callback的发现。测试前后设置prefs字节精确恢复。其他演出速度及未列明等待族不能据此标为已验证。

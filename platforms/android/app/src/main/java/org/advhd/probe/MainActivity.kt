@@ -39,7 +39,7 @@ import kotlin.math.roundToInt
  */
 class MainActivity : Activity() {
     companion object { init { System.loadLibrary("advhd_android_probe") } }
-    private external fun nativeStart(root: String, script: String, restoreTo: Int, restoreMarker: Int, choices: String, foreground: Boolean, journal: String)
+    private external fun nativeStart(root: String, script: String, restoreTo: Int, restoreMarker: Int, choices: String, foreground: Boolean, journal: String, checkpointRoot: String)
     private external fun nativeChoose(pc: Int, id: Int)
     private external fun nativeForeground(foreground: Boolean)
     private external fun nativePoll(): String
@@ -934,15 +934,18 @@ class MainActivity : Activity() {
         val pc = checkpointPc(slot) ?: return
         val script = saves.getString(checkpointKey(slot, "script"), "CO_01") ?: "CO_01"
         val savedSample = saves.getString(checkpointKey(slot, "sample"), null)
+        val journal = saves.getString(checkpointKey(slot, "journal"), "").orEmpty()
         val beforeRouteArchive = script.startsWith("CO_") || script in setOf("ANNA_1_01", "ANNA_1_02", "ANNA_1_03")
         val matchesAddedRouteArchive = beforeRouteArchive && savedSample == sampleIdentity(pc, script, missingRouteArchive = true)
-        if (savedSample != sampleIdentity(pc, script) && !matchesAddedRouteArchive) {
+        // Journal saves validate resource contents in Rust; copying identical files
+        // can change their timestamps without changing the saved game.
+        if (journal.isEmpty() && savedSample != sampleIdentity(pc, script) && !matchesAddedRouteArchive) {
             status.text = "游戏资源与存档记录不匹配"
             return
         }
         try {
             val choices = saves.getString(checkpointKey(slot, "choices"), "").orEmpty()
-            startOpening(pc, script, choices, saves.getInt(checkpointKey(slot, "marker"), 0), saves.getString(checkpointKey(slot, "journal"), "").orEmpty())
+            startOpening(pc, script, choices, saves.getInt(checkpointKey(slot, "marker"), 0), journal)
             playSystemCue("qload")
         } catch (e: IllegalStateException) {
             status.text = "读档失败：${e.message}"
@@ -1077,7 +1080,7 @@ class MainActivity : Activity() {
         }
         nativeEffectSpeed(settings.getInt("effect_speed", 0))
         nativeClickVoice(settings.getBoolean("click_voice", false))
-        nativeStart(gameRoot.absolutePath, script, target ?: 0, marker, choices, foreground, journal)
+        nativeStart(gameRoot.absolutePath, script, target ?: 0, marker, choices, foreground, journal, File(filesDir, "movie-checkpoints").absolutePath)
         ownsNativeSession = true
         running = true
         status.text = if (target == null) "正在开始游戏…" else "正在恢复存档…"

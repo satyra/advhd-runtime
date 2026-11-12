@@ -36,6 +36,8 @@ fn session() -> &'static Mutex<Option<Session>> {
     SESSION.get_or_init(|| Mutex::new(None))
 }
 
+// These fields mirror the JNI startup contract, including the private checkpoint directory.
+#[allow(clippy::too_many_arguments)]
 fn start(
     root: String,
     restore_script: String,
@@ -44,6 +46,7 @@ fn start(
     choices: String,
     initially_foreground: bool,
     journal: String,
+    checkpoint_root: String,
 ) -> Result<(), String> {
     if restore_to < 0 || restore_marker < 0 {
         return Err("Negative checkpoint PC or marker ordinal".into());
@@ -649,6 +652,10 @@ fn start(
                             }
                         }
                         advhd_probe::SceneUpdate::MoviePrepare { resource } => {
+                            if journal_restore.get() {
+                                // The recorded EOF frame supplies the movie layer on replay.
+                                return true;
+                            }
                             if events.send((format!("Q\t{resource}"), None)).is_err() {
                                 return false;
                             }
@@ -660,11 +667,21 @@ fn start(
                             }
                         }
                         advhd_probe::SceneUpdate::MoviePlay { pc, mode, last } => {
-                            assert!(
-                                !journal_restore.get(),
-                                "movie final frames are unsupported by checkpoint journals"
-                            );
-                            journal.borrow_mut().disable();
+                            let identity = format!("movie-result:{pc}:{mode}");
+                            if journal_restore.get() {
+                                let token = journal.borrow_mut().exchange(&identity, "");
+                                *last = crate::movie_checkpoint::load(
+                                    Path::new(&checkpoint_root),
+                                    &token,
+                                )
+                                .unwrap_or_else(|error| {
+                                    panic!("movie checkpoint at PC{pc}: {error}")
+                                });
+                                native_progress(&format!(
+                                    "movie checkpoint restored pc={pc} token={token}"
+                                ));
+                                return true;
+                            }
                             if events
                                 .send((format!("U\t{pc}\t{mode}\t{}", replaying.get()), None))
                                 .is_err()
@@ -673,6 +690,17 @@ fn start(
                             }
                             match wait_movie(&input, &foreground) {
                                 Some(Ok(frame)) => {
+                                    let token = crate::movie_checkpoint::store(
+                                        Path::new(&checkpoint_root),
+                                        frame.as_ref(),
+                                    )
+                                    .unwrap_or_else(|error| {
+                                        panic!("movie checkpoint at PC{pc}: {error}")
+                                    });
+                                    journal.borrow_mut().exchange(&identity, &token);
+                                    native_progress(&format!(
+                                        "movie checkpoint stored pc={pc} token={token}"
+                                    ));
                                     *last = frame;
                                     true
                                 }
@@ -1155,6 +1183,7 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
     choices: JString,
     foreground: jboolean,
     journal: JString,
+    checkpoint_root: JString,
 ) {
     native_progress("nativeStart entered");
     let result = (|| -> Result<(), String> {
@@ -1162,6 +1191,10 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
         let script = String::from(env.get_string(&restore_script).map_err(|e| e.to_string())?);
         let choices = String::from(env.get_string(&choices).map_err(|e| e.to_string())?);
         let journal = String::from(env.get_string(&journal).map_err(|e| e.to_string())?);
+        let checkpoint_root = String::from(
+            env.get_string(&checkpoint_root)
+                .map_err(|e| e.to_string())?,
+        );
         native_progress(&format!(
             "nativeStart parsed journal_bytes={} pc={restore_to}",
             journal.len()
@@ -1174,6 +1207,7 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
             choices,
             foreground != 0,
             journal,
+            checkpoint_root,
         )
     })();
     if let Err(e) = result {

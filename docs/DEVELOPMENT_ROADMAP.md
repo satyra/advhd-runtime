@@ -22,6 +22,7 @@ Android 正处于 R4 的实现与验收阶段。当前兼容性范围是《少�
 - **已验证（round92限定范围）**：普通非空PNA callback进入共享WS2调用栈，新正文追加等待；首次点击清当前P页、空页第二次点击返回原剧情，不自动恢复旧正文。AUTOREMOVE按原清层／事件注册规则执行。真实资源构造CPU及专用APK验证，原自然剧情仍无非空callback样本。首次callback注册即禁用当前session尚不能可靠重放的持久写档，普通样本存读档保持回归。
 - **已验证（round92专用模拟器）**：定位RenderThread同步／全图上传瓶颈，改为仅上传变化的256px瓦片并保留完整CPU画面。SurfaceFlinger实际呈现由约27fps升至57–58fps，P95帧间隔由50ms降至16.7ms；仍有偶发慢帧，不宣称所有帧达标或真机60fps。CPU画面和软件绘制精确一致，正常硬件非整数缩放存在至多1LSB采样舍入差，边界无额外差异。
 - **已验证（round93限定范围）**：回调正文T与空页W边界可保存J1语义轨迹，并在专用模拟器外部杀进程后分别恢复，保持两次／一次输入与原剧情返回。旧timer被PNA callback打断、新旧timer共同等待、旧文本与callback timer共同等待已按原码接入；其它阻塞上下文不因此标为支持。新档校验原资源内容，恢复发布边界而非保存点击瞬间的动画／音频相位，经历影片或轨迹超限后仍禁用callback新档。普通无callback存档保持旧路径。
+- **已验证（round94限定范围）**：原OP自然EOF后将实际末帧保存为内容寻址F1，影片后的callback T/W档可跨进程恢复且不重播影片；缺失或损坏帧明确拒绝。同内容仅mtime变化的J1资源由Rust内容指纹校验，旧无journal档保留原校验。mode1 PNA等待改为注册FIFO，旧文本＋callback新PNA、旧PNA＋callback新PNA已通过真实资源构造CPU及专用Android测试。取代round93“经历影片即禁用callback档”的限制；影片中途保存、跳过与寻址仍未接入。
 - **部分支持，优先后续处理**：三维yaw／pitch、PNA repeat／关键帧转场、callback与window/parallel/transition/capture等等待组合、统一调度、完整状态持久档和真机性能。自有存档按脚本位置和选择历史重放，未保存停留后的精确动画相位或音频游标；不能宣称逐帧恢复。最新证据及缺口见[兼容性记录](compatibility/otohime-ws2-after-pc8334.md)。
 
 最近验收通过含影片 ARM64 APK 构建、Rust 工作区测试、真实样本 Lua 回调测试与专用模拟器回归。设置范围以原版实际启用控件为准；回想入口继续按用户要求跳过，原版二进制存档、其他路线及真机仍不在此次完成声明内。

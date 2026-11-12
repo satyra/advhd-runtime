@@ -32,8 +32,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     }
 
     /// Shared dispatch guard, also available to hosts for preflight diagnostics.
-    /// Callback batches admit verified control, text, timers and immediate transforms;
-    /// other instruction families remain explicit diagnostics before effects.
+    /// Callback batches admit verified control, text, timers, PNA mode-1 waits
+    /// and immediate transforms; parameter subsets are checked by each handler.
+    /// Other instruction families remain explicit diagnostics before effects.
     pub fn validate_callback_instruction(&self) -> Result<(), SessionError> {
         if !self.callback_batch {
             return Ok(());
@@ -56,6 +57,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 | 0x17
                 | 0x45
                 | 0x46
+                | 0x52
                 | 0x6e
                 | 0x71
         ) {
@@ -103,7 +105,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     /// Native 471900 selects ready registrations before querying ordinary waits.
     /// Successful call uses the same stack as opcode 04 and resumes the exact
     /// current PC, without restoring text objects on return. Existing timer
-    /// registrations keep running but do not block this first dispatch batch.
+    /// and PNA registrations keep running but do not block this first dispatch batch.
     pub fn dispatch_ready_pna_callback(
         &mut self,
         mut resolve: impl FnMut(&[u16]) -> Option<&'program NativeProgram<'bytes>>,
@@ -118,7 +120,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.pending_capture.is_some()
             || self.transition.waiting
             || self.animations.waiting.is_some()
-            || self.pna_session.waiting.is_some()
+            || self.pna_session.has_input_wait()
             || self.has_pending_shake_wait()
         {
             return Err(SessionError::UnsupportedCallbackContext { pc });
@@ -151,8 +153,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 
     /// End an observed native dispatch batch. Return alone is not a boundary:
     /// caller instructions continue until a new yield or the host ends the batch.
-    /// Old text and timer registrations remain alive; the original text page is
-    /// never restored. Timer waits all block again at the next batch boundary.
+    /// Old text, timer and PNA registrations remain alive; the original text page
+    /// is never restored. All waits block again at the next batch boundary.
     pub fn finish_callback_batch(&mut self) {
         if self.callback_batch {
             self.callback_batch = false;

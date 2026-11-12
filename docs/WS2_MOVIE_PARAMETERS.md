@@ -28,3 +28,15 @@ FFmpeg 试验使用仅启用 ASF 解封装、WMV3/WMA Pro 解码和本地文件�
 ANNA_1_10@0x16FAA 的 0x35 操作数为 movie、ED_01.cmv、01 01 01，三个控制字节与开场影片一致。0x3A@0x16FE9 的操作数为 movie、00、02。原文件 ASF 头记录 WMV3、1280×720、WMA Pro 48 kHz 双声道，去除预卷后时长 132.498 秒。片尾随后由 0x07@0x17068 切入 ANNA_1_11。共享加载路径接受该媒体，自然播放与终章衔接仍待实机验收。
 
 Windows FFmpeg 将原 ED_01.cmv 的两条流解码至 EOF，共输出 3957 个视频帧，保留最后一帧供桌面脚本验证。Android 原速同步播放和回到标题仍需验收。
+
+## round94：影片之后的回调存档
+
+此前J1在MoviePlay后禁用，因为影片最终Frame来自宿主，单靠脚本/输入轨迹不能重建它。本轮保存**当次成功解码实际交付的EOF帧**；不假定跨FFmpeg版本/ABI重复解码像素一致，也不新增尚未验证的影片跳过/寻址语义。原0x35/0x3A全部字段继续按上述已确认范围解码，准备/播放失败或取消不能伪造完成。
+
+原MoviePrepare资源身份、MoviePlay PC/模式和原有skip决定仍在J1中；新增 `movie-result:<pc>:<mode>=F1:<sha256>`，无帧结果记录为`none`，但Probe仍按既有契约拒绝以None完成影片。影片往往发生在首次callback之前，因此每次成功播放即持久化结果，不能等callback注册后再补。恢复到影片时不发Q/U、不打开播放器，按记录加载经过校验的Frame，再由Rust恢复影片图层、后续捕获/演出及回调状态。
+
+F1是Runtime自有状态文件，**不是原版CMV或存档格式**。存放在应用 `filesDir/movie-checkpoints/<sha256>.frame`，不写游戏资源目录、不放cacheDir、不随会话结束删除。文件为8字节ASCII `ADVHDMF1`，随后width、height、payload byte count三个u32 little endian，再接ARGB数值的i32 little endian位模式；当前已验证1280×720，固定3,686,420字节，SHA256覆盖完整头和像素。写入使用独立临时文件、sync_all和rename发布，已有同hash文件先验证后复用；加载严格校验token、尺寸、长度、头和内容SHA。缺失或损坏明确失败，不重新播放原片兜底。所有槽位的journal引用共享内容文件，当前不自动回收，以免删除其它槽位仍依赖的状态；迁移自有存档时须同时保留这些文件。原商业帧仅留用户设备及本机验收目录，不进入仓库。
+
+新增CPU接线夹具在原PNA回调前插入35 movie/OP.cmv/[1,1,1]及3A movie/[0,1]（共26字节，完整patch74/96字节，加载PC0x4e8、播放PC0x4f9）。CPU使用明确合成帧检查参数、MoviePrepare/Play顺序及回到T2278→callback24→两次输入2323，不能当作原影片播放证据；实际原OP自然EOF与F1跨进程恢复需另列Android验收结果。F1单测覆盖ARGB/None往返、已有内容复用、缺失/损坏/非法尺寸及四线程原子发布；journal单测覆盖模式1/2、F1/None、T/W的顺序和恢复决策，不把这些协议组合都声称已在原影片现场验证。
+
+本轮专用Android实际播放原OP至自然EOF，共3238帧，约191秒；不能将此结果视为108.51秒媒体的实时性能达标。随后T90/W89回调边界落盘、外部force-stop后冷恢复，完整原生画面hash/JPEG与两次／一次输入返回PC2323通过，恢复无第二次影片打开或解码。F1缺失、单字节损坏分别明确拒绝，修复原文件后可再次恢复；同字节资源仅mtime变化的J1冷恢复通过。无journal旧档仍在资源标识不匹配时于native启动前拒绝。
