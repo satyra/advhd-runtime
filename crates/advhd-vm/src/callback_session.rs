@@ -42,11 +42,6 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         let Some(instruction) = self.active_instruction()? else {
             return Ok(());
         };
-        // Type-0 can select an earlier type-5 record before the new text page.
-        // Its selected-record cleanup remains an explicit unsupported boundary.
-        if instruction.opcode == 0x14 && self.has_animation_registrations() {
-            return Err(SessionError::UnsupportedCallbackContext { pc: instruction.pc });
-        }
         if matches!(
             instruction.opcode,
             0x01 | 0x02
@@ -127,6 +122,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.pending_capture.is_some()
             || self.transition.waiting
             || self.pna_session.has_input_wait()
+            || self.timers.has_input_wait()
             || self.has_pending_shake_wait()
         {
             return Err(SessionError::UnsupportedCallbackContext { pc });

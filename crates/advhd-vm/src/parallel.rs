@@ -223,14 +223,14 @@ pub(crate) struct ParallelExecution<'p, 'b> {
 struct RootCursor<'p, 'b> {
     pc: usize,
     frames: Vec<(&'p crate::NativeProgram<'b>, usize)>,
-    timer: std::collections::VecDeque<Vec<u16>>,
+    timer: std::collections::VecDeque<crate::timer_session::TimerWait>,
     text: Option<crate::TextWait>,
 }
 
 impl ParallelExecution<'_, '_> {
     pub(crate) fn complete_root_timer(&mut self, name: &[u16]) -> bool {
         if let Some(root) = &mut self.root {
-            if let Some(index) = root.timer.iter().position(|wait| wait == name) {
+            if let Some(index) = root.timer.iter().position(|wait| wait.name == name) {
                 root.timer.remove(index);
                 return true;
             }
@@ -312,6 +312,7 @@ impl crate::NativeScriptVm<'_, '_> {
         }
         host.finish_unvoiced_page()?;
         root.text = None;
+        self.text_input_order.remove(&displayed.id);
         Ok(crate::TextAdvance::Resumed { pc: root.pc })
     }
 
@@ -430,7 +431,7 @@ impl crate::NativeScriptVm<'_, '_> {
                     self.timers.waiting.clear();
                     // Native 521140 removes the child's registration. Layer
                     // tracks still run until the script changes the layer.
-                    self.animations.waiting = None;
+                    self.animations.cancel_wait_registrations();
                 }
                 if first || dispatch.cancel_child_events {
                     self.control.pc = dispatch.pc() as usize;
@@ -642,7 +643,12 @@ mod tests {
             },
         )
         .unwrap();
-        vm.timers.waiting.push_back(vec![116]);
+        vm.timers
+            .waiting
+            .push_back(crate::timer_session::TimerWait {
+                name: vec![116],
+                accepts_input: true,
+            });
         vm.parallel = Some(ParallelExecution {
             program: &program,
             schedule: schedule(),
@@ -650,7 +656,10 @@ mod tests {
             root: Some(RootCursor {
                 pc: 0,
                 frames: vec![],
-                timer: std::collections::VecDeque::from([vec![116]]),
+                timer: std::collections::VecDeque::from([crate::timer_session::TimerWait {
+                    name: vec![116],
+                    accepts_input: false,
+                }]),
                 text: None,
             }),
         });
@@ -666,6 +675,79 @@ mod tests {
             .timer
             .is_empty());
         assert!(vm.has_pending_timer_wait());
+        assert!(vm.timers.waiting.front().unwrap().accepts_input);
+    }
+
+    #[test]
+    fn parallel_root_timer_metadata_survives_clone_and_cursor_restore() {
+        struct NoTransition;
+        impl crate::TransitionCompletionHost for NoTransition {
+            fn clear_transition_capture(&mut self) {
+                unreachable!()
+            }
+            fn has_mos(&mut self) -> bool {
+                unreachable!()
+            }
+            fn notify_mos(&mut self, _: bool) {
+                unreachable!()
+            }
+            fn reset_special_layers(&mut self) {
+                unreachable!()
+            }
+        }
+        impl crate::TransitionHost for NoTransition {
+            type Error = ();
+            fn prepare_transition_resources(&mut self) -> Result<(), ()> {
+                unreachable!()
+            }
+            fn capture_present(&self) -> bool {
+                unreachable!()
+            }
+            fn effect_available(&self, _: u16) -> bool {
+                unreachable!()
+            }
+            fn select_transition(&mut self, _: u16, _: u8) -> Result<(), ()> {
+                unreachable!()
+            }
+            fn clear_captured_layer(&mut self) {
+                unreachable!()
+            }
+        }
+        let program = crate::NativeProgram::decode(&[], 1).unwrap();
+        let mut vm = crate::NativeScriptVm::new(
+            crate::NativeControlVm::new(&program, vec![], 0).unwrap(),
+            0,
+        );
+        let waits = std::collections::VecDeque::from([
+            crate::timer_session::TimerWait {
+                name: vec![116],
+                accepts_input: false,
+            },
+            crate::timer_session::TimerWait {
+                name: vec![116],
+                accepts_input: true,
+            },
+        ]);
+        let mut finished = schedule();
+        finished.phase = ParallelPhase::AwaitTailEvents;
+        vm.parallel = Some(ParallelExecution {
+            program: &program,
+            schedule: finished,
+            dispatch: None,
+            root: Some(RootCursor {
+                pc: 0,
+                frames: vec![],
+                timer: waits.clone(),
+                text: None,
+            }),
+        });
+        let mut saved = vm.clone();
+        for timeline in [&mut vm, &mut saved] {
+            assert!(!timeline.dispatch_parallel_batch(&mut NoTransition).unwrap());
+            assert!(!timeline.parallel_active());
+            assert_eq!(timeline.timers.waiting, waits);
+            assert!(timeline.timers.has_input_wait());
+        }
     }
 
     #[test]

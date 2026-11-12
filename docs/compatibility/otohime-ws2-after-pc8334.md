@@ -790,3 +790,63 @@ PNA等待从单Option扩展为带全局registration序号的FIFO，与callback�
 最终日志均在本机`D:/codex/analysis/`：`round95-animation-qa.log`、`round95-key-qa.log`、`round95-journal-qa.log`、`round95-pna-qa.log`、`round95-timer-qa.log`、`round95-text-timer-qa.log`、`round95-arm-{probe,native,lua}.log`、`round95-baseline-summary.json`、`round95-final-pacing-summary.json`及`round95-final-cleanup.json`。测试资源/构造ARC/截图不提交仓库。
 
 最终清理证明：player_settings与opening_checkpoint_v1均恢复本轮开始时原始字节；movie-checkpoints目录开始及结束均不存在；测试夹具、设备round95临时文件已清空、测试包卸载，保留上述主APK和1280×720/density240。初版清单脚本曾把不存在目录的ls报错当作文件名，现以test -d明确检查并修正为目录不存在，原始清单保留raw.json，审计见`round95-frame-manifest-correction.json`；这属于验收工具修正，未改生产状态。完整性能对照另见`round95-free-pacing-comparison.json`。
+
+
+## round96（2026-11-13）：提前点击图层动画与等待恢复
+
+基线`1085b51`。先执行原处理器，再接共享Rust；Android仍只消费解释后的画面、音频和输入操作，回想跳过。原`47283D`选中type5后解除旧注册，`423EE0`请求控制器收尾，再登记input_accept=0的等待；`43F910`产生的type0在同一事件循环继续处理正文。因此“旧动画＋新正文”的一次点击同时中断动画并消费正文，但脚本仍被动画等待阻塞；下一`424050`补剩余位移并产生type5，消费完成后才继续。旧正文先登记时只消费正文，较晚动画继续自然播放。完整原码/替身边界、参数和输入限制见[动画规格](../WS2_ANIMATION_PARAMETERS.md)。
+
+实现影响：VM新增`advance_text_with_animations`统一文字/动画的输入决定，Probe两条正文输入路径调用它；控制器保留finish_requested到下一更新，不在点击时同步落终点。动画登记保留输入资格及顺序，选中后noninput记录仍保留身份；精确完成仅消费最早同名一条，不误删后续新动画的输入资格。文字token与输入登记用独立计数器，rearm保留原登记顺序，避免破坏旧J1重放token。VM/scene clone覆盖点击前、点击后下一帧前状态。本轮没有更改J1格式或增加Android游戏专用规则。
+
+真实资源构造新两项：`round96-animation-early-{opening,calls}.arc`保持原ANA039A资源与STILL frame3，OLD47 st03/+40/8s、OLD48 mode2仍在CO_01 PC0x513，root PNA2s调用直接正文callback PC24；第150个16ms tick唯一输入，第151tick才到原CO_01 PC2278，无W重武装、无第二次输入。终帧与相同资源等待8秒自然完成到tick500的终帧逐像素一致。`round96-text-animation-early-*`字节与round95对应资源一致，原T2278在tick150提前输入只消费旧正文，新位置动画继续真实移动并自然于tick250到callback79，再独立点击回2323。所有构造资源只留本机，不能称为原商业自然剧情新增非空callback。
+
+本轮最终工作区401通过、0失败、81项外部样本测试默认忽略；另行真实资源callback11项全部通过（原9项保持），Clippy工作区all-targets通过。证据为本机`round96-workspace-complete.log`、`round96-real-callback-final.log`、`round96-clippy-complete.log`。Android/持久恢复另列，不能用这些CPU结果代替设备验收。
+
+范围限制：提前输入仅已显示正文token、文字之前恰有一条普通图层context=-1、单段无重播的属性动画；多条旧动画、camera/特殊对象、context!=-1、有限/无限重播及同通道多段输入仍明确拒绝。原重播实验表明一次中断只结束当前轮并继续重播，不能伪造为整段完成。纯动画无正文时的宿主点击入口未接入。自有持久档仍恢复发布T/W边界；不宣称可保存任意两帧之间的点击时刻，也不宣称原版商业存档兼容。
+
+并行取消回归同步补齐：既有cancel_child_events边界清除waiting、未封批等待和输入登记，保留scene轨道及已排完成通知。新测试验证取消后新正文点击不会选择旧轨道、不会崩溃或快进，轨道从20正常到21.6，之后自然到100并保留完成通知。此修复不扩展其他并行等待种类。
+
+
+同时补齐可输入timer边界：原457380的mode0登记field64=0，mode1实测登记field64=1，空type0可选中早于正文的timer；该上层分支没有动画的43F910级联，不能错误直接清正文。本轮未实现timer中断，改以统一TimerWait{name,accepts_input}保留原始属性，FIFO、parallel root保存/恢复及clone均携带它；callback遇已有可输入timer在入场前明确拒绝，不消耗ready记录或改变PC。mode0和旧正文先存在、callback内再创建timer的已验证路径保持。证据`round96-timer-input-boundary-oracle.py/json/log`，相关测试包含mode1拒绝/完成后放行及parallel元数据恢复。
+
+
+### round96 正式Android提前输入验收
+
+核对LDPlayer index10 `advhd-runtime-qa-20261111`、ADB `emulator-5574`、ro.serialno `005e2fff`后执行，Neko未操作。正式含影片ARM64 APK SHA256为 `450f323ec0a70b89c9fa188cd2621a24bad9778abd5368ad45712efa8b29d4c1`，提前输入验收阶段test APK为 `fa87dd9286f0f3473d189b9a4da7b8ceb632f5d54524fabcca013ad8a30f9485`；之后仅声像测试观测契约发生修改，最终测试包另记，生产APK保持不变。
+
+两组prepare及外部force-stop cold四项全部通过。旧动画场景保存active callback T24到slot90，一次点击直接在下一收尾后回CO_01 PC2278，不产生额外W，再保存完成边界slot89；冷读active90及完成89的完整画面hash、JPEG与记录一致。旧正文场景保存源T2278，PNA2秒callback进入后在约3秒仍有实际画面变化时提前点击，100ms内不能提前到callback79；新动画自然完成才到79，再点击回2323。源档与callback档的冷恢复同样通过。
+
+为准确命中“正文已完整显示、动画仍运行”的输入窗口，测试临时使用message_speed=100和effect_speed=0；用户原message_speed=11的慢速显示曾令测试等到动画自然结束后才检查运动，相关候选失败记录保留在本机，不能将其算作通过的提前输入。测试后恢复原始偏好字节，未永久改变用户设置。正式证据`round96-animation-qa.log`及其设备/仪器日志；候选包证据另存candidate目录，不与正式包混记。
+
+
+### round96 跨版本原J1验收
+
+正式450f323e包直接读取round95留下的原prepared XML、原J1、对应ARC和全图hash，没有在新版先重存。旧text-animation的slot89源T和slot90 callback T，以及旧animation-waits的slot90均通过cold恢复；完整frozen hash、JPEG和点击返回一致。旧text slot90 J1 SHA256为`24eff042bcdf1c2298e5feffb0aaf036fa37bce68fb20e25e99938695a82c26b`，原XML为`54d1b214f19c336f3b1d621e844021582d65d178c356ff9c948e705d7bf3b248`；旧waits slot90 J1为`b5d12ccbe429dab25b9cb053f1eaded847a65e8f1f8440d553c6bc68e01393e9`，原XML为`50cd8b16510e2c43436851438ffb146339f6d19aeefc9e1ca93fd9f362db494f`。证据`round96-legacy95-source.json`、`round96-legacy95-current-apk.json`和`round96-legacy95-qa.log`，资源内容逐文件核对。这证明上述实际旧档的兼容性，不表示任意未来/未知版本J1都会兼容。
+
+### round96 声像回归中的原脚本动态动画
+
+原CPU断言验证到首次正文边界即停止：PC22629 charNIN初始-3、PC23146 charHIN初始66，故`dynamic_updates=0`不能推导等待页中声像固定。Android在23146继续运行，等待MediaPlayer准备时曾观察到67；`lastVoiceEvent`也会被动态P更新，不能用它断言原始A事件就是67。
+
+追查真实脚本：47@22770/22815/22860/22905/22950/22995为st02/ST_QUAKE、group1、curve1、repeat0、delay0，XY六段依次`[+2,+2]/[-5,-5]/[+3,+3]/[+2,-2]/[-5,+5]/[+3,-3]`，持续25/50/25/25/50/25ms；48@23040为mode0非阻塞，所以正文出现后仍有动画。46@22707初始X55/Y-154，ST01C_L.PNA尺寸1408×1121，PAN2 charHIN reference=-65，scale1/roll0。原490750/425080/424050实跑的X和原已验证PAN2公式得到：16ms X55.9283/pan66，32ms X57/67，64ms X54.6791/66，80ms X52.314/65，112ms X53.3925/66，256ms X55/66。证据`round96-pan-idle-native.py/json/log`。这补充round89在首次T处结束的测试范围，不把67当作运行时故障，也不需要修改生产声像算法。
+
+Android声像测试改为在UI线程同步读取，并按上述真实动态范围核对当前声像与点击重播记录一致，保留单声道、视觉绑定、设备实际播放、人工P=-300及左右音量命令断言。首次失败和同步后抓到67的日志均保留，不用重复通过掩盖失败。精确初始A66及后续动态P序列由新增真实脚本idle回归覆盖，设备结果另列。
+
+真实CPU新增idle回归通过，首A66，后续P按逻辑毫秒精确匹配`32:67/64:66/80:65/112:66/160:67/192:66/208:65/240:66`，第256ms终帧完成；测试在实际正文等待中保持不点击，不能用手工P注入替代。证据`round96-real-pan-idle.log`。补测后fmt、工作区401/0/81和Clippy再次通过，生产APK仍为450f323e。
+
+### round96 旧功能回归
+
+同一生产450f323e包已通过存档轮换、鼠标、完整CPU图像/软件绘制和硬件瓦片采样回归；普通callback T/W与AUTOREMOVE均完成prepare及外部force-stop cold；旧正文＋新PNA、旧PNA＋新PNA、旧timer＋新timer、旧正文＋新timer等待顺序和返回PC保持正确。日志为本机`round96-key-*`、`round96-key-remaining.log`、`round96-journal-qa.log`、`round96-pna-qa.log`、`round96-timer-qa.log`和`round96-text-timer-qa.log`。`round96-key-qa.log`中的首轮pan失败不能算作整套通过，声像结论使用上节原码诊断及随后修正契约的独立复验。
+
+当前源码ARM64二进制在专用实例执行：VM70、Probe34、native13、Lua35全部通过，分别见`round96-arm-{vm,probe,native,lua}.log`。Probe与启用Lua的Probe套件存在重叠，不相加为独立覆盖。测试二进制由当前生产源码构建，之后只有CLI/Android测试观测契约与文档变化。
+
+最终声像测试APK SHA256为`7fbca1f486e6632ae667d016d73837a52ca232251c67f78f1e6392c019b46cc5`，生产APK仍为`450f323ec0a70b89c9fa188cd2621a24bad9778abd5368ad45712efa8b29d4c1`。修正测试契约后独立三轮、ON/OFF共六个新Activity全部通过，包含实际播放和点击重播一致性；原始偏好及存档字节恢复，见`round96-pan-oracle.log`与`round96-pan-oracle-{1,2,3}-device.log`。本轮声像诊断没有修改生产代码。
+
+### round96 帧时序、清理及剩余范围
+
+最终同一450f323e生产包做三对prepare/cold，每个8秒，共48秒；窗口内不周期轮询dumpsys，不做全帧哈希。prepare提交FPS为60.053/59.922/60.165，cold为59.677/59.957/59.045；合并提交间隔median均17ms，p95为18/19ms，最大27/33ms，>25ms共2/5次，>35ms为0，无应用GC。native render中位4.545–4.923ms、p95 6.574–8.943ms；apply中位4.925–5.118ms、p95 6.479–7.311ms（各窗口原值见JSON）。提交记录不是SurfaceFlinger实际呈现，不能据此声明真机或所有帧稳定60fps。本轮未修改生产贴帧策略，也未复现原46ms长尾，因此未触发约定的>35ms独立atrace；旧长尾仍保留为待扩大采样定位的问题。证据`round96-free-pacing-summary.json`、`round96-free-pacing.log`及六个对应设备日志。
+
+六个窗口同时验证原PC113045等待中的动态图标、设置菜单暂停/恢复、后台OFF冻结/ON继续、slot90落盘后的外部force-stop冷恢复与单击到PC113302。完整原OP播放沿用round94设备证据，本轮未重新播放整部影片；真实资源CPU影片后callback仍包含在11项回归中。
+
+`round96-final-cleanup.json`确认player_settings与opening_checkpoint_v1逐字节恢复，SHA256分别为`ff56725254bc349db01f1c659a0a155253308e0d63f278fcda9a0f9d94797a8f`和`dc3d4a375ac9eb2ae7a7e41688bc3b0cb0d90d60154c2093e5185321c2de436b`；movie-checkpoints目录开始与结束均不存在，私有测试夹具、本轮设备临时文件和测试包已移除。保留450f323e主APK、1280×720/density240；仅操作已核对的AdvHD专用实例，未操作Neko。原版资源、构造ARC、截图、原码实验和设备日志均只留本机。
+
+后续优先缺口：纯动画等待时的无正文输入入口，有限重播/多段/多条动画被输入选中后的完整级联，timer/type2输入清理，以及callback与window/transition/capture/parallel等组合。现有存读档已验证发布T/W边界及实际round95旧J1，不等于任意点击瞬间、音频游标或原版商业存档的恢复。回想继续跳过。

@@ -377,6 +377,54 @@ mod tests {
         assert_eq!(saved.pending_pna_callback().unwrap().0, [20]);
     }
     #[test]
+    fn ready_callback_rejects_input_timer_without_consuming_and_enters_after_completion() {
+        for mode in [0, 1] {
+            let mut bytes = b"\x11t\0\0\0\0\0\0\x12t\0".to_vec();
+            bytes.extend([mode, 0, 5]);
+            let program = NativeProgram::decode(&bytes, 3).unwrap();
+            let target = NativeProgram::decode(&[5], 2).unwrap();
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+            let settings = crate::TimerSettings {
+                speed: 0,
+                fast: false,
+            };
+            vm.step_timer(|_| Ok::<_, ()>(vec![116]), settings).unwrap();
+            vm.step_timer(|_| Ok::<_, ()>(vec![116]), settings).unwrap();
+            assert_eq!(vm.timers.waiting.front().unwrap().accepts_input, mode != 0);
+            vm.pna_session.callbacks.push(PnaCallback {
+                registration: 0,
+                event: PnaEvent {
+                    layer: vec![1],
+                    animation: vec![2],
+                },
+                target: vec![10],
+                ready: true,
+            });
+            let pc = vm.location().pc;
+            let saved = vm.clone();
+            if mode == 1 {
+                assert_eq!(
+                    vm.dispatch_ready_pna_callback(|_| panic!("rejected before resolver")),
+                    Err(SessionError::UnsupportedCallbackContext { pc })
+                );
+                assert_eq!(vm.location().pc, pc);
+                assert_eq!(vm.depth(), 0);
+                assert_eq!(vm.timers.waiting, saved.timers.waiting);
+                assert_eq!(vm.pending_pna_callback(), saved.pending_pna_callback());
+                assert_eq!(vm.advance_timers(0), 1);
+                assert_eq!(vm.consume_timer_events(), 1);
+                assert!(!vm.timers.has_input_wait());
+            }
+            assert!(matches!(
+                vm.dispatch_ready_pna_callback(|_| Some(&target)).unwrap(),
+                crate::PnaCallbackDispatch::Called { .. }
+            ));
+            assert!(vm.pending_pna_callback().is_none());
+            assert_eq!(vm.has_pending_timer_wait(), mode == 0);
+        }
+    }
+
+    #[test]
     fn one_completion_marks_only_first_matching_registration() {
         let program = NativeProgram::decode(&[], 1).unwrap();
         let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
@@ -478,7 +526,12 @@ mod tests {
                     },
                     accepts_input: false,
                 });
-                vm.timers.waiting.push_back(vec![97]);
+                vm.timers
+                    .waiting
+                    .push_back(crate::timer_session::TimerWait {
+                        name: vec![97],
+                        accepts_input: false,
+                    });
                 let drops = Rc::new(RefCell::new(Vec::new()));
                 let mut scene: SceneState<Resource, ()> = SceneState::default();
                 for name in [97, 99] {

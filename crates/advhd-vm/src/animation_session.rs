@@ -19,9 +19,18 @@ pub(crate) struct AnimationSession {
     pub(crate) waiting: Option<Vec<AnimationKey>>,
     same_batch_waits: Vec<AnimationKey>,
     events: VecDeque<AnimationKey>,
+    input_registrations: VecDeque<(AnimationKey, Option<u64>)>,
 }
 
 impl AnimationSession {
+    /// Native 521140 removes child wait registrations without stopping tracks
+    /// or retracting completion events already queued by the frame update.
+    pub(crate) fn cancel_wait_registrations(&mut self) {
+        self.waiting = None;
+        self.same_batch_waits.clear();
+        self.input_registrations.clear();
+    }
+
     pub(crate) fn cancel_layer_registrations(&mut self, selector: &[u16]) {
         if let Some(waits) = &mut self.waiting {
             waits.retain(|wait| wait.layer != selector);
@@ -30,6 +39,8 @@ impl AnimationSession {
             }
         }
         self.same_batch_waits.retain(|wait| wait.layer != selector);
+        self.input_registrations
+            .retain(|(key, _)| key.layer != selector);
     }
 }
 
@@ -42,6 +53,10 @@ pub enum AnimationError<E> {
     },
     UnsupportedParameters {
         pc: usize,
+    },
+    UnsupportedInput {
+        pc: usize,
+        registrations: Vec<(Vec<u16>, Vec<u16>, i32)>,
     },
     UnsupportedDuration {
         pc: usize,
@@ -163,7 +178,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                         opcode: 0x99,
                     }));
                 }
-                self.animations.same_batch_waits.push(AnimationKey {
+                self.register_animation_wait(AnimationKey {
                     layer: CAMERA_EVENT_NAME.to_vec(),
                     animation: name,
                     context: -1,
@@ -230,6 +245,15 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 self.animations
                     .same_batch_waits
                     .retain(|key| key.layer != layer || key.animation != animation);
+                self.animations
+                    .input_registrations
+                    .retain(|(key, _)| key.layer != layer || key.animation != animation);
+                if let Some(waits) = &mut self.animations.waiting {
+                    waits.retain(|key| key.layer != layer || key.animation != animation);
+                    if waits.is_empty() {
+                        self.animations.waiting = None;
+                    }
+                }
                 graphic.payload.animations.remove(&animation);
             }
         } else if opcode == Some(0x57) {
@@ -341,7 +365,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     .start_with_override(&animation, i32::from(p.repeat_override))
                     .map_err(|error| AnimationError::Bank { pc: from, error })?;
                 if p.wait_mode != 0 {
-                    self.animations.same_batch_waits.push(AnimationKey {
+                    self.register_animation_wait(AnimationKey {
                         layer: layer_name,
                         animation,
                         context: -1,
@@ -368,6 +392,103 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         }))
     }
 
+    fn register_animation_wait(&mut self, key: AnimationKey) {
+        self.animations
+            .input_registrations
+            .push_back((key.clone(), Some(self.next_input_order)));
+        self.next_input_order += 1;
+        self.animations.same_batch_waits.push(key);
+    }
+
+    /// Deliver one fully displayed page gesture through native registration order.
+    /// One selected animation wait finishes on the next animation frame; the forwarded
+    /// empty type-0 event then consumes the first text registration in this call.
+    /// The host page cleanup is the same boundary as ordinary text input.
+    pub fn advance_text_with_animations<P, S, H: crate::TextAdvanceHost>(
+        &mut self,
+        scene: &mut SceneState<StandardGraphic<P>, S>,
+        displayed: crate::TextWait,
+        host: &mut H,
+    ) -> Result<crate::TextAdvance, AnimationError<H::Error>> {
+        if self.parallel_active() {
+            return self
+                .advance_parallel_root_text(displayed, host)
+                .map_err(AnimationError::Host);
+        }
+        if self.pending_text != Some(displayed) {
+            return Ok(crate::TextAdvance::Ignored);
+        }
+        let text_id = self.callback_text_waits.front().unwrap_or(&displayed).id;
+        let text_order = self
+            .text_input_order
+            .get(&text_id)
+            .copied()
+            .expect("displayed text has a native input registration order");
+        let selected: Vec<_> = self
+            .animations
+            .input_registrations
+            .iter()
+            .filter(|(_, order)| order.is_some_and(|order| order < text_order))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let pc = self.control.pc;
+        if selected.len() > 1
+            || selected.iter().any(|key| {
+                key.context != -1
+                    || key.layer == CAMERA_EVENT_NAME
+                    || !scene
+                        .layers
+                        .get(&key.layer)
+                        .is_some_and(|layer| layer.payload.animations.contains(&key.animation))
+            })
+        {
+            return Err(AnimationError::UnsupportedInput {
+                pc,
+                registrations: selected
+                    .iter()
+                    .map(|key| (key.layer.clone(), key.animation.clone(), key.context))
+                    .collect(),
+            });
+        }
+        for key in &selected {
+            scene.layers[&key.layer]
+                .payload
+                .animations
+                .check_interrupt(&key.animation)
+                .map_err(|error| AnimationError::Bank { pc, error })?;
+        }
+        // Host errors leave VM/controller state intact.
+        let result = self
+            .advance_text(displayed, host)
+            .map_err(AnimationError::Host)?;
+        self.end_animation_dispatch_batch();
+        for key in selected {
+            scene
+                .layers
+                .get_mut(&key.layer)
+                .unwrap()
+                .payload
+                .animations
+                .interrupt(&key.animation);
+            // Native replaces this wait at the tail with input_accept=0.
+            let index = self
+                .animations
+                .input_registrations
+                .iter()
+                .position(|(candidate, order)| candidate == &key && order.is_some())
+                .unwrap();
+            self.animations.input_registrations.remove(index);
+            self.animations
+                .input_registrations
+                .push_back((key.clone(), None));
+            let waits = self.animations.waiting.as_mut().unwrap();
+            let index = waits.iter().position(|wait| wait == &key).unwrap();
+            waits.remove(index);
+            waits.push(key);
+        }
+        Ok(result)
+    }
+
     /// Seal waits registered by mode 3. Call whenever the host ends a script
     /// dispatch batch, before attempting the next batch. Mode 2 seals its own
     /// batch; repeated calls without new registrations have no effect.
@@ -383,10 +504,6 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     /// Whether the current batch boundary is blocked by animation waits.
     pub fn has_pending_animation_wait(&self) -> bool {
         self.animations.waiting.is_some()
-    }
-
-    pub(crate) fn has_animation_registrations(&self) -> bool {
-        self.has_pending_animation_wait() || !self.animations.same_batch_waits.is_empty()
     }
 
     /// Ready callbacks bypass existing registrations for their first batch.
@@ -467,6 +584,14 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     self.animations.same_batch_waits.remove(index);
                 }
             }
+            if let Some(index) = self
+                .animations
+                .input_registrations
+                .iter()
+                .position(|(key, _)| key == event)
+            {
+                self.animations.input_registrations.remove(index);
+            }
             self.animations.events.pop_front();
             count += 1;
         }
@@ -478,6 +603,277 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 mod tests {
     use super::*;
     use crate::{NativeControlVm, NativeProgram};
+    fn input_scene() -> SceneState<StandardGraphic<()>, ()> {
+        let mut animations = crate::PositionAnimationBank::default();
+        animations
+            .register_channels(vec![2], 1, &[100.0, 20.0], AnimationCurve::Linear, 1000, 0)
+            .unwrap();
+        animations.start(&[2], 0).unwrap();
+        let graphic = StandardGraphic {
+            kind: crate::GraphicKind::Standard,
+            pna: None,
+            identity: crate::GraphicIdentity {
+                archive: vec![],
+                resource: vec![],
+            },
+            enabled: true,
+            option: 0,
+            association_mode: 0,
+            vectors: [[0.0; 3], [0.0; 3], [1.0; 3]],
+            color: [1.0; 4],
+            source_rect: None,
+            effects: vec![],
+            payload: (),
+            secondary_mask: None,
+            secondary_mask_offset: [0.0; 2],
+            animations,
+        };
+        let mut scene = SceneState::default();
+        assert!(scene
+            .insert_layer(
+                vec![1],
+                crate::SceneLayer {
+                    associated_name: vec![],
+                    payload: graphic
+                }
+            )
+            .is_ok());
+        scene
+    }
+
+    #[derive(Default)]
+    struct PageHost(usize);
+    impl crate::TextAdvanceHost for PageHost {
+        type Error = ();
+        fn finish_unvoiced_page(&mut self) -> Result<(), ()> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gesture_finishes_earlier_animation_but_wait_survives_until_event() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let key = AnimationKey {
+            layer: vec![1],
+            animation: vec![2],
+            context: -1,
+        };
+        vm.register_animation_wait(key.clone());
+        vm.end_animation_dispatch_batch();
+        let displayed = crate::TextWait {
+            id: vm.next_text_id,
+            from: 0,
+            next_pc: 0,
+        };
+        vm.next_text_id += 1;
+        vm.pending_text = Some(displayed);
+        vm.text_input_order
+            .insert(displayed.id, vm.next_input_order);
+        assert_eq!(displayed.id, 0); // Animation registration never shifts legacy UI tokens.
+        let mut before = vm.clone();
+        let mut scene = input_scene();
+        let mut host = PageHost::default();
+        assert_eq!(
+            vm.advance_text_with_animations(&mut scene, displayed, &mut host)
+                .unwrap(),
+            crate::TextAdvance::Resumed { pc: 0 }
+        );
+        assert_eq!(host.0, 1);
+        assert!(vm.has_pending_animation_wait());
+        assert_eq!(vm.animations.input_registrations.front().unwrap().1, None);
+        assert_eq!(before.animations.input_registrations.len(), 1);
+        assert_eq!(
+            vm.advance_text_with_animations(&mut scene, displayed, &mut host)
+                .unwrap(),
+            crate::TextAdvance::Ignored
+        );
+        let mut after = vm.clone();
+        vm.animations.events.push_back(key.clone());
+        vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+            .unwrap();
+        assert!(!vm.has_pending_animation_wait());
+        assert!(after.has_pending_animation_wait());
+        after.animations.events.push_back(key);
+        after
+            .consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+            .unwrap();
+        assert!(!after.has_pending_animation_wait());
+        assert!(before
+            .advance_text_with_animations(&mut scene, displayed, &mut host)
+            .is_ok());
+    }
+
+    #[test]
+    fn cancelled_child_animation_registration_keeps_tracks_and_queued_events() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let key = AnimationKey {
+            layer: vec![1],
+            animation: vec![2],
+            context: -1,
+        };
+        vm.register_animation_wait(key.clone());
+        vm.end_animation_dispatch_batch();
+        vm.register_animation_wait(AnimationKey {
+            layer: vec![3],
+            ..key.clone()
+        });
+        // A notification queued before cancellation must still reach its cleanup boundary.
+        vm.animations.events.push_back(key.clone());
+        let mut scene = input_scene();
+        assert_eq!(vm.advance_animations(&mut scene, 16, 16, -1), 0);
+        assert_eq!(vm.advance_animations(&mut scene, 184, 16, -1), 0);
+        assert_eq!(scene.layers[&vec![1]].payload.vectors[0], [20.0, 4.0, 0.0]);
+
+        // This is the same boundary called by parallel child cancellation.
+        vm.animations.cancel_wait_registrations();
+        assert!(!vm.has_pending_animation_wait());
+        assert!(vm.animations.same_batch_waits.is_empty());
+        assert!(vm.animations.input_registrations.is_empty());
+        assert_eq!(vm.animations.events, VecDeque::from([key.clone()]));
+        assert!(scene.layers[&vec![1]].payload.animations.is_running());
+
+        let displayed = crate::TextWait {
+            id: 0,
+            from: 0,
+            next_pc: 0,
+        };
+        vm.pending_text = Some(displayed);
+        vm.next_text_id = 1;
+        vm.text_input_order
+            .insert(displayed.id, vm.next_input_order);
+        let mut host = PageHost::default();
+        assert_eq!(
+            vm.advance_text_with_animations(&mut scene, displayed, &mut host)
+                .unwrap(),
+            crate::TextAdvance::Resumed { pc: 0 }
+        );
+        assert_eq!(host.0, 1);
+        assert_eq!(vm.advance_animations(&mut scene, 16, 16, -1), 0);
+        assert_eq!(scene.layers[&vec![1]].payload.vectors[0], [21.6, 4.32, 0.0]);
+        let mut notifications = Vec::new();
+        assert_eq!(
+            vm.consume_animation_events(|layer, animation, context| {
+                notifications.push((layer.to_vec(), animation.to_vec(), context));
+                Ok::<(), ()>(())
+            })
+            .unwrap(),
+            1
+        );
+        assert_eq!(notifications, vec![(key.layer, key.animation, -1)]);
+        assert_eq!(vm.advance_animations(&mut scene, 784, 16, -1), 1);
+        assert_eq!(
+            scene.layers[&vec![1]].payload.vectors[0],
+            [100.0, 20.0, 0.0]
+        );
+        assert_eq!(
+            vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                .unwrap(),
+            1
+        );
+        assert!(!vm.has_pending_animation_wait());
+    }
+
+    #[test]
+    fn completion_of_noninput_registration_keeps_later_same_name_input() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let key = AnimationKey {
+            layer: vec![1],
+            animation: vec![2],
+            context: -1,
+        };
+        vm.animations.waiting = Some(vec![key.clone()]);
+        vm.animations
+            .input_registrations
+            .push_back((key.clone(), None));
+        vm.register_animation_wait(key.clone());
+        vm.end_animation_dispatch_batch();
+        vm.animations.events.push_back(key.clone());
+        vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+            .unwrap();
+        assert_eq!(vm.animations.waiting, Some(vec![key.clone()]));
+        assert_eq!(
+            vm.animations.input_registrations,
+            VecDeque::from([(key, Some(0))])
+        );
+    }
+
+    #[test]
+    fn rearming_text_token_preserves_registration_order_against_later_animation() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let old = crate::TextWait {
+            id: 0,
+            from: 0,
+            next_pc: 0,
+        };
+        let displayed = crate::TextWait { id: 1, ..old };
+        vm.callback_text_waits.push_back(old);
+        vm.pending_text = Some(displayed);
+        vm.next_text_id = 2;
+        vm.next_input_order = 2;
+        vm.text_input_order.insert(0, 0);
+        vm.text_input_order.insert(1, 1);
+        vm.register_animation_wait(AnimationKey {
+            layer: vec![1],
+            animation: vec![2],
+            context: -1,
+        });
+        vm.end_animation_dispatch_batch();
+        let mut scene: SceneState<StandardGraphic<()>, ()> = SceneState::default();
+        let mut host = PageHost::default();
+        let crate::TextAdvance::StillWaiting { wait } = vm
+            .advance_text_with_animations(&mut scene, displayed, &mut host)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(wait.id, 2);
+        assert_eq!(vm.text_input_order.get(&wait.id), Some(&1));
+        let mut saved = vm.clone();
+        for timeline in [&mut vm, &mut saved] {
+            assert_eq!(
+                timeline
+                    .advance_text_with_animations(&mut scene, wait, &mut host)
+                    .unwrap(),
+                crate::TextAdvance::Resumed { pc: 0 }
+            );
+            assert_eq!(timeline.animations.input_registrations.len(), 1);
+        }
+    }
+
+    #[test]
+    fn multiple_selected_animation_inputs_are_rejected_before_page_effects() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        for layer in [1, 3] {
+            vm.register_animation_wait(AnimationKey {
+                layer: vec![layer],
+                animation: vec![2],
+                context: -1,
+            });
+        }
+        let displayed = crate::TextWait {
+            id: 2,
+            from: 0,
+            next_pc: 0,
+        };
+        vm.pending_text = Some(displayed);
+        vm.text_input_order.insert(displayed.id, 2);
+        let mut scene: SceneState<StandardGraphic<()>, ()> = SceneState::default();
+        let mut host = PageHost::default();
+        assert!(matches!(
+            vm.advance_text_with_animations(&mut scene, displayed, &mut host),
+            Err(AnimationError::UnsupportedInput { pc: 0, .. })
+        ));
+        assert_eq!(host.0, 0);
+        assert_eq!(vm.pending_text(), Some(displayed));
+        assert_eq!(vm.animations.input_registrations.len(), 2);
+    }
+
     #[test]
     fn completion_requires_both_names_and_exact_context_as_in_native_matcher() {
         let program = NativeProgram::decode(&[], 1).unwrap();
@@ -523,6 +919,7 @@ mod tests {
             waiting: Some(vec![key(97), key(99)]),
             same_batch_waits: vec![key(97), key(99)],
             events: VecDeque::from([key(97)]),
+            input_registrations: VecDeque::new(),
         };
         session.cancel_layer_registrations(&[97]);
         assert_eq!(session.waiting, Some(vec![key(99)]));
@@ -569,23 +966,6 @@ mod tests {
     }
 
     #[test]
-    fn callback_rejects_new_text_before_interruptible_animation_cleanup_is_supported() {
-        let program = NativeProgram::decode(&[0x14, 0, 0, 0, 0, 0, 0, 0], 1).unwrap();
-        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
-        vm.callback_batch = true;
-        vm.animations.waiting = Some(vec![AnimationKey {
-            layer: vec![1],
-            animation: vec![2],
-            context: -1,
-        }]);
-        assert_eq!(
-            vm.validate_callback_instruction(),
-            Err(SessionError::UnsupportedCallbackContext { pc: 0 })
-        );
-        assert_eq!(vm.location().pc, 0);
-        assert!(vm.has_pending_animation_wait());
-    }
-    #[test]
     fn completion_searches_old_then_unsealed_waits_without_losing_new_events() {
         let program = NativeProgram::decode(&[], 1).unwrap();
         let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
@@ -613,6 +993,7 @@ mod tests {
         vm.animations.events.push_back(key(1));
         vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
             .unwrap();
-        assert!(!vm.has_animation_registrations());
+        assert!(!vm.has_pending_animation_wait());
+        assert!(vm.animations.same_batch_waits.is_empty());
     }
 }

@@ -131,6 +131,8 @@ enum FixtureKind {
     PnaBeforeText,
     AnimationDuringText,
     AnimationBeforeText,
+    AnimationBeforeTextEarly,
+    AnimationDuringTextEarly,
 }
 
 fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixture, usize) {
@@ -140,9 +142,14 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     );
     let animation = matches!(
         timer,
-        FixtureKind::AnimationDuringText | FixtureKind::AnimationBeforeText
+        FixtureKind::AnimationDuringText
+            | FixtureKind::AnimationBeforeText
+            | FixtureKind::AnimationDuringTextEarly
     );
-    let before_animation = timer == FixtureKind::AnimationBeforeText;
+    let before_animation = matches!(
+        timer,
+        FixtureKind::AnimationBeforeText | FixtureKind::AnimationBeforeTextEarly
+    );
     let timers = matches!(timer, FixtureKind::BeforeText | FixtureKind::DuringText);
     let mut files = OpeningFiles::from_env();
     let mut bytes = fs::read(&files.opening).unwrap();
@@ -242,7 +249,7 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     if timer == FixtureKind::Movie {
         assert_eq!(playback.len(), 74); // 22 bytes remain in the 96-byte patch window.
     }
-    if animation {
+    if animation || timer == FixtureKind::AnimationBeforeTextEarly {
         let root = PnaPlayParameters::parse(&playback[1..42]).unwrap();
         assert_eq!(
             (
@@ -388,7 +395,16 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
                 }
             );
             extra.extend(select);
-            extra.extend(position_animation(b"st03", b"OLD", 40.0, 3.0));
+            extra.extend(position_animation(
+                b"st03",
+                b"OLD",
+                40.0,
+                if timer == FixtureKind::AnimationBeforeTextEarly {
+                    8.0
+                } else {
+                    3.0
+                },
+            ));
         }
         patched.extend(extra);
         patched.extend([5, 0xff]);
@@ -424,52 +440,64 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     fs::write(dir.join("Rio.arc"), &repacked).unwrap();
     if let Some(output) = std::env::var_os("ADVHD_CALLBACK_FIXTURE_DIR") {
         let output = PathBuf::from(output);
-        fs::write(
-            output.join(if autoremove {
-                "round92-autoremove-opening.arc"
-            } else if timer == FixtureKind::AnimationDuringText {
-                "round95-text-animation-opening.arc"
-            } else if before_animation {
-                "round95-animation-waits-opening.arc"
-            } else if timer == FixtureKind::PnaDuringText {
-                "round94-text-pna-opening.arc"
-            } else if timer == FixtureKind::PnaBeforeText {
-                "round94-pna-waits-opening.arc"
-            } else if timer == FixtureKind::Movie {
-                "round94-movie-opening.arc"
-            } else if timer == FixtureKind::DuringText {
-                "round93-text-timer-opening.arc"
-            } else if timers {
-                "round93-timer-opening.arc"
-            } else {
-                "round92-callback-opening.arc"
-            }),
-            bytes,
-        )
-        .unwrap();
-        fs::write(
-            output.join(if autoremove {
-                "round92-autoremove-calls.arc"
-            } else if timer == FixtureKind::AnimationDuringText {
-                "round95-text-animation-calls.arc"
-            } else if before_animation {
-                "round95-animation-waits-calls.arc"
-            } else if timer == FixtureKind::PnaDuringText {
-                "round94-text-pna-calls.arc"
-            } else if timer == FixtureKind::PnaBeforeText {
-                "round94-pna-waits-calls.arc"
-            } else if timer == FixtureKind::Movie {
-                "round94-movie-calls.arc"
-            } else if timer == FixtureKind::DuringText {
-                "round93-text-timer-calls.arc"
-            } else if timers {
-                "round93-timer-calls.arc"
-            } else {
-                "round92-callback-calls.arc"
-            }),
-            repacked,
-        )
-        .unwrap();
+        // Early-input exports have their own namespace. Exporting round96 must
+        // never replace the earlier nine fixtures used by prior evidence.
+        let early_export = match timer {
+            FixtureKind::AnimationBeforeTextEarly => Some("round96-animation-early"),
+            FixtureKind::AnimationDuringTextEarly => Some("round96-text-animation-early"),
+            _ => None,
+        };
+        if let Some(prefix) = early_export {
+            fs::write(output.join(format!("{prefix}-opening.arc")), &bytes).unwrap();
+            fs::write(output.join(format!("{prefix}-calls.arc")), &repacked).unwrap();
+        } else {
+            fs::write(
+                output.join(if autoremove {
+                    "round92-autoremove-opening.arc"
+                } else if timer == FixtureKind::AnimationDuringText {
+                    "round95-text-animation-opening.arc"
+                } else if before_animation {
+                    "round95-animation-waits-opening.arc"
+                } else if timer == FixtureKind::PnaDuringText {
+                    "round94-text-pna-opening.arc"
+                } else if timer == FixtureKind::PnaBeforeText {
+                    "round94-pna-waits-opening.arc"
+                } else if timer == FixtureKind::Movie {
+                    "round94-movie-opening.arc"
+                } else if timer == FixtureKind::DuringText {
+                    "round93-text-timer-opening.arc"
+                } else if timers {
+                    "round93-timer-opening.arc"
+                } else {
+                    "round92-callback-opening.arc"
+                }),
+                bytes,
+            )
+            .unwrap();
+            fs::write(
+                output.join(if autoremove {
+                    "round92-autoremove-calls.arc"
+                } else if timer == FixtureKind::AnimationDuringText {
+                    "round95-text-animation-calls.arc"
+                } else if before_animation {
+                    "round95-animation-waits-calls.arc"
+                } else if timer == FixtureKind::PnaDuringText {
+                    "round94-text-pna-calls.arc"
+                } else if timer == FixtureKind::PnaBeforeText {
+                    "round94-pna-waits-calls.arc"
+                } else if timer == FixtureKind::Movie {
+                    "round94-movie-calls.arc"
+                } else if timer == FixtureKind::DuringText {
+                    "round93-text-timer-calls.arc"
+                } else if timers {
+                    "round93-timer-calls.arc"
+                } else {
+                    "round92-callback-calls.arc"
+                }),
+                repacked,
+            )
+            .unwrap();
+        }
     }
     files.opening = dir.join("AdvHD.cmv");
     files.calls = dir.join("Rio.arc");
@@ -846,6 +874,215 @@ fn pna_callback_property_animation_preserves_old_text_before_new_text() {
 #[ignore = "constructed property-animation callback script using licensed original archives"]
 fn pna_callback_interrupts_old_property_animation_and_new_animation_yields() {
     run_animation_callback(FixtureKind::AnimationBeforeText);
+}
+
+#[test]
+#[ignore = "constructed early-input text/property-animation callback using licensed original archives"]
+fn pna_callback_early_input_consumes_old_text_and_new_animation_finishes_naturally() {
+    let (files, _fixture, callback_pc) =
+        fixture_variant(false, FixtureKind::AnimationDuringTextEarly);
+    assert_eq!(callback_pc, 79);
+    let stage = Cell::new(0);
+    let ticks = Cell::new(0usize);
+    let inputs = Cell::new(0usize);
+    let moving_frame = RefCell::new(None::<Frame>);
+    let final_frame = RefCell::new(None::<Frame>);
+    assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+        &files,
+        ProbeScope {
+            delegate_audio_playback: true,
+            retain_history_checkpoints: false,
+            ..ProbeScope::through_composited_transitions()
+        },
+        |text, wait, can_continue, render| {
+            let script = String::from_utf16(&text.script).unwrap();
+            match stage.get() {
+                0 => {
+                    assert_eq!((script.as_str(), wait.next_pc), ("CO_01", 2278));
+                    stage.set(1);
+                }
+                1 => {
+                    assert_eq!((script.as_str(), wait.next_pc), ("CALLBACK_TEST", 79));
+                    assert_eq!((ticks.get(), inputs.get()), (250, 1));
+                    assert_eq!(String::from_utf16(&text.markup.text).unwrap(), "Callback");
+                    let frame = render();
+                    assert_eq!((frame.width, frame.height), (1280, 720));
+                    let black = 0xff000000u32 as i32;
+                    assert!(frame
+                        .argb
+                        .chunks(1280)
+                        .all(|row| row[..80].iter().all(|&p| p == black)));
+                    assert!(frame.argb.iter().any(|&p| p != black));
+                    assert!(frame.argb != moving_frame.borrow().as_ref().unwrap().argb);
+                    *final_frame.borrow_mut() = Some(frame);
+                    stage.set(2);
+                }
+                2 => {
+                    assert_eq!((script.as_str(), wait.next_pc), ("CO_01", 2323));
+                    assert_eq!((ticks.get(), inputs.get()), (250, 2));
+                    assert!(render().argb == final_frame.borrow().as_ref().unwrap().argb);
+                    stage.set(3);
+                    return false;
+                }
+                _ => panic!("unexpected text after early-input callback"),
+            }
+            can_continue
+        },
+        |_| {},
+        |event| {
+            match event {
+                SceneUpdate::Tick(_) | SceneUpdate::EffectTick(_) => {
+                    ticks.set(ticks.get() + 1);
+                    assert!(ticks.get() <= 250);
+                }
+                SceneUpdate::PollParallelText { advance, .. } => {
+                    *advance = (stage.get() == 1 && ticks.get() == 150) || stage.get() == 2;
+                    if *advance {
+                        inputs.set(inputs.get() + 1);
+                    }
+                }
+                SceneUpdate::Motion { render, .. } | SceneUpdate::IdleMotion { render, .. }
+                    if inputs.get() == 1
+                        && (175..=200).contains(&ticks.get())
+                        && moving_frame.borrow().is_none() =>
+                {
+                    *moving_frame.borrow_mut() = Some(render());
+                }
+                SceneUpdate::TextWaitRemaining { .. } => {
+                    panic!("old text input must not consume the future callback text")
+                }
+                _ => {}
+            }
+            true
+        }
+    ));
+    assert_eq!((stage.get(), inputs.get()), (3, 2));
+    println!("round96 old CO_01 PC2278 input at150 consumes only old text; callback NEW animation continues through tick250 to real +80 pixels, CALLBACK_TEST PC79 then needs its own input to return CO_01 PC2323.");
+}
+
+#[test]
+#[ignore = "constructed early-input property-animation/text callback using licensed original archives"]
+fn pna_callback_early_input_interrupts_old_animation_and_consumes_callback_text() {
+    let (files, _fixture, callback_pc) =
+        fixture_variant(false, FixtureKind::AnimationBeforeTextEarly);
+    assert_eq!(callback_pc, 24);
+    let stage = Cell::new(0);
+    let ticks = Cell::new(0usize);
+    let inputs = Cell::new(0usize);
+    let moving_frame = RefCell::new(None::<Frame>);
+    let interrupted_final = RefCell::new(None::<Frame>);
+    assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+        &files,
+        ProbeScope {
+            delegate_audio_playback: true,
+            retain_history_checkpoints: false,
+            ..ProbeScope::through_composited_transitions()
+        },
+        |text, wait, can_continue, render| {
+            let script = String::from_utf16(&text.script).unwrap();
+            match stage.get() {
+                0 => {
+                    assert_eq!((script.as_str(), wait.next_pc), ("CALLBACK_TEST", 24));
+                    assert_eq!((ticks.get(), inputs.get()), (125, 0));
+                    assert_eq!(String::from_utf16(&text.markup.text).unwrap(), "Callback");
+                    stage.set(1);
+                    can_continue
+                }
+                1 => {
+                    assert_eq!((script.as_str(), wait.next_pc), ("CO_01", 2278));
+                    assert_eq!((ticks.get(), inputs.get()), (151, 1));
+                    let frame = render();
+                    assert_eq!((frame.width, frame.height), (1280, 720));
+                    assert!(frame.argb.iter().any(|&p| p != 0xff000000u32 as i32));
+                    assert!(frame.argb != moving_frame.borrow().as_ref().unwrap().argb);
+                    *interrupted_final.borrow_mut() = Some(frame);
+                    stage.set(2);
+                    false
+                }
+                _ => panic!("unexpected text after early old-animation input"),
+            }
+        },
+        |_| {},
+        |event| {
+            match event {
+                SceneUpdate::Tick(_) | SceneUpdate::EffectTick(_) => {
+                    ticks.set(ticks.get() + 1);
+                    assert!(ticks.get() <= 151, "interrupted old animation did not finish on its next tick");
+                    if ticks.get() == 151 {
+                        assert_eq!((stage.get(), inputs.get()), (1, 1));
+                    }
+                }
+                SceneUpdate::PollParallelText { advance, .. } => {
+                    *advance = stage.get() == 1 && ticks.get() == 150;
+                    if *advance {
+                        assert_eq!(inputs.replace(1), 0);
+                    }
+                }
+                SceneUpdate::Motion { render, .. } | SceneUpdate::IdleMotion { render, .. }
+                    if (145..=150).contains(&ticks.get()) =>
+                {
+                    *moving_frame.borrow_mut() = Some(render());
+                }
+                SceneUpdate::TextWaitRemaining { .. } => panic!("the interrupt's empty type0 cascades into the callback text; no text token remains"),
+                _ => {}
+            }
+            true
+        }
+    ));
+    assert_eq!((stage.get(), inputs.get()), (2, 1));
+    // Rendering the same fixture through its natural 8s completion provides a
+    // pixel oracle despite st02 at x=0 overlapping the shifted st03 layer.
+    let natural_stage = Cell::new(0);
+    let natural_ticks = Cell::new(0usize);
+    let natural_inputs = Cell::new(0usize);
+    assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+        &files,
+        ProbeScope {
+            delegate_audio_playback: true,
+            retain_history_checkpoints: false,
+            ..ProbeScope::through_composited_transitions()
+        },
+        |text, wait, can_continue, render| {
+            let script = String::from_utf16(&text.script).unwrap();
+            if natural_stage.get() == 0 {
+                assert_eq!((script.as_str(), wait.next_pc), ("CALLBACK_TEST", 24));
+                assert_eq!(natural_ticks.get(), 125);
+                natural_stage.set(1);
+                can_continue
+            } else {
+                assert_eq!((script.as_str(), wait.next_pc), ("CO_01", 2278));
+                assert_eq!((natural_ticks.get(), natural_inputs.get()), (500, 1));
+                assert!(
+                    render().argb == interrupted_final.borrow().as_ref().unwrap().argb,
+                    "interrupt next-tick endpoint must exactly match natural OLD +40 completion"
+                );
+                natural_stage.set(2);
+                false
+            }
+        },
+        |_| {},
+        |event| {
+            match event {
+                SceneUpdate::Tick(_) | SceneUpdate::EffectTick(_) => {
+                    natural_ticks.set(natural_ticks.get() + 1);
+                    assert!(natural_ticks.get() <= 500);
+                }
+                SceneUpdate::PollParallelText { advance, .. } => {
+                    *advance = natural_ticks.get() == 500;
+                    if *advance {
+                        assert_eq!(natural_inputs.replace(1), 0);
+                    }
+                }
+                SceneUpdate::TextWaitRemaining { .. } => {
+                    panic!("natural fixture has only one text registration")
+                }
+                _ => {}
+            }
+            true
+        }
+    ));
+    assert_eq!((natural_stage.get(), natural_inputs.get()), (2, 1));
+    println!("round96 OLD47 st03 +40/8s, OLD48 mode2 PC0x513; root PNA2s callback directly submits text PC24 at125. One click at150 interrupts OLD and consumes callback text in the same input loop; no rearm, no immediate return. Next tick151 completes OLD, changes real ANA039A CPU pixels and returns CO_01 PC2278.");
 }
 
 fn run_animation_callback(kind: FixtureKind) {

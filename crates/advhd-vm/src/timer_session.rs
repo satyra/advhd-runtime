@@ -3,10 +3,16 @@ use std::collections::VecDeque;
 use crate::{NativeScriptVm, ScriptStepOutcome, SessionError, StepOutcome, TimerBank, TimerScale};
 use advhd_script::native_timers::{TimerCreateParameters, TimerWaitParameters};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TimerWait {
+    pub(crate) name: Vec<u16>,
+    pub(crate) accepts_input: bool,
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct TimerSession {
     bank: TimerBank,
-    pub(crate) waiting: VecDeque<Vec<u16>>,
+    pub(crate) waiting: VecDeque<TimerWait>,
     events: VecDeque<Vec<u16>>,
 }
 
@@ -24,6 +30,12 @@ pub enum TimerError<E> {
     CallbackUnsupported { pc: usize },
     MissingTimer { pc: usize, name: Vec<u16> },
     UnsupportedDuration { pc: usize, bits: u32 },
+}
+
+impl TimerSession {
+    pub(crate) fn has_input_wait(&self) -> bool {
+        self.waiting.iter().any(|wait| wait.accepts_input)
+    }
 }
 
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
@@ -104,7 +116,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     self.timers.bank.scale(&name, scale);
                 }
                 if parameters.mode != 0xff {
-                    self.timers.waiting.push_back(name);
+                    self.timers.waiting.push_back(TimerWait {
+                        name,
+                        accepts_input: parameters.mode != 0,
+                    });
                     // Native 457380 returns a yield for a new registration.
                     // The next scheduler entry sees both old and new waits.
                     self.finish_callback_batch();
@@ -154,10 +169,53 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             {
                 continue;
             }
-            if let Some(index) = self.timers.waiting.iter().position(|wait| *wait == name) {
+            if let Some(index) = self
+                .timers
+                .waiting
+                .iter()
+                .position(|wait| wait.name == name)
+            {
                 self.timers.waiting.remove(index);
             }
         }
         count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn same_name_completion_keeps_input_flag_of_next_registration_in_cloned_timelines() {
+        let program = crate::NativeProgram::decode(&[], 1).unwrap();
+        let mut vm =
+            NativeScriptVm::new(crate::NativeControlVm::new(&program, vec![], 0).unwrap(), 0);
+        vm.timers.waiting.extend([
+            TimerWait {
+                name: vec![116],
+                accepts_input: false,
+            },
+            TimerWait {
+                name: vec![116],
+                accepts_input: true,
+            },
+        ]);
+        vm.timers.events.push_back(vec![116]);
+        let mut saved = vm.clone();
+        for timeline in [&mut vm, &mut saved] {
+            assert_eq!(timeline.consume_timer_events(), 1);
+            assert_eq!(
+                timeline.timers.waiting,
+                VecDeque::from([TimerWait {
+                    name: vec![116],
+                    accepts_input: true
+                }])
+            );
+            assert!(timeline.timers.has_input_wait());
+            timeline.timers.events.push_back(vec![116]);
+            assert_eq!(timeline.consume_timer_events(), 1);
+            assert!(!timeline.has_pending_timer_wait());
+            assert!(!timeline.timers.has_input_wait());
+        }
     }
 }

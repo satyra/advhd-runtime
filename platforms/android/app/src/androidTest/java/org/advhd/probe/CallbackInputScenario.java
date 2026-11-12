@@ -32,11 +32,12 @@ final class CallbackInputScenario {
         Map<String,?> oldSettings=new HashMap<>(settings.getAll()),oldSaves=new HashMap<>(saves.getAll());
         boolean textPna=args.containsKey("text_pna_callback"),pnaWaits=args.containsKey("pna_waits_callback");
         boolean textAnimation=args.containsKey("text_animation_callback"),animationWaits=args.containsKey("animation_waits_callback");
+        boolean animationInput=args.containsKey("animation_input_callback"),earlyAnimation=args.containsKey("animation_early_input");
         int callbackPc=textPna||pnaWaits?53:41;
         boolean movie=args.containsKey("movie_callback"),auto=args.containsKey("autoremove_callback"),timer=args.containsKey("timer_callback")||pnaWaits,textTimer=args.containsKey("text_timer_callback")||textPna;
         String phase=args.getString("callback_journal_phase","");
         boolean prepare=phase.equals("prepare"),cold=phase.equals("cold");
-        File fixture=new File(test.getTargetContext().getFilesDir(),textAnimation?"text-animation-callback-input-fixture":animationWaits?"animation-waits-callback-input-fixture":movie?"movie-callback-input-fixture":textPna?"pna-text-callback-input-fixture":pnaWaits?"pna-waits-callback-input-fixture":textTimer?"pna-text-timer-input-fixture":timer?"pna-timer-input-fixture":auto?"pna-autoremove-input-fixture":"pna-callback-input-fixture");
+        File fixture=new File(test.getTargetContext().getFilesDir(),animationInput?"animation-early-callback-input-fixture":textAnimation?"text-animation-callback-input-fixture":animationWaits?"animation-waits-callback-input-fixture":movie?"movie-callback-input-fixture":textPna?"pna-text-callback-input-fixture":pnaWaits?"pna-waits-callback-input-fixture":textTimer?"pna-text-timer-input-fixture":timer?"pna-timer-input-fixture":auto?"pna-autoremove-input-fixture":"pna-callback-input-fixture");
         try {
             active[0]=launch(test);Activity target=active[0];
             if(cold)require(fixture.isDirectory(),"Cold callback fixture is absent");
@@ -52,7 +53,8 @@ final class CallbackInputScenario {
             field("gameRoot").set(target,fixture);
             if(!cold) {
                 test.runOnMainSync(()->invoke(target,"startOpening",new Class<?>[]{Integer.class,String.class,String.class,int.class},null,"CO_01","",0));
-                if(textAnimation||animationWaits)prepareAnimation(test,target,saves,fixture,textAnimation);
+                if(animationInput)prepareAnimationInput(test,target,saves,fixture);
+                else if(textAnimation||animationWaits)prepareAnimation(test,target,saves,fixture,textAnimation,earlyAnimation);
                 else if(textTimer) {
                     boundary(test,target,2278,"CO_01",null);Object originalWait=get(target,"waitId");
                     // Let the original four-second timer become ready while its
@@ -73,8 +75,12 @@ final class CallbackInputScenario {
             if(!prepare&&!timer&&!textTimer) {
                 // Restart Activity before loading: no live callback stack may help replay.
                 close(test,active[0]);active[0]=launch(test);field("gameRoot").set(active[0],fixture);
-                if(textAnimation||animationWaits) {
-                    restoreAnimation(test,active,saves,fixture,textAnimation);
+                if(animationInput) {
+                    restoreAnimationInput(test,active,saves,fixture);
+                    if(cold)require(saves.getAll().equals(oldSaves),"Animation input cold replay changed persistent save records");
+                    result.putString("stream","ANIMATION_INPUT cold active T90 and completed source T89 full hashes/JPEG thumbnails matched; one early click returned directly to CO_01 PC2278 without W.\n");
+                } else if(textAnimation||animationWaits) {
+                    restoreAnimation(test,active,saves,fixture,textAnimation,earlyAnimation);
                     if(cold)require(saves.getAll().equals(oldSaves),"Animation cold replay changed persistent save records");
                     result.putString("stream","ANIMATION_CALLBACK cold journal, full frozen boundary hashes/JPEG thumbnails and exact click counts passed; "+(textAnimation?"running source T restored before callback T":"competing animation waits restored callback T")+".\n");
                 } else if(args.containsKey("legacy_sample_negative")) {
@@ -95,7 +101,7 @@ final class CallbackInputScenario {
                     }
                 }
             }
-            if(prepare&&(textAnimation||animationWaits))result.putString("stream","ANIMATION_CALLBACK prepared persisted full boundary hashes/JPEG thumbnails for external force-stop.\n");
+            if(prepare&&(textAnimation||animationWaits||animationInput))result.putString("stream",(animationInput?"ANIMATION_INPUT":"ANIMATION_CALLBACK")+" prepared persisted full boundary hashes/JPEG thumbnails for external force-stop.\n");
             if(!result.containsKey("stream"))result.putString("stream",textPna?"Pending CO_01 PC2278 T survived its ready PNA callback for 4.5s; click1 entered CALLBACK_TEST PC53 and click2 returned directly to CO_01 PC2323 without W.\n":pnaWaits?"Competing old/new PNA waits dispatched CALLBACK_TEST PC53 first; one click returned to CO_01 PC2278.\n":textTimer?"Pending CO_01 PC2278 T survived its ready four-second timer; click1 entered CALLBACK_TEST PC"+callbackPc+" and click2 returned directly to CO_01 PC2323 without W.\n":timer?"Original timer callback entered CALLBACK_TEST PC"+callbackPc+" after the timed source wait; one click returned to CO_01 PC2278.\n":(auto?"AUTOREMOVE":"CALLBACK_TEST")+" journal "+(prepare?"prepared persisted snapshots for external force-stop":cold?"restored after external force-stop and Activity restarts":"saved and restored across Activity restarts")+"; "+(auto||args.containsKey("callback_restore_t_only")?"T replay":"T/W replay")+", frozen snapshot thumbnails, click count, original story return and marker rejection passed.\n");
         }catch(Throwable error){result.putString("stream","FAILED: "+android.util.Log.getStackTraceString(error));result.putString("error",error.toString());}
         finally {
@@ -107,14 +113,42 @@ final class CallbackInputScenario {
         }
         test.finish(result.containsKey("error")?Activity.RESULT_CANCELED:Activity.RESULT_OK,result);
     }
-    private static void prepareAnimation(Instrumentation test,Activity target,SharedPreferences saves,File fixture,boolean text)throws Exception {
+    private static void prepareAnimationInput(Instrumentation test,Activity target,SharedPreferences saves,File fixture)throws Exception {
+        boundary(test,target,24,"CALLBACK_TEST","Callback");
+        save(test,target,saves,90);recordAnimationHash(target,fixture,90);rejectMarker(test,target,saves);
+        interruptAnimationInput(test,target);
+        save(test,target,saves,89);recordAnimationHash(target,fixture,89);
+    }
+    private static void interruptAnimationInput(Instrumentation test,Activity target)throws Exception {
+        requireText(target,"Callback");
+        require(get(target,"textReveal")==null,"Early animation input was intercepted by glyph reveal");
+        int before=hash(image(target,null));long began=SystemClock.uptimeMillis();
+        click(test,target);
+        await(test,target,()->Integer.valueOf(2278).equals(get(target,"currentPc"))&&"CO_01".equals(get(target,"currentScript"))&&get(target,"waitId")!=null&&journalReady(target),3000);
+        require(SystemClock.uptimeMillis()-began<3000,"Early animation input waited for its natural eight-second ending");
+        require(before!=hash(image(target,null)),"Early input did not publish the animation completion frame");
+        Object wait=get(target,"waitId");Thread.sleep(350);
+        require(wait.equals(get(target,"waitId"))&&Integer.valueOf(2278).equals(get(target,"currentPc")),"Early animation input created an extra wait or consumed the source T");
+        android.util.Log.i("AdvHDQA","One early animation click returned directly to CO_01 PC2278 in "+(SystemClock.uptimeMillis()-began)+"ms without callback W");
+    }
+    private static void restoreAnimationInput(Instrumentation test,Activity[] active,SharedPreferences saves,File fixture)throws Exception {
+        Activity target=active[0];load(test,target,90);boundary(test,target,24,"CALLBACK_TEST","Callback");
+        requireAnimationHash(target,saves,fixture,90);interruptAnimationInput(test,target);
+        requireAnimationHash(target,saves,fixture,89);
+        close(test,target);active[0]=launch(test);field("gameRoot").set(active[0],fixture);
+        load(test,active[0],89);boundary(test,active[0],2278,"CO_01",null);
+        requireAnimationHash(active[0],saves,fixture,89);Object wait=get(active[0],"waitId");Thread.sleep(350);
+        require(wait.equals(get(active[0],"waitId")),"Completed animation cold replay consumed the source T");
+    }
+    private static void prepareAnimation(Instrumentation test,Activity target,SharedPreferences saves,File fixture,boolean text,boolean early)throws Exception {
         if(text) {
             boundary(test,target,2278,"CO_01",null);Object wait=get(target,"waitId");
             save(test,target,saves,89);recordAnimationHash(target,fixture,89);
-            int frozen=hash(image(target,"checkpointImage"));Thread.sleep(4500);
+            int frozen=hash(image(target,"checkpointImage"));Thread.sleep(early?3000:4500);
             require(wait.equals(get(target,"waitId"))&&Integer.valueOf(2278).equals(get(target,"currentPc")),"Ready animation callback consumed its pending source T");
             require(frozen==hash(image(target,"checkpointImage")),"Running animation changed the source T boundary image");
-            await(test,target,()->get(target,"textReveal")==null,30000);click(test,target);
+            await(test,target,()->get(target,"textReveal")==null,30000);
+            if(early)clickDuringNewAnimation(test,target);else click(test,target);
         }
         boundary(test,target,79,"CALLBACK_TEST",null);
         save(test,target,saves,90);recordAnimationHash(target,fixture,90);rejectMarker(test,target,saves);
@@ -125,15 +159,16 @@ final class CallbackInputScenario {
         if(text)returned(test,target);
         else boundary(test,target,2278,"CO_01",null);
     }
-    private static void restoreAnimation(Instrumentation test,Activity[] active,SharedPreferences saves,File fixture,boolean text)throws Exception {
+    private static void restoreAnimation(Instrumentation test,Activity[] active,SharedPreferences saves,File fixture,boolean text,boolean early)throws Exception {
         Activity target=active[0];
         if(text) {
             load(test,target,89);boundary(test,target,2278,"CO_01",null);
             requireAnimationHash(target,saves,fixture,89);Object wait=get(target,"waitId");
-            Thread.sleep(4500);
+            Thread.sleep(early?3000:4500);
             require(wait.equals(get(target,"waitId"))&&Integer.valueOf(2278).equals(get(target,"currentPc")),"Cold running source T was consumed by the ready callback");
             requireAnimationHash(target,saves,fixture,89);
-            await(test,target,()->get(target,"textReveal")==null,30000);click(test,target);
+            await(test,target,()->get(target,"textReveal")==null,30000);
+            if(early)clickDuringNewAnimation(test,target);else click(test,target);
             boundary(test,target,79,"CALLBACK_TEST",null);requireAnimationHash(target,saves,fixture,90);
             await(test,target,()->get(target,"textReveal")==null,30000);click(test,target);returned(test,target);
             close(test,target);active[0]=launch(test);field("gameRoot").set(active[0],fixture);
@@ -143,6 +178,14 @@ final class CallbackInputScenario {
         requireAnimationHash(callback,saves,fixture,90);requireBlackMargin(image(callback,"checkpointImage"),text?80:40);
         await(test,callback,()->get(callback,"textReveal")==null,30000);click(test,callback);
         if(text)returned(test,callback);else boundary(test,callback,2278,"CO_01",null);
+    }
+    private static void clickDuringNewAnimation(Instrumentation test,Activity target)throws Exception {
+        int before=hash(image(target,null));Thread.sleep(100);
+        require(before!=hash(image(target,null)),"Early old-text input did not observe a running new animation after its two-second callback");
+        require(Integer.valueOf(2278).equals(get(target,"currentPc"))&&"CO_01".equals(get(target,"currentScript")),"New animation had already published callback T before early input");
+        click(test,target);Thread.sleep(100);
+        require(!("CALLBACK_TEST".equals(get(target,"currentScript"))&&Integer.valueOf(79).equals(get(target,"currentPc"))),"Old-text click prematurely completed the new animation");
+        android.util.Log.i("AdvHDQA","Early old-text click observed live new-animation motion and did not immediately publish CALLBACK_TEST PC79");
     }
     private static void recordAnimationHash(Activity target,File fixture,int slot)throws Exception {
         Files.write(new File(fixture,"animation-slot-"+slot+".hash").toPath(),Integer.toString(hash(image(target,"checkpointImage"))).getBytes(java.nio.charset.StandardCharsets.UTF_8));

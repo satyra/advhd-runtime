@@ -1901,8 +1901,13 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         stop_voice,
                     };
                     let result = vm
-                        .advance_parallel_root_text(wait, &mut advance_host)
-                        .unwrap();
+                        .advance_text_with_animations(&mut scene, wait, &mut advance_host)
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "text/animation input at {:?}, wait={wait:?}: {error:?}",
+                                vm.location()
+                            )
+                        });
                     for event in advance_host.audio.playback.drain(..) {
                         on_audio(event);
                     }
@@ -2162,7 +2167,14 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
                 stop_voice,
             };
-            let result = vm.advance_text(wait, &mut input_host).unwrap();
+            let result = vm
+                .advance_text_with_animations(&mut scene, wait, &mut input_host)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "text/animation input at {:?}, wait={wait:?}: {error:?}",
+                        vm.location()
+                    )
+                });
             for event in audio.as_mut().unwrap().playback.drain(..) {
                 on_audio(event);
             }

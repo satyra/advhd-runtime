@@ -14,6 +14,7 @@ pub enum PositionAnimationError {
     AlreadyRunning,
     MissingName,
     UnsupportedHistoryLimit(i16),
+    UnsupportedInterrupt,
 }
 
 #[derive(Clone, Copy)]
@@ -32,6 +33,7 @@ struct ScalarTrack {
     active: Option<OneShotAnimationScalar>,
     started: bool,
     looping: Option<LoopProgress>,
+    finish_requested: bool,
 }
 
 #[derive(Default, Clone)]
@@ -69,6 +71,17 @@ impl ScalarTrack {
             progress.cumulative = cumulative;
             return false;
         }
+        if self.finish_requested {
+            *value += segment.displacement
+                - self
+                    .active
+                    .as_ref()
+                    .map_or(0.0, OneShotAnimationScalar::accumulated);
+            self.active = None;
+            self.next_segment += 1;
+            self.finish_requested = false;
+            return self.next_segment == self.segments.len();
+        }
         let track = self.active.get_or_insert_with(|| {
             OneShotAnimationScalar::new(
                 segment.curve,
@@ -105,6 +118,30 @@ pub struct PositionAnimationBank {
 }
 
 impl PositionAnimationBank {
+    /// Verified selected type-5 cleanup: finish current scalar on the next frame.
+    /// Replays and queued segments require distinct native continuation behavior.
+    pub(crate) fn check_interrupt(&self, name: &[u16]) -> Result<(), PositionAnimationError> {
+        let animation = self
+            .named
+            .get(name)
+            .ok_or(PositionAnimationError::MissingName)?;
+        if animation.remaining_replays != 0
+            || animation
+                .channels
+                .values()
+                .any(|track| track.looping.is_some() || track.segments.len() != 1)
+        {
+            return Err(PositionAnimationError::UnsupportedInterrupt);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn interrupt(&mut self, name: &[u16]) {
+        for track in self.named.get_mut(name).unwrap().channels.values_mut() {
+            track.finish_requested = true;
+        }
+    }
+
     pub(crate) fn remove(&mut self, name: &[u16]) {
         self.named.remove(name);
     }
@@ -324,6 +361,64 @@ impl PositionAnimationBank {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requested_finish_applies_remainder_on_next_frame_even_during_delay_and_clones() {
+        for delay in [0, 500] {
+            let mut bank = PositionAnimationBank::default();
+            bank.register_channels(
+                vec![65],
+                1,
+                &[100.0, 20.0],
+                AnimationCurve::Linear,
+                1000,
+                delay,
+            )
+            .unwrap();
+            bank.start(&[65], 0).unwrap();
+            let mut position = [0.0; 3];
+            bank.advance(&mut position, 16, 16);
+            bank.advance(&mut position, 184, 16);
+            assert_eq!(
+                position,
+                if delay == 0 {
+                    [20.0, 4.0, 0.0]
+                } else {
+                    [0.0; 3]
+                }
+            );
+            bank.check_interrupt(&[65]).unwrap();
+            bank.interrupt(&[65]);
+            let mut saved = bank.clone();
+            let mut restored_position = position;
+            assert_eq!(bank.advance(&mut position, 16, 16), [vec![65]]);
+            assert_eq!(position, [100.0, 20.0, 0.0]);
+            assert_eq!(saved.advance(&mut restored_position, 16, 16), [vec![65]]);
+            assert_eq!(restored_position, position);
+            assert!(bank.advance(&mut position, 16, 16).is_empty());
+        }
+    }
+
+    #[test]
+    fn early_input_rejects_replays_and_queued_segments_without_changing_clock() {
+        for queued in [false, true] {
+            let mut bank = PositionAnimationBank::default();
+            bank.register_channels(vec![65], 1, &[100.0], AnimationCurve::Linear, 1000, 0)
+                .unwrap();
+            if queued {
+                bank.register_channels(vec![65], 1, &[50.0], AnimationCurve::Linear, 1000, 0)
+                    .unwrap();
+            }
+            bank.start(&[65], if queued { 0 } else { 2 }).unwrap();
+            assert_eq!(
+                bank.check_interrupt(&[65]),
+                Err(PositionAnimationError::UnsupportedInterrupt)
+            );
+            let mut position = [0.0; 3];
+            assert!(bank.advance(&mut position, 16, 16).is_empty());
+            assert_eq!(position[0], 1.6);
+        }
+    }
 
     #[test]
     fn adding_to_a_running_channel_preserves_its_clock_and_queues_the_next_segment() {

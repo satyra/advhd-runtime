@@ -33,24 +33,35 @@ final class PanAudioScenario {
                 require(settings.getBoolean("enable_pan", !enabled) == enabled, "Pan setting did not survive a new Activity");
                 test.runOnMainSync(() -> verifyOutput(current, settings));
                 test.runOnMainSync(() -> invoke(current, "startOpening", new Class<?>[] {Integer.class, String.class, String.class, int.class}, 23146, "CO_01", "", 0));
-                await(() -> Integer.valueOf(23146).equals(field(MainActivity.class, "currentPc").get(current)), 180000);
-                await(() -> {
+                await(() -> onMain(test, () -> Integer.valueOf(23146).equals(field(MainActivity.class, "currentPc").get(current))), 180000);
+                long textReadyAt = SystemClock.uptimeMillis();
+                await(() -> onMain(test, () -> {
                     Map<?, ?> slots = (Map<?, ?>) field(MainActivity.class, "audioSlots").get(current);
                     Object voice = slots.get("charHIN");
                     return voice != null && field(voice.getClass(), "ready").getBoolean(voice);
-                }, 10000);
-                Object voice = ((Map<?, ?>) field(MainActivity.class, "audioSlots").get(current)).get("charHIN");
-                require(field(voice.getClass(), "pan").getInt(voice) == 66, "Original charHIN pan differs from native oracle");
-                require(field(voice.getClass(), "sourceChannels").getInt(voice) == 1, "Original voice is not mono");
-                require(field(voice.getClass(), "associatedPan").getBoolean(voice), "Original voice lost its layer binding");
-                require(((MediaPlayer) field(voice.getClass(), "player").get(voice)).isPlaying(), "Original voice did not reach device playback");
-                test.runOnMainSync(() -> invoke(current, "updateAudioPan", new Class<?>[] {String.class}, "P\tcharHIN\t-300\t1"));
-                require(field(voice.getClass(), "pan").getInt(voice) == -300, "Dynamic pan event did not reach the live voice");
-                String replay = (String) field(MainActivity.class, "lastVoiceEvent").get(current);
-                require(replay.split("\t")[9].equals("-300"), "Click replay retained stale pan");
+                }), 10000);
+                onMain(test, () -> {
+                    Object voice = ((Map<?, ?>) field(MainActivity.class, "audioSlots").get(current)).get("charHIN");
+                    int actualPan = field(voice.getClass(), "pan").getInt(voice);
+                    String panContext = "enabled=" + enabled + " actual=" + actualPan + " pc=" + field(MainActivity.class,"currentPc").get(current) + " script=" + field(MainActivity.class,"currentScript").get(current) + " uptime=" + SystemClock.uptimeMillis() + " sinceTextMs=" + (SystemClock.uptimeMillis()-textReadyAt) + " voice=" + field(MainActivity.class,"lastVoiceEvent").get(current);
+                    android.util.Log.i("AdvHDQA", "Original charHIN pan observation " + panContext);
+                    // ST_QUAKE remains active after T23146. Original 424050 and
+                    // PAN2 yield 65/66/67 before its 256ms endpoint returns to 66.
+                    require(actualPan == 65 || actualPan == 66 || actualPan == 67, "Original charHIN live pan differs from native idle oracle: " + panContext);
+                    String[] originalReplay = ((String) field(MainActivity.class,"lastVoiceEvent").get(current)).split("\t");
+                    require(originalReplay[1].equals("charHIN") && Integer.parseInt(originalReplay[9]) == actualPan, "Live pan and original click replay differ: " + panContext);
+                    require(field(voice.getClass(), "sourceChannels").getInt(voice) == 1, "Original voice is not mono");
+                    require(field(voice.getClass(), "associatedPan").getBoolean(voice), "Original voice lost its layer binding");
+                    require(((MediaPlayer) field(voice.getClass(), "player").get(voice)).isPlaying(), "Original voice did not reach device playback");
+                    invoke(current, "updateAudioPan", new Class<?>[] {String.class}, "P\tcharHIN\t-300\t1");
+                    require(field(voice.getClass(), "pan").getInt(voice) == -300, "Dynamic pan event did not reach the live voice");
+                    String replay = (String) field(MainActivity.class, "lastVoiceEvent").get(current);
+                    require(replay.split("\t")[9].equals("-300"), "Click replay retained stale pan");
+                    return true;
+                });
                 test.runOnMainSync(current::finish); await(current::isDestroyed, 10000); activity = null;
             }
-            result.putString("stream", "Original CO_01 text PC23146 charHIN mono Voice.arc offset202373217 played with associated pan66 in two new Activities (setting ON/OFF). A constructed live P event updated the voice and click replay. Output-command capture verified mono pan600=.16/.64 at gain.8, OFF=.4/.4, fixed pan survives OFF, stereo=.8/.8.\n");
+            result.putString("stream", "Original CO_01 text PC23146 charHIN mono Voice.arc offset202373217 played with associated live pan in original ST_QUAKE range65/66/67 and matching click replay in two new Activities (setting ON/OFF). A constructed live P event updated the voice and click replay. Output-command capture verified mono pan600=.16/.64 at gain.8, OFF=.4/.4, fixed pan survives OFF, stereo=.8/.8.\n");
         } catch (Throwable error) {
             result.putString("stream", "FAILED: " + android.util.Log.getStackTraceString(error) + "\n"); result.putString("error", error.toString());
         } finally {
@@ -97,7 +108,20 @@ final class PanAudioScenario {
         try { Method method=MainActivity.class.getDeclaredMethod(name,types);method.setAccessible(true);method.invoke(activity,arguments); }
         catch (ReflectiveOperationException e) { throw new RuntimeException(e); }
     }
-    private interface Check { boolean get() throws Exception; }
+    private interface Check { boolean get() throws ReflectiveOperationException; }
+    private static boolean onMain(Instrumentation test, Check check) {
+        boolean[] value = {false};
+        AssertionError[] assertion = {null};
+        ReflectiveOperationException[] reflection = {null};
+        test.runOnMainSync(() -> {
+            try { value[0] = check.get(); }
+            catch (AssertionError error) { assertion[0] = error; }
+            catch (ReflectiveOperationException error) { reflection[0] = error; }
+        });
+        if (assertion[0] != null) throw assertion[0];
+        if (reflection[0] != null) throw new RuntimeException(reflection[0]);
+        return value[0];
+    }
     private static void await(Check check,long timeout) throws Exception { long end=SystemClock.uptimeMillis()+timeout;while(SystemClock.uptimeMillis()<end){if(check.get())return;Thread.sleep(30);}throw new AssertionError("Timed out waiting for original pan playback"); }
     private static void require(boolean value,String message) {if(!value)throw new AssertionError(message);}
 }

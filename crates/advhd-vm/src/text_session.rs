@@ -135,7 +135,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         self.pending_text
     }
 
-    /// Deliver an actual user's Advance gesture after full text presentation.
+    /// Consume an already matched text event after full text presentation.
+    /// Hosts with scene animations route gestures through `advance_text_with_animations`.
     /// Text-reveal completion (native event 9) must not call this method.
     /// Restored timelines must retire old UI/input events, as for other waits.
     pub fn advance_text<H: TextAdvanceHost>(
@@ -147,15 +148,22 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             return Ok(TextAdvance::Ignored);
         }
         host.finish_unvoiced_page()?;
-        if self.callback_text_waits.pop_front().is_some() {
+        if let Some(consumed) = self.callback_text_waits.pop_front() {
+            self.text_input_order.remove(&consumed.id);
             let wait = TextWait {
                 id: self.next_text_id,
                 ..displayed
             };
             self.next_text_id += 1;
+            let order = self
+                .text_input_order
+                .remove(&displayed.id)
+                .expect("displayed text has a native input registration order");
+            self.text_input_order.insert(wait.id, order);
             self.pending_text = Some(wait);
             return Ok(TextAdvance::StillWaiting { wait });
         }
+        self.text_input_order.remove(&displayed.id);
         self.pending_text = None;
         Ok(TextAdvance::Resumed {
             pc: self.control.pc,
@@ -275,6 +283,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 next_pc: i.next_pc,
             };
             next.pending_text = Some(wait);
+            next.text_input_order.insert(wait.id, next.next_input_order);
+            next.next_input_order += 1;
             next.next_text_id += 1;
             next.finish_callback_batch();
             let checkpoint = host
