@@ -166,3 +166,19 @@ type10匹配也只处理最早一条同双名称注册；重复完成事件在�
 ## 播放前反转动画键
 
 CO_05@0x7137 的 0x6B 参数是 NUL 结尾的直接图层名 st02 和动画名 st02_ANIME。原 464720 只对类型 2 的图层调用 4D1DB0 查找轨道。原 4D1320 反转键顺序，并以反转前最后一键的时间为基准，对每键执行绝对差。独立执行原函数和 ANA033B 的 31 个实际键，帧号 0 至 30 变为 30 至 0，首四个时间为 0、0.032999992、0.064999998、0.097，最后时间仍为 0.968。Rust 保留帧资源索引及每键属性，仅在首次播放前应用该变换。原处理器对播放中轨道另有时间与状态路径，尚未接入。
+
+
+### round93：回调与 timer 等待组合
+
+本节扩展 round92 的 timer 进入限制，其他 transition、window、capture、图层动画、PNA 阻塞等待和并行 callback 上下文仍拒绝。原 EXE SHA256 仍为 `f3826cfc878aec4fee75b624fd8b04245e5bd26b915f6ca78836dfa8ae9c59b1`。本机 `round93-callback-timer-oracle.py/json` 执行真实 `471900` 调度器、`457380` timer wait handler、`4565C0/46C520` return、`46C3A0` call，以及 `51FFF0/520210` 注册、`5204C0` 阻塞查询和 `520600` 事件匹配删除。timer 存在查询 `4F7060` 返回存在、缩放 `4F6C30` 为替身；参数解码使用明确向量、`4715D0` fast-skip 返回 0、marker handler 返回 1。字符串、资源等继承已标明替身，完成 event2 显式注入；这组实验没有执行真实时钟推进或原窗口。
+
+四组观测：已有 `old` timer wait 时，ready PNA callback 进入；callback 直接 return 会在同批继续 caller marker，旧记录仍存在，下一调度批次才重新阻塞。callback 内真实 `0x12` 注册新 timer wait 会 yield，旧、新两条 context0/event2 记录同时存在。分别按 new→old、old→new 注入完成，均在两条全部移除后才继续 callback return。同名 old→old 组合保留两条记录，每个完成事件只删除最早匹配的一条，第一次事件后仍阻塞。
+
+Rust 的 timer 注册改为显式 FIFO 队列，计时池始终留在原位置并继续推进，完成通知仍在独立事件队列消费；不把 timer 会话冻结或压到 callback 栈里。`callback_batch` 内原有 timer 注册暂不挡指令，return 不是边界；`0x11` 沿用已有创建语义，空 callback 的 `0x12` 沿用已有模式及缩放语义，成功注册新等待后结束该批，全部残留注册重新参与阻塞。非空 timer callback 仍拒绝，未知等待类型没有扩大支持。`has_pending_timer_wait()` 报告实际注册，宿主调度使用 `timer_wait_blocks_dispatch()`，避免 ready callback 首批被宿主旧 timer 循环提前拦截。并行 root/child 各自保存等待队列，完成先匹配较早注册的 root，一条 event2 不能同时移除 root 和 child 的同名记录；callback 进入并行上下文仍拒绝。
+
+VM 回归覆盖旧 timer 下嵌入 callback、return 后同批继续、批次结束阻塞、batch 内计时完成、新旧 timer 两种完成顺序、同名 FIFO，以及 clone 在首批和双等待阶段保存独立的活动时钟和记录。时钟自身沿用先前 timer 原码观测，不把这次显式事件实验写成新增真实时钟证明。跨类型输入抢先取消 timer、其他阻塞家族组合、timer 非空 callback 的执行仍不在此次支持范围。
+
+
+真实资源构造 timer 回归复用原 PNA 资源、原关键帧子程序和原 CO_01 首句，保留 round92 两个夹具的字节布局。新增夹具在 2 秒 PNA 非空 callback 注册后创建 `old` 3 秒 timer 并等待，暂未显示主线首句；callback 创建 `new` 2 秒 timer 并等待，再提交 `Callback%K%P`。CPU 外部测试实测第 250 个 16ms tick 首次显示 `CALLBACK_TEST PC41`，单次输入执行 return、原跳转并到 `CO_01 PC2278`。这证明 PNA 在旧 timer 阻塞中仍推进、callback 约第 125 tick 进入后可创建新 timer 并 yield，不能等旧 timer 完成才进入 callback（否则约第 313 tick 才会显示）。构造包 `round93-timer-{opening,calls}.arc` 与日志 `round93-real-pna-timer.log` 仅留本机，非商业自然剧情；Android 需单独验收，不能用此 CPU 结果代替。原双文本 callback 与 AUTOREMOVE 的两条外部回归也通过。
+
+Android 后续独立验收通过 `CALLBACK_TEST PC41 → CO_01 PC2278` 的旧timer组合。另一个真实资源构造场景先保留原PC2278文本，再由callback创建timer：CPU确认250tick后仍因旧文本等待而停留；专用APK保持原页与token，先点旧页才进入callback PC41，再点击直接回原PC2323。这条路径没有W事件，因为旧文本在新正文提交前已经消费。Probe在timer yield恢复旧文本注册时同步恢复原页poll，不把它误判为仅timer阻塞，也不跳过旧输入。此处文字补充的是已执行的独立验收，不改变上段CPU证据的性质。

@@ -44,6 +44,10 @@ class SceneFrameDrawable(resources: Resources, pixels: IntArray) : BitmapDrawabl
 
     private fun update(pixels: IntArray, initial: Boolean) {
         require(pixels[0] == bitmap.width && pixels[1] == bitmap.height)
+        var left = bitmap.width
+        var top = bitmap.height
+        var right = 0
+        var bottom = 0
         for (tile in tiles) {
             var changed = initial
             for (row in tile.top until tile.top + tile.image.height) {
@@ -53,10 +57,19 @@ class SceneFrameDrawable(resources: Resources, pixels: IntArray) : BitmapDrawabl
                     if (previous[offset] != pixels[offset + 2]) { changed = true; break }
                 }
             }
-            if (changed) tile.image.setPixels(pixels, 2 + tile.top * bitmap.width + tile.left,
-                bitmap.width, 0, 0, tile.image.width, tile.image.height)
+            if (changed) {
+                tile.image.setPixels(pixels, 2 + tile.top * bitmap.width + tile.left,
+                    bitmap.width, 0, 0, tile.image.width, tile.image.height)
+                left = minOf(left, tile.x)
+                top = minOf(top, tile.y)
+                right = maxOf(right, tile.x + tile.width)
+                bottom = maxOf(bottom, tile.y + tile.height)
+            }
         }
-        bitmap.setPixels(pixels, 2, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        // The full CPU image remains immediately available to saves/captures, but
+        // unchanged pixels need no repeated ARGB conversion or bitmap write.
+        if (right > left) bitmap.setPixels(pixels, 2 + top * bitmap.width + left,
+            bitmap.width, left, top, right - left, bottom - top)
         System.arraycopy(pixels, 2, previous, 0, previous.size)
         invalidateSelf()
     }

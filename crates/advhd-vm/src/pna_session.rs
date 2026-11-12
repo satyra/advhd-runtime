@@ -97,7 +97,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
             || self.transition.waiting
-            || self.timers.waiting.is_some()
+            || self.timer_wait_blocks_dispatch()
             || self.animations.waiting.is_some()
             || self.pna_session.waiting.is_some()
         {
@@ -466,7 +466,7 @@ mod tests {
                     },
                     accepts_input: false,
                 });
-                vm.timers.waiting = Some(vec![97]);
+                vm.timers.waiting.push_back(vec![97]);
                 let drops = Rc::new(RefCell::new(Vec::new()));
                 let mut scene: SceneState<Resource, ()> = SceneState::default();
                 for name in [97, 99] {

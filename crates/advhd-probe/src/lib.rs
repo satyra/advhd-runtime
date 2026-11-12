@@ -487,6 +487,7 @@ pub enum SceneUpdate<'a> {
     TextWaitRemaining {
         id: u64,
         clear_page: bool,
+        render: &'a dyn Fn() -> Frame,
     },
     CheckpointAvailability(bool),
     AutoSave {
@@ -1743,6 +1744,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         };
     let mut execution_passes = 0;
     let mut callback_session = false;
+    let mut timer_wait_ticks = 0;
+    let mut timer_wait_pc = 0;
     while execution_passes < execution_budget {
         update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
         if !callback_session && vm.has_pna_callbacks() {
@@ -1785,6 +1788,75 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 }
             }
         }
+        // Ready callbacks dispatch before the global timer wait is queried.
+        // Keep stepping the common scheduler instead of trapping callbacks in
+        // the old opcode-12-only wait loop.
+        if extended_stop > 1207
+            && (vm.timer_wait_blocks_dispatch()
+                || (timer_wait_ticks != 0 && vm.has_pending_animation_wait()))
+            && !vm.callback_batch_active()
+            && !vm.parallel_active()
+            && parallel_text_wait.is_none()
+        {
+            timer_wait_ticks += 1;
+            assert!(timer_wait_ticks <= 1000, "timer exceeded frame budget");
+            if (pacing_scene || callback_session) && !update(SceneUpdate::Tick(16)) {
+                return false;
+            }
+            if vm.advance_scene_shake(16) {
+                shake_completions += 1;
+            }
+            if let Some(shake) = vm.scene_shake() {
+                assert!(shake
+                    .draw_offset(1, || panic!("wrong stage consumed RNG"))
+                    .is_none());
+                let mut random = [0, 19].into_iter();
+                if let Some(offset) = shake.draw_offset(2, || random.next().unwrap()) {
+                    shake_draws.push(offset);
+                }
+            }
+            noise_effects.advance(16);
+            let finished = vm.advance_animations(&mut scene, 16, 16, -1)
+                + vm.advance_pna_animations(&mut scene, 16);
+            vm.consume_pna_events();
+            update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
+            vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                .unwrap();
+            if !advance_scene_transition(
+                &mut vm,
+                &mut host,
+                &scene,
+                &noise_effects,
+                &mut async_scene_transition,
+                &mut update,
+            ) {
+                return false;
+            }
+            vm.advance_timers(16);
+            vm.consume_timer_events();
+            let batch_ready = !vm.has_pending_timer_wait() && !vm.has_pending_animation_wait();
+            if (pacing_scene || callback_session)
+                && async_scene_transition.is_none()
+                && (finished != 0
+                    || ((timer_wait_ticks % 4 == 0 || batch_ready)
+                        && (scene.animation_running()
+                            || scene.layer_order().iter().any(|name| {
+                                scene.layer(name).unwrap().payload.animations.is_running()
+                            }))))
+            {
+                let render = || render_scene(&scene, &noise_effects, &host, timer_wait_pc);
+                if !update(SceneUpdate::Motion {
+                    pc: timer_wait_pc,
+                    render: &render,
+                }) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if !vm.timer_wait_blocks_dispatch() && !vm.has_pending_animation_wait() {
+            timer_wait_ticks = 0;
+        }
         if let Some(wait) = parallel_text_wait {
             if !vm.parallel_active() || (parallel_boundary && parallel_ticks != 0) {
                 let mut advance = true;
@@ -1822,6 +1894,9 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                             }) || !update(SceneUpdate::TextWaitRemaining {
                                 id: wait.id,
                                 clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
+                                render: &|| {
+                                    render_scene(&scene, &noise_effects, &host, vm.location().pc)
+                                },
                             }) {
                                 return false;
                             }
@@ -2078,6 +2153,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 }) || !update(SceneUpdate::TextWaitRemaining {
                     id: wait.id,
                     clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
+                    render: &|| render_scene(&scene, &noise_effects, &host, vm.location().pc),
                 }) {
                     return false;
                 }
@@ -3145,86 +3221,38 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 },
             )
             .unwrap();
-            if vm.has_pending_timer_wait() && unsealed_animation_batch {
+            if vm.timer_wait_blocks_dispatch() && unsealed_animation_batch {
                 vm.end_animation_dispatch_batch();
                 unsealed_animation_batch = false;
             }
-            if vm.has_pending_timer_wait() && vm.parallel_active() {
+            if vm.timer_wait_blocks_dispatch() && vm.parallel_active() {
                 executed.push(0x12);
                 parallel_boundary = true;
                 continue;
             }
-            if vm.has_pending_timer_wait() {
+            if vm.timer_wait_blocks_dispatch() {
+                // A callback timer yields to all existing registrations, including
+                // the caller's text wait. Keep polling that page while timers run.
+                if let Some(wait) = vm.pending_text() {
+                    parallel_text_wait = Some(wait);
+                    if !update(SceneUpdate::ParallelTextVisible {
+                        id: wait.id,
+                        parallel: false,
+                    }) {
+                        return false;
+                    }
+                    executed.push(location.opcode.unwrap());
+                    continue;
+                }
                 assert!(matches!(
                     vm.step(|_| None).unwrap(),
                     ScriptStepOutcome::WaitingForTimer | ScriptStepOutcome::WaitingForAnimation
                 ));
                 if extended_stop > 1207 {
-                    let mut completed = false;
-                    for tick in 0..1000 {
-                        if pacing_scene && !update(SceneUpdate::Tick(16)) {
-                            return false;
-                        }
-                        if vm.advance_scene_shake(16) {
-                            shake_completions += 1;
-                        }
-                        if let Some(shake) = vm.scene_shake() {
-                            assert!(shake
-                                .draw_offset(1, || panic!("wrong stage consumed RNG"))
-                                .is_none());
-                            let mut random = [0, 19].into_iter();
-                            if let Some(offset) = shake.draw_offset(2, || random.next().unwrap()) {
-                                shake_draws.push(offset);
-                            }
-                        }
-                        noise_effects.advance(16);
-                        let finished = vm.advance_animations(&mut scene, 16, 16, -1);
-                        update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
-                        vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
-                            .unwrap();
-                        if !advance_scene_transition(
-                            &mut vm,
-                            &mut host,
-                            &scene,
-                            &noise_effects,
-                            &mut async_scene_transition,
-                            &mut update,
-                        ) {
-                            return false;
-                        }
-                        vm.advance_timers(16);
-                        vm.consume_timer_events();
-                        let batch_ready =
-                            !vm.has_pending_timer_wait() && !vm.has_pending_animation_wait();
-                        if pacing_scene
-                            && async_scene_transition.is_none()
-                            && (finished != 0
-                                || ((tick % 4 == 3 || batch_ready)
-                                    && (scene.camera_animation_running()
-                                        || scene.layer_order().iter().any(|name| {
-                                            scene
-                                                .layer(name)
-                                                .unwrap()
-                                                .payload
-                                                .animations
-                                                .is_running()
-                                        }))))
-                        {
-                            let render =
-                                || render_scene(&scene, &noise_effects, &host, location.pc);
-                            if !update(SceneUpdate::Motion {
-                                pc: location.pc,
-                                render: &render,
-                            }) {
-                                return false;
-                            }
-                        }
-                        if batch_ready {
-                            completed = true;
-                            break;
-                        }
-                    }
-                    assert!(completed, "timer exceeded frame budget");
+                    timer_wait_pc = location.pc;
+                    timer_wait_ticks = 0;
+                    executed.push(location.opcode.unwrap());
+                    continue;
                 } else {
                     for _ in 0..31 {
                         noise_effects.advance(16);

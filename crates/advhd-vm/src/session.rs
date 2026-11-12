@@ -126,7 +126,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         if self.has_pending_shake_wait() {
             return Ok(ScriptStepOutcome::WaitingForSceneShake);
         }
-        if self.timers.waiting.is_some() {
+        if self.timer_wait_blocks_dispatch() {
             return Ok(ScriptStepOutcome::WaitingForTimer);
         }
         if self.transition.waiting {

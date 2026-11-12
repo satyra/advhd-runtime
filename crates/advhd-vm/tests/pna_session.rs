@@ -590,12 +590,10 @@ fn callback_text_adds_wait_and_two_distinct_inputs_consume_oldest_first() {
 }
 
 #[test]
-fn callback_first_batch_rejects_unverified_timer_before_host_or_vm_changes() {
+fn callback_first_batch_rejects_unverified_window_before_vm_changes() {
     let bytes = callback_playback(b'a', 0, b"CB");
     let root = NativeProgram::decode(&bytes, 4).unwrap();
-    let mut callback_bytes = b"\x11t\0\0".to_vec();
-    callback_bytes.extend(0.1f32.to_le_bytes());
-    let callback = NativeProgram::decode(&callback_bytes, 4).unwrap();
+    let callback = NativeProgram::decode(&[0x16, 0, 0], 4).unwrap();
     let mut vm = NativeScriptVm::new(NativeControlVm::new(&root, vec![], 0).unwrap(), 2);
     let mut scene = scene(true);
     vm.step_pna_playback(&mut scene, &mut Host::default(), LIMITS, 16)
@@ -605,19 +603,11 @@ fn callback_first_batch_rejects_unverified_timer_before_host_or_vm_changes() {
     vm.consume_pna_events();
     vm.dispatch_ready_pna_callback(|_| Some(&callback)).unwrap();
     assert!(matches!(
-        vm.step_timer(
-            |_| -> Result<Vec<u16>, ()> { panic!("no host effects") },
-            TimerSettings {
-                speed: 0,
-                fast: false
-            }
-        ),
-        Err(TimerError::Session(
-            SessionError::UnsupportedCallbackInstruction {
-                pc: 0,
-                opcode: 0x11
-            }
-        ))
+        vm.step(|_| None),
+        Err(SessionError::UnsupportedCallbackInstruction {
+            pc: 0,
+            opcode: 0x16
+        })
     ));
     assert_eq!(vm.control().pc(), 0);
     assert!(vm.timers().iter().next().is_none());
@@ -669,4 +659,149 @@ fn resolved_empty_callback_uses_blocking_mode_and_rejects_empty_mode_three_befor
         }
         assert!(!vm.has_pna_callbacks());
     }
+}
+
+const TIMER_SETTINGS: TimerSettings = TimerSettings {
+    speed: 0,
+    fast: false,
+};
+fn timer_create(name: u8, seconds: f32) -> Vec<u8> {
+    let mut bytes = vec![0x11, name, 0, 0];
+    bytes.extend(seconds.to_le_bytes());
+    bytes
+}
+fn timer_wait(name: u8) -> Vec<u8> {
+    vec![0x12, name, 0, 0, 0]
+}
+fn make_callback_ready(
+    vm: &mut NativeScriptVm<'_, '_>,
+    scene: &mut SceneState<StandardGraphic<Vec<i16>>, ()>,
+) {
+    vm.advance_pna_animations(scene, 16);
+    vm.advance_pna_animations(scene, 224);
+    vm.consume_pna_events();
+}
+
+#[test]
+fn callback_bypasses_old_timer_until_batch_boundary_and_clocks_keep_running() {
+    let mut bytes = callback_playback(b'a', 0, b"CB");
+    bytes.extend(timer_create(b't', 1.0));
+    bytes.extend(timer_wait(b't'));
+    let marker = bytes.len();
+    bytes.extend(b"\x0b\x00\x00\x01");
+    let root = NativeProgram::decode(&bytes, 8).unwrap();
+    let callback = NativeProgram::decode(&[0x05], 2).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&root, vec![false], 0).unwrap(), 2);
+    let mut scene = scene(true);
+    vm.step_pna_playback(&mut scene, &mut Host::default(), LIMITS, 16)
+        .unwrap();
+    for _ in 0..2 {
+        vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+    }
+    make_callback_ready(&mut vm, &mut scene);
+    vm.dispatch_ready_pna_callback(|_| Some(&callback)).unwrap();
+    assert!(vm.has_pending_timer_wait());
+    assert!(!vm.timer_wait_blocks_dispatch());
+    // Checkpoint during the bypass must retain both batch state and live clock.
+    let mut saved = vm.clone();
+    assert_eq!(vm.advance_timers(500), 0);
+    vm.step(|_| None).unwrap();
+    assert_eq!(vm.location().pc, marker);
+    vm.step(|_| None).unwrap();
+    assert_eq!(vm.control().flags(), [true]);
+    vm.finish_callback_batch();
+    assert_eq!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::WaitingForTimer
+    );
+    assert_eq!(vm.advance_timers(500), 1);
+    vm.consume_timer_events();
+    assert!(!vm.timer_wait_blocks_dispatch());
+    // A completion while still in the callback's first batch removes the wait.
+    assert_eq!(saved.advance_timers(1000), 1);
+    saved.consume_timer_events();
+    saved.finish_callback_batch();
+    assert!(!saved.has_pending_timer_wait());
+    saved.step(|_| None).unwrap();
+    assert_eq!(saved.location().pc, marker);
+}
+
+#[test]
+fn callback_new_timer_yields_until_old_and_new_completions_in_either_order() {
+    for old_first in [false, true] {
+        let mut bytes = callback_playback(b'a', 0, b"CB");
+        bytes.extend(timer_create(b'o', if old_first { 1.0 } else { 2.0 }));
+        bytes.extend(timer_wait(b'o'));
+        let marker = bytes.len();
+        bytes.extend(b"\x0b\x00\x00\x01");
+        let root = NativeProgram::decode(&bytes, 8).unwrap();
+        let mut cb = timer_create(b'n', if old_first { 2.0 } else { 1.0 });
+        cb.extend(timer_wait(b'n'));
+        cb.push(5);
+        let callback = NativeProgram::decode(&cb, 8).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&root, vec![false], 0).unwrap(), 2);
+        let mut scene = scene(true);
+        vm.step_pna_playback(&mut scene, &mut Host::default(), LIMITS, 16)
+            .unwrap();
+        for _ in 0..2 {
+            vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+        }
+        make_callback_ready(&mut vm, &mut scene);
+        vm.dispatch_ready_pna_callback(|_| Some(&callback)).unwrap();
+        vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+        assert!(vm.callback_batch_active());
+        vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+        assert!(!vm.callback_batch_active());
+        assert_eq!(vm.depth(), 1);
+        let callback_pc = vm.location().pc;
+        let mut saved = vm.clone();
+        assert_eq!(vm.advance_timers(1000), 1);
+        vm.consume_timer_events();
+        assert_eq!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::WaitingForTimer
+        );
+        assert_eq!(vm.location().pc, callback_pc);
+        assert_eq!(vm.advance_timers(1000), 1);
+        vm.consume_timer_events();
+        vm.step(|_| None).unwrap();
+        assert_eq!((vm.depth(), vm.location().pc), (0, marker));
+        // The checkpoint owns an independent full set of live waits and clocks.
+        assert_eq!(saved.advance_timers(2000), 2);
+        assert_eq!(saved.consume_timer_events(), 2);
+        saved.step(|_| None).unwrap();
+        assert_eq!(saved.location().pc, marker);
+    }
+}
+
+#[test]
+fn callback_same_name_timer_completions_consume_one_registration_each() {
+    let mut bytes = callback_playback(b'a', 0, b"CB");
+    bytes.extend(timer_create(b't', 0.0));
+    bytes.extend(timer_create(b't', 1.0));
+    bytes.extend(timer_wait(b't'));
+    let root = NativeProgram::decode(&bytes, 8).unwrap();
+    let mut cb = timer_wait(b't');
+    cb.push(5);
+    let callback = NativeProgram::decode(&cb, 4).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&root, vec![], 0).unwrap(), 2);
+    let mut scene = scene(true);
+    vm.step_pna_playback(&mut scene, &mut Host::default(), LIMITS, 16)
+        .unwrap();
+    vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+    assert_eq!(vm.advance_timers(0), 1); // Queue first completion before recreating name.
+    vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+    vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+    make_callback_ready(&mut vm, &mut scene);
+    vm.dispatch_ready_pna_callback(|_| Some(&callback)).unwrap();
+    vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+    assert_eq!(vm.consume_timer_events(), 1);
+    assert_eq!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::WaitingForTimer
+    );
+    assert_eq!(vm.advance_timers(1000), 1);
+    vm.consume_timer_events();
+    vm.step(|_| None).unwrap();
+    assert_eq!((vm.depth(), vm.location().pc), (0, bytes.len()));
 }

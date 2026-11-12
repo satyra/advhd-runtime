@@ -54,8 +54,17 @@ final class IdleAnimationScenario {
                 capturePixels[0]=Arrays.copyOfRange(raw,2,raw.length);
             });
             android.util.Log.i("AdvHDQA","idle benchmark begin");
-            Set<Integer> moving=frames(test,current,80,100);
-            android.util.Log.i("AdvHDQA","idle benchmark end");
+            Set<Integer> moving;
+            if(args.containsKey("idle_perf_quiet")) {
+                // Keep the animation oracle outside the measured interval. Full-frame
+                // reads/hashing on the UI thread otherwise perturb the pacing sample.
+                Thread.sleep(8000);
+                android.util.Log.i("AdvHDQA","idle benchmark end");
+                moving=frames(test,current,8,100);
+            } else {
+                moving=frames(test,current,80,100);
+                android.util.Log.i("AdvHDQA","idle benchmark end");
+            }
             if(args.containsKey("capture_isolation"))test.runOnMainSync(()->{
                 Bitmap capture=captures[1];int[] after=new int[capturePixels[0].length];
                 capture.getPixels(after,0,capture.getWidth(),0,0,capture.getWidth(),capture.getHeight());

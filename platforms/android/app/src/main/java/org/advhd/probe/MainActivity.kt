@@ -39,7 +39,7 @@ import kotlin.math.roundToInt
  */
 class MainActivity : Activity() {
     companion object { init { System.loadLibrary("advhd_android_probe") } }
-    private external fun nativeStart(root: String, script: String, restoreTo: Int, restoreMarker: Int, choices: String, foreground: Boolean)
+    private external fun nativeStart(root: String, script: String, restoreTo: Int, restoreMarker: Int, choices: String, foreground: Boolean, journal: String)
     private external fun nativeChoose(pc: Int, id: Int)
     private external fun nativeForeground(foreground: Boolean)
     private external fun nativePoll(): String
@@ -113,6 +113,24 @@ class MainActivity : Activity() {
     private var dataActionsDisabled = false
     private var parallelTextDisplayed = false
     private var callbackCheckpointBlocked = false
+    private var callbackRequiresJournal = false
+    private var checkpointJournal = ""
+    private var checkpointImage: Bitmap? = null
+    private var restoringJournal = false
+    private var ownsNativeSession = false
+
+    private fun stopOwnedSession() {
+        if (ownsNativeSession) {
+            ownsNativeSession = false
+            nativeStop()
+        }
+    }
+
+    private fun invalidateJournalBoundary() {
+        checkpointJournal = ""
+        checkpointImage = null
+        callbackCheckpointBlocked = callbackRequiresJournal
+    }
     private var gesturesDisabled = false
     private var restorePc: Int? = null
     private var restoreMarker = 0
@@ -167,6 +185,7 @@ class MainActivity : Activity() {
             (playback != Playback.ReadOnly || displayedWasSeen)
 
     private fun scheduleAutomaticAdvance() {
+        if (restoringJournal) return
         refreshSkipIndicator()
         handler.removeCallbacks(automaticAdvance)
         if (mayAdvanceAutomatically()) {
@@ -460,7 +479,7 @@ class MainActivity : Activity() {
                                 val deleted = nativeDeleteAction(root, page, dataPage, 498, dataEditing, marked)
                                 val edit = saves.edit()
                                 for (index in deleted) {
-                                    for (field in listOf("pc", "script", "choices", "sample", "date", "preview", "thumbnail", "marker")) {
+                                    for (field in listOf("pc", "script", "choices", "sample", "date", "preview", "thumbnail", "marker", "journal")) {
                                         edit.remove(checkpointKey(index, field))
                                     }
                                 }
@@ -607,7 +626,7 @@ class MainActivity : Activity() {
         // on entry and GAME_UNPAUSED(0) after the closing transition.
         settingsOpen = true
         if (waitId != null) {
-            nativeForeground(false)
+            if (ownsNativeSession) nativeForeground(false)
             android.util.Log.d("AdvHDMenu", "Settings suspended gameplay pc=$currentPc")
         }
         scheduleAutomaticAdvance()
@@ -623,7 +642,7 @@ class MainActivity : Activity() {
             audioSlots["ConfTestSE"]?.let(::releaseVoice)
             audioSlots["ConfTestVoice"]?.let(::releaseVoice)
             settingsOpen = false
-            nativeForeground(foreground)
+            if (ownsNativeSession) nativeForeground(foreground)
             refreshBgmCut()
             if (waitId != null) {
                 android.util.Log.d("AdvHDMenu", "Settings released gameplay pc=$currentPc")
@@ -853,7 +872,7 @@ class MainActivity : Activity() {
     }
 
     private fun saveCheckpoint(slot: Int) {
-        if (dataActionsDisabled || parallelTextDisplayed || callbackCheckpointBlocked) return
+        if (restoringJournal || dataActionsDisabled || parallelTextDisplayed || callbackCheckpointBlocked) return
         val pc = currentPc ?: return
         val name = speaker.text.toString()
         val text = (if (textReveal != null) revealingText else subtitle.text).toString()
@@ -862,11 +881,11 @@ class MainActivity : Activity() {
     }
 
     private fun writeCheckpoint(slot: Int, pc: Int, script: String, preview: String, automatic: Boolean, marker: Int = 0) {
-        if (callbackCheckpointBlocked) {
+        if (restoringJournal || callbackCheckpointBlocked || (callbackRequiresJournal && (marker != 0 || waitId == null || pc != currentPc || script != currentScript))) {
             android.util.Log.d("AdvHDSave", "Checkpoint unavailable while callback replay is unsupported: slot=$slot script=$script pc=$pc")
             return
         }
-        val frame = (background.drawable as BitmapDrawable).bitmap
+        val frame = if (callbackRequiresJournal) checkNotNull(checkpointImage) else (background.drawable as BitmapDrawable).bitmap
         val thumbnail = Bitmap.createScaledBitmap(frame, 160, 90, true)
         val jpeg = ByteArrayOutputStream()
         if (!thumbnail.compress(Bitmap.CompressFormat.JPEG, 80, jpeg)) {
@@ -887,7 +906,7 @@ class MainActivity : Activity() {
             edit.putInt(checkpointKey(destination, "pc"), previousPc)
             edit.putLong(checkpointKey(destination, "date"), saves.getLong(checkpointKey(source, "date"), 0L))
             edit.putInt(checkpointKey(destination, "marker"), saves.getInt(checkpointKey(source, "marker"), 0))
-            for (field in listOf("script", "choices", "sample", "preview", "thumbnail")) {
+            for (field in listOf("script", "choices", "sample", "preview", "thumbnail", "journal")) {
                 edit.putString(checkpointKey(destination, field), saves.getString(checkpointKey(source, field), null))
             }
         }
@@ -896,6 +915,7 @@ class MainActivity : Activity() {
             .putInt(checkpointKey(slot, "marker"), marker)
             .putString(checkpointKey(slot, "script"), script)
             .putString(checkpointKey(slot, "choices"), choiceHistory)
+            .putString(checkpointKey(slot, "journal"), if (callbackRequiresJournal) checkpointJournal else "")
             .putString(checkpointKey(slot, "sample"), sampleIdentity(pc, script))
             .putLong(checkpointKey(slot, "date"), System.currentTimeMillis())
             .putString(checkpointKey(slot, "preview"), preview)
@@ -922,7 +942,7 @@ class MainActivity : Activity() {
         }
         try {
             val choices = saves.getString(checkpointKey(slot, "choices"), "").orEmpty()
-            startOpening(pc, script, choices, saves.getInt(checkpointKey(slot, "marker"), 0))
+            startOpening(pc, script, choices, saves.getInt(checkpointKey(slot, "marker"), 0), saves.getString(checkpointKey(slot, "journal"), "").orEmpty())
             playSystemCue("qload")
         } catch (e: IllegalStateException) {
             status.text = "读档失败：${e.message}"
@@ -1003,7 +1023,7 @@ class MainActivity : Activity() {
         playback = Playback.Manual
         movie?.stop()
         movie = null
-        nativeStop()
+        stopOwnedSession()
         releaseAudio()
         running = false
         waitId = null
@@ -1012,6 +1032,10 @@ class MainActivity : Activity() {
         dataActionsDisabled = false
         parallelTextDisplayed = false
         callbackCheckpointBlocked = false
+        callbackRequiresJournal = false
+        checkpointJournal = ""
+        checkpointImage = null
+        restoringJournal = false
         gesturesDisabled = false
         restorePc = null
         restoreMarker = 0
@@ -1033,7 +1057,12 @@ class MainActivity : Activity() {
     }
 
     private fun startOpening(target: Int? = null, script: String = "CO_01", choices: String = "", marker: Int = 0) {
+        startOpening(target, script, choices, marker, "")
+    }
+
+    private fun startOpening(target: Int?, script: String, choices: String, marker: Int, journal: String) {
         clearOpening()
+        restoringJournal = journal.isNotEmpty()
         background.contentDescription = "Rust 虚拟机当前场景"
         restorePc = target
         restoreMarker = marker
@@ -1048,7 +1077,8 @@ class MainActivity : Activity() {
         }
         nativeEffectSpeed(settings.getInt("effect_speed", 0))
         nativeClickVoice(settings.getBoolean("click_voice", false))
-        nativeStart(gameRoot.absolutePath, script, target ?: 0, marker, choices, foreground)
+        nativeStart(gameRoot.absolutePath, script, target ?: 0, marker, choices, foreground, journal)
+        ownsNativeSession = true
         running = true
         status.text = if (target == null) "正在开始游戏…" else "正在恢复存档…"
         handler.post(poll)
@@ -1318,7 +1348,7 @@ class MainActivity : Activity() {
         val autosave = fields[3].toBooleanStrict()
         val options = fields.drop(4).chunked(2)
         applyNativeFrame()
-        if (restoreMarker == 0 && restorePc == pc && restoreScript == script) {
+        if (!restoringJournal && restoreMarker == 0 && restorePc == pc && restoreScript == script) {
             restorePc = null
             val sounds = restoredSounds.values.toList()
             restoredSounds.clear()
@@ -1393,7 +1423,7 @@ class MainActivity : Activity() {
                             val pc = fields[2].toInt()
                             clearCrossfade()
                             applyNativeFrame()
-                            if (restoreMarker == fields[4].toInt() && restorePc == pc && restoreScript == script) {
+                            if (!restoringJournal && restoreMarker == fields[4].toInt() && restorePc == pc && restoreScript == script) {
                                 restorePc = null
                                 restoreMarker = 0
                                 val sounds = restoredSounds.values.toList()
@@ -1438,22 +1468,25 @@ class MainActivity : Activity() {
                             status.text = "演出 · PC ${fields[1]}"
                         }
                         "T" -> {
+                            invalidateJournalBoundary()
                             val fields = event.split('\t', limit = 8)
                             val pc = fields[2].toInt()
                             dialogueHistory.add(if (currentSpeaker.isEmpty()) fields[7] else "$currentSpeaker\n${fields[7]}")
                             val script = fields[4]
                             val target = restorePc
-                            if (target != null && (restoreMarker != 0 || pc != target || script != restoreScript)) {
+                            if (!restoringJournal && target != null && (restoreMarker != 0 || pc != target || script != restoreScript)) {
                                 check(fields[3].toBooleanStrict()) { "存档位置与当前脚本不匹配" }
                                 nativeAdvance(fields[1].toLong())
                                 handler.post(this)
                                 return
                             }
-                            restorePc = null
+                            if (!restoringJournal) restorePc = null
                             if (speaker.text.toString() != currentSpeaker) speaker.text = currentSpeaker
-                            val pendingSounds = restoredSounds.values.toList()
-                            restoredSounds.clear()
-                            pendingSounds.forEach { playAudio(it) }
+                            if (!restoringJournal) {
+                                val pendingSounds = restoredSounds.values.toList()
+                                restoredSounds.clear()
+                                pendingSounds.forEach { playAudio(it) }
+                            }
                             currentPc = pc
                             currentScript = script
                             noteDisplayedPage(pc)
@@ -1484,11 +1517,14 @@ class MainActivity : Activity() {
                             messageMenu.invalidate()
                         }
                         "L" -> {
-                            callbackCheckpointBlocked = !event.substringAfter('\t').toBooleanStrict()
+                            callbackRequiresJournal = !event.substringAfter('\t').toBooleanStrict()
+                            callbackCheckpointBlocked = callbackRequiresJournal && checkpointJournal.isEmpty()
                             saveButton.isEnabled = !dataActionsDisabled && waitId != null && !parallelTextDisplayed && !callbackCheckpointBlocked
                             messageMenu.invalidate()
                         }
                         "W" -> {
+                            invalidateJournalBoundary()
+                            applyNativeFrame()
                             val fields = event.split('\t')
                             finishTextReveal()
                             if (fields[2].toBooleanStrict()) subtitle.text = ""
@@ -1498,6 +1534,27 @@ class MainActivity : Activity() {
                             saveButton.isEnabled = !dataActionsDisabled && !parallelTextDisplayed && !callbackCheckpointBlocked
                             status.text = "真实脚本 · PC $currentPc · 点击字幕继续"
                             messageMenu.invalidate()
+                            scheduleAutomaticAdvance()
+                        }
+                        "Y" -> {
+                            status.text = "正在校验游戏资源… ${event.substringAfter('\t')}%"
+                        }
+                        "S" -> {
+                            val fields = event.split('\t', limit = 3)
+                            checkpointJournal = fields[2]
+                            checkpointImage = if (callbackRequiresJournal && checkpointJournal.isNotEmpty())
+                                (background.drawable as BitmapDrawable).bitmap.copy(Bitmap.Config.ARGB_8888, false) else null
+                            callbackCheckpointBlocked = callbackRequiresJournal && checkpointJournal.isEmpty()
+                            saveButton.isEnabled = waitId != null && !dataActionsDisabled && !parallelTextDisplayed && !callbackCheckpointBlocked
+                            messageMenu.invalidate()
+                        }
+                        "O" -> {
+                            restoringJournal = false
+                            restorePc = null
+                            restoreMarker = 0
+                            val sounds = restoredSounds.values.toList()
+                            restoredSounds.clear()
+                            sounds.forEach { playAudio(it) }
                             scheduleAutomaticAdvance()
                         }
                         "Q" -> {
@@ -1561,7 +1618,7 @@ class MainActivity : Activity() {
                 waitId = null
                 subtitle.isClickable = false
                 releaseAudio()
-                nativeStop()
+                stopOwnedSession()
             }
             if (running) {
                 if (restorePc != null && hadEvent) handler.post(this)
@@ -1682,13 +1739,14 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.argb(190, 22, 26, 35))
             contentDescription = "游戏字幕，完整显示后点击继续"
             setOnClickListener {
-                if (settingsOpen) return@setOnClickListener
+                if (settingsOpen || restoringJournal) return@setOnClickListener
                 if (finishTextReveal()) {
                     scheduleAutomaticAdvance()
                     return@setOnClickListener
                 }
                 val id = waitId ?: return@setOnClickListener
                 android.util.Log.d("AdvHDInput", "subtitle advance id=$id pc=$currentPc script=$currentScript playback=$playback callback_checkpoint_blocked=$callbackCheckpointBlocked")
+                invalidateJournalBoundary()
                 waitId = null
                 lastVoiceEvent = null
                 messageMenu.invalidate()
@@ -1701,7 +1759,7 @@ class MainActivity : Activity() {
                 } catch (e: Exception) {
                     status.text = "输入失败：${e.message}"
                     running = false
-                    nativeStop()
+                    stopOwnedSession()
                 }
             }
             isClickable = false
@@ -1974,7 +2032,7 @@ class MainActivity : Activity() {
         foreground = true
         cancelPoll()
         schedulePoll()
-        nativeForeground(!settingsOpen)
+        if (ownsNativeSession) nativeForeground(!settingsOpen)
         movie?.foreground = true
         crossfade?.resume()
         titleEntrance?.resume()
@@ -2000,7 +2058,7 @@ class MainActivity : Activity() {
         foreground = false
         cancelPoll()
         schedulePoll()
-        nativeForeground(false)
+        if (ownsNativeSession) nativeForeground(false)
         movie?.foreground = false
         crossfade?.pause()
         titleEntrance?.pause()
@@ -2022,7 +2080,7 @@ class MainActivity : Activity() {
         releaseAudio()
         running = false
         cancelPoll()
-        nativeStop()
+        stopOwnedSession()
         handler.removeCallbacks(automaticAdvance)
         clearCrossfade()
         capturedFrame = null

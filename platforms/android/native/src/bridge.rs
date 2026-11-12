@@ -1,5 +1,6 @@
 use crate::choice_history::parse_replay_choices;
 use crate::frame_pacing::FramePacing;
+use crate::replay_journal::Journal;
 use jni::{
     objects::{JIntArray, JObject, JString},
     sys::{jboolean, jint, jintArray, jlong, jstring},
@@ -42,11 +43,13 @@ fn start(
     restore_marker: jint,
     choices: String,
     initially_foreground: bool,
+    journal: String,
 ) -> Result<(), String> {
     if restore_to < 0 || restore_marker < 0 {
         return Err("Negative checkpoint PC or marker ordinal".into());
     }
     let replay_choices = parse_replay_choices(&choices)?;
+    let journal = Journal::new(&journal)?;
     let mut current = session().lock().map_err(|e| e.to_string())?;
     if current.is_some() {
         return Err("Session already running; close this activity before restarting".into());
@@ -84,7 +87,16 @@ fn start(
         };
         let end_pc = Cell::new(scope.extended_stop);
         let foreground = Cell::new(initially_foreground);
-        let replaying = Cell::new(restore_to > 0);
+        let journal = RefCell::new(journal);
+        let journal_restore = Cell::new(journal.borrow().restoring());
+        let events = QuietEvents {
+            inner: events,
+            quiet: Cell::new(journal_restore.get()),
+        };
+        let last_text = RefCell::new(None::<String>);
+        let replay_history_page = RefCell::new(None::<String>);
+        let current_speaker = RefCell::new(String::new());
+        let replaying = Cell::new(restore_to > 0 && !journal_restore.get());
         let replay_choices = RefCell::new(replay_choices);
         let deferred_advance = Cell::new(None);
         let parallel_text_id = Cell::new(None);
@@ -105,23 +117,44 @@ fn start(
             pacing.account_work(started.elapsed());
             sent
         };
+        let journal_steps = Cell::new(0u64);
+        let fingerprinted = Cell::new(false);
+        native_progress("worker entered");
         let mut captured = None;
         let mut masked_transition = None;
         let mut captured_transition = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            advhd_probe::run_opening_scene_probe_with_lazy_frames(
+            native_progress(&format!(
+                "probe enter journal_restore={}",
+                journal_restore.get()
+            ));
+            let completed = advhd_probe::run_opening_scene_probe_with_lazy_frames(
                 &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
                 scope,
                 |text, wait, can_continue, render| {
                     let script =
                         String::from_utf16(&text.script).expect("validated script identity");
-                    if restore_marker == 0
+                    if replaying.get()
+                        && restore_marker == 0
                         && wait.next_pc == restore_to as usize
                         && script == restore_script
                     {
                         assert!(replay_choices.borrow().is_empty(), "unused saved choices");
                         replaying.set(false);
                         pacing.reset();
+                    }
+                    journal
+                        .borrow_mut()
+                        .observe(&format!("T:{script}:{}:{}", wait.next_pc, wait.id));
+                    let target = journal.borrow().at_target();
+                    native_progress(&format!(
+                        "text script={script} pc={} id={} journal_restore={} target={target}",
+                        wait.next_pc,
+                        wait.id,
+                        journal_restore.get()
+                    ));
+                    if target {
+                        events.quiet.set(false);
                     }
                     let parallel_text = parallel_text_id.get() == Some(wait.id);
                     let body = String::from_utf16(&text.markup.text).expect("validated text");
@@ -140,17 +173,40 @@ fn start(
                         })
                         .collect::<Vec<_>>()
                         .join(";");
+                    let text_event = format!(
+                        "T\t{}\t{}\t{}\t{script}\t{parallel_text}\t{spans}\t{body}",
+                        wait.id, wait.next_pc, can_continue
+                    );
+                    if journal_restore.get() {
+                        if let Some(previous) = replay_history_page.borrow_mut().take() {
+                            let _ = events.send((format!("H\t{previous}"), None));
+                        }
+                        if !target {
+                            let speaker = current_speaker.borrow();
+                            *replay_history_page.borrow_mut() = Some(if speaker.is_empty() {
+                                body.clone()
+                            } else {
+                                format!("{speaker}\n{body}")
+                            });
+                        }
+                    }
+                    *last_text.borrow_mut() = Some(text_event.clone());
                     if events
-                        .send((
-                            format!(
-                                "T\t{}\t{}\t{}\t{script}\t{parallel_text}\t{spans}\t{body}",
-                                wait.id, wait.next_pc, can_continue
-                            ),
-                            (!replaying.get()).then(render),
-                        ))
+                        .send((text_event, (!replaying.get()).then(render)))
                         .is_err()
                     {
                         return false;
+                    }
+                    if fingerprinted.get()
+                        && ((!journal_restore.get() && !replaying.get()) || target)
+                    {
+                        send_snapshot(&events, &journal.borrow(), "T");
+                    }
+                    if target {
+                        journal.borrow_mut().finish_restore();
+                        journal_restore.set(false);
+                        pacing.reset();
+                        let _ = events.send(("O".into(), None));
                     }
                     if !can_continue {
                         end_pc.set(wait.next_pc);
@@ -159,11 +215,21 @@ fn start(
                     if idle_text_id.get() == Some(wait.id) {
                         return true;
                     }
+                    if journal_restore.get() {
+                        assert_eq!(
+                            journal.borrow_mut().exchange(&format!("a:{}", wait.id), ""),
+                            "true"
+                        );
+                        return true;
+                    }
                     pacing.reset();
                     loop {
                         match input.recv() {
                             Ok(Input::Advance(id)) if foreground.get() && id == wait.id => {
-                                return true
+                                journal
+                                    .borrow_mut()
+                                    .exchange(&format!("a:{}", wait.id), "true");
+                                return true;
                             }
                             Ok(Input::Advance(_) | Input::Choice(..) | Input::Movie(_)) => continue,
                             Ok(Input::Foreground(value)) => foreground.set(value),
@@ -178,7 +244,10 @@ fn start(
                             format!("F\t{slot}\t{fade_ticks}")
                         }
                         advhd_probe::AudioEvent::ArchivedText { text } => format!("H\t{text}"),
-                        advhd_probe::AudioEvent::Speaker { name } => format!("N\t{name}"),
+                        advhd_probe::AudioEvent::Speaker { name } => {
+                            *current_speaker.borrow_mut() = name.clone();
+                            format!("N\t{name}")
+                        }
                         advhd_probe::AudioEvent::Pan {
                             slot,
                             value,
@@ -192,7 +261,18 @@ fn start(
                     }
                 },
                 |update| {
-                    if replaying.get()
+                    journal_steps.set(journal_steps.get() + 1);
+                    if journal_restore.get()
+                        && (journal_steps.get() <= 8 || journal_steps.get().is_multiple_of(128))
+                    {
+                        native_progress(&format!(
+                            "replay scene_step={} event={}",
+                            journal_steps.get(),
+                            update_identity(&update)
+                        ));
+                    }
+                    journal.borrow_mut().observe(&update_identity(&update));
+                    let legacy_skip = replaying.get()
                         && !matches!(
                             &update,
                             advhd_probe::SceneUpdate::MoviePrepare { .. }
@@ -203,13 +283,26 @@ fn start(
                                 | advhd_probe::SceneUpdate::ParallelTextVisible { .. }
                                 | advhd_probe::SceneUpdate::PollParallelText { .. }
                                 | advhd_probe::SceneUpdate::ClearTextHistory
-                        )
-                    {
+                                | advhd_probe::SceneUpdate::CheckpointAvailability(_)
+                        );
+                    let skip: bool = journal
+                        .borrow_mut()
+                        .exchange("skip", &legacy_skip.to_string())
+                        .parse()
+                        .expect("invalid journal skip decision");
+                    if skip {
+                        if let advhd_probe::SceneUpdate::ClickVoice(value) = &update {
+                            journal.borrow_mut().exchange("click", &value.to_string());
+                        }
                         return true;
                     }
                     match update {
                         advhd_probe::SceneUpdate::ClickVoice(value) => {
-                            *value = CLICK_VOICE.load(Ordering::Relaxed);
+                            *value = journal
+                                .borrow_mut()
+                                .exchange("click", &CLICK_VOICE.load(Ordering::Relaxed).to_string())
+                                .parse()
+                                .expect("invalid journal click decision");
                             true
                         }
                         advhd_probe::SceneUpdate::Capture { render } => {
@@ -341,19 +434,76 @@ fn start(
                             true
                         }
                         advhd_probe::SceneUpdate::CheckpointAvailability(allowed) => {
+                            if !allowed && !fingerprinted.get() {
+                                native_progress("fingerprint start at first callback registration");
+                                let fingerprint_started = Instant::now();
+                                let fingerprint =
+                                    resource_fingerprint(Path::new(&root), |percent| {
+                                        events.send((format!("Y\t{percent}"), None)).map_err(|_| std::io::Error::new(std::io::ErrorKind::Interrupted, "checkpoint resource fingerprint canceled: event receiver closed"))
+                                    })
+                                    .expect("checkpoint resource fingerprint");
+                                native_progress(&format!(
+                                    "fingerprint end elapsed_ms={}",
+                                    fingerprint_started.elapsed().as_millis()
+                                ));
+                                journal
+                                    .borrow_mut()
+                                    .observe(&format!("resources:{fingerprint}"));
+                                fingerprinted.set(true);
+                            }
                             events.send((format!("L\t{allowed}"), None)).is_ok()
                         }
-                        advhd_probe::SceneUpdate::TextWaitRemaining { id, clear_page } => {
+                        advhd_probe::SceneUpdate::TextWaitRemaining {
+                            id,
+                            clear_page,
+                            render,
+                        } => {
                             idle_text_id.set(Some(id));
-                            events
-                                .send((format!("W\t{id}\t{clear_page}"), None))
-                                .is_ok()
+                            journal
+                                .borrow_mut()
+                                .observe(&format!("W:{id}:{clear_page}"));
+                            let target = journal.borrow().at_target();
+                            if target {
+                                events.quiet.set(false);
+                                let _ = events.send((
+                                    last_text.borrow().clone().expect("W requires published T"),
+                                    Some(render()),
+                                ));
+                            }
+                            let sent = events
+                                .send((format!("W\t{id}\t{clear_page}"), Some(render())))
+                                .is_ok();
+                            if fingerprinted.get()
+                                && ((!journal_restore.get() && !replaying.get()) || target)
+                            {
+                                send_snapshot(&events, &journal.borrow(), "W");
+                            }
+                            if target {
+                                journal.borrow_mut().finish_restore();
+                                journal_restore.set(false);
+                                pacing.reset();
+                                let _ = events.send(("O".into(), None));
+                            }
+                            sent
                         }
                         advhd_probe::SceneUpdate::PollParallelText { id, advance } => {
                             if replaying.get() {
                                 *advance = true;
+                                journal.borrow_mut().exchange(&format!("p:{id}"), "true");
                                 idle_text_id.set(None);
                                 parallel_text_id.set(None);
+                                return true;
+                            }
+                            if journal_restore.get() {
+                                *advance = journal
+                                    .borrow_mut()
+                                    .exchange(&format!("p:{id}"), "")
+                                    .parse()
+                                    .expect("invalid journal poll decision");
+                                if *advance {
+                                    idle_text_id.set(None);
+                                    parallel_text_id.set(None);
+                                }
                                 return true;
                             }
                             loop {
@@ -373,6 +523,9 @@ fn start(
                                 }
                             }
                             *advance = foreground.get() && deferred_advance.get() == Some(id);
+                            journal
+                                .borrow_mut()
+                                .exchange(&format!("p:{id}"), &advance.to_string());
                             if *advance {
                                 deferred_advance.set(None);
                                 idle_text_id.set(None);
@@ -432,6 +585,19 @@ fn start(
                             selection,
                             render,
                         } => {
+                            if journal_restore.get() {
+                                let id = journal
+                                    .borrow_mut()
+                                    .exchange(&format!("choice:{script}:{pc}"), "")
+                                    .parse()
+                                    .expect("invalid journal choice");
+                                assert!(
+                                    options.iter().any(|(option, _)| *option == id),
+                                    "journal choice no longer exists"
+                                );
+                                *selection = Some(id);
+                                return true;
+                            }
                             let restore_choice = replaying.get()
                                 && restore_marker == 0
                                 && script == restore_script
@@ -447,6 +613,9 @@ fn start(
                                     .expect("missing route choice in checkpoint");
                                 assert_eq!((saved_script.as_str(), saved_pc), (script, pc));
                                 *selection = Some(id);
+                                journal
+                                    .borrow_mut()
+                                    .exchange(&format!("choice:{script}:{pc}"), &id.to_string());
                                 return true;
                             }
                             use std::fmt::Write;
@@ -466,6 +635,10 @@ fn start(
                                             && options.iter().any(|(option, _)| *option == id) =>
                                     {
                                         *selection = Some(id);
+                                        journal.borrow_mut().exchange(
+                                            &format!("choice:{script}:{pc}"),
+                                            &id.to_string(),
+                                        );
                                         return true;
                                     }
                                     Ok(Input::Foreground(value)) => foreground.set(value),
@@ -487,6 +660,11 @@ fn start(
                             }
                         }
                         advhd_probe::SceneUpdate::MoviePlay { pc, mode, last } => {
+                            assert!(
+                                !journal_restore.get(),
+                                "movie final frames are unsupported by checkpoint journals"
+                            );
+                            journal.borrow_mut().disable();
                             if events
                                 .send((format!("U\t{pc}\t{mode}\t{}", replaying.get()), None))
                                 .is_err()
@@ -506,6 +684,7 @@ fn start(
                             events.send(("J".into(), None)).is_ok()
                         }
                         advhd_probe::SceneUpdate::ClearTextHistory => {
+                            replay_history_page.borrow_mut().take();
                             events.send(("I".into(), None)).is_ok()
                         }
                         advhd_probe::SceneUpdate::TitleMenu {
@@ -516,6 +695,9 @@ fn start(
                             .is_ok(),
                         advhd_probe::SceneUpdate::Tick(delta)
                         | advhd_probe::SceneUpdate::EffectTick(delta) => {
+                            if journal_restore.get() {
+                                return true;
+                            }
                             // Rendering runs on this worker and already occupies part of
                             // the wall-clock budget. The VM still advances by the full tick.
                             let interval =
@@ -536,7 +718,12 @@ fn start(
                         }
                     }
                 },
-            )
+            );
+            assert!(
+                !journal_restore.get(),
+                "checkpoint journal endpoint was not reached"
+            );
+            completed
         }));
         let outcome = match result {
             Ok(true) => format!("D\t已到达 PC{}", end_pc.get()),
@@ -551,6 +738,7 @@ fn start(
             ),
         };
         // Activity closure intentionally drops the receiver.
+        native_progress(&format!("worker outcome {outcome}"));
         let _ = events.send((outcome, None));
     });
     *current = Some(Session {
@@ -559,6 +747,184 @@ fn start(
         frame: None,
     });
     Ok(())
+}
+
+#[link(name = "log")]
+extern "C" {
+    fn __android_log_write(
+        priority: std::ffi::c_int,
+        tag: *const std::ffi::c_char,
+        text: *const std::ffi::c_char,
+    ) -> std::ffi::c_int;
+}
+fn native_progress(message: &str) {
+    let message = std::ffi::CString::new(message).expect("native progress log contains NUL");
+    unsafe {
+        __android_log_write(3, c"AdvHDNative".as_ptr(), message.as_ptr());
+    }
+}
+
+fn resource_fingerprint(
+    root: &Path,
+    mut progress: impl FnMut(u8) -> Result<(), std::io::Error>,
+) -> Result<String, std::io::Error> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut files = std::fs::read_dir(root)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    files.retain(|path| {
+        path.extension().is_some_and(|extension| {
+            extension.to_str().is_some_and(|value| {
+                value.eq_ignore_ascii_case("arc") || value.eq_ignore_ascii_case("cmv")
+            })
+        })
+    });
+    files.sort();
+    let mut hash = Sha256::new();
+    let total_bytes = files
+        .iter()
+        .map(|path| path.metadata().map(|metadata| metadata.len()))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .sum::<u64>();
+    native_progress(&format!(
+        "fingerprint files={} total_bytes={total_bytes}",
+        files.len()
+    ));
+    progress(0)?;
+    let mut read_bytes = 0u64;
+    let mut reported_bytes = 0u64;
+    let mut buffer = vec![0; 1024 * 1024];
+    for path in files {
+        let name = path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .expect("resource filename encoding");
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        let mut file = std::fs::File::open(&path)?;
+        let file_size = file.metadata()?.len();
+        native_progress(&format!("fingerprint file={name} bytes={file_size} start"));
+        hash.update(file_size.to_le_bytes());
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&buffer[..count]);
+            read_bytes += count as u64;
+            if read_bytes - reported_bytes >= 32 * 1024 * 1024 {
+                native_progress(&format!(
+                    "fingerprint progress bytes={read_bytes}/{total_bytes}"
+                ));
+                progress(((read_bytes as u128 * 100) / total_bytes as u128) as u8)?;
+                reported_bytes = read_bytes;
+            }
+        }
+        native_progress(&format!("fingerprint file={name} end"));
+    }
+    progress(100)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+struct QuietEvents {
+    inner: mpsc::SyncSender<(String, Option<advhd_probe::Frame>)>,
+    quiet: Cell<bool>,
+}
+impl QuietEvents {
+    fn send(
+        &self,
+        event: (String, Option<advhd_probe::Frame>),
+    ) -> Result<(), mpsc::SendError<(String, Option<advhd_probe::Frame>)>> {
+        if self.quiet.get()
+            && matches!(
+                event.0.split('\t').next().unwrap(),
+                "T" | "W" | "C" | "M" | "V" | "J" | "B" | "K" | "R" | "S" | "O"
+            )
+        {
+            return Ok(());
+        }
+        let kind = event.0.split('\t').next().unwrap().to_owned();
+        let result = self.inner.send(event);
+        if result.is_err() {
+            native_progress(&format!(
+                "event send failed kind={kind} quiet={} thread={:?}",
+                self.quiet.get(),
+                std::thread::current().id()
+            ));
+        }
+        result
+    }
+}
+fn send_snapshot(events: &QuietEvents, journal: &Journal, kind: &str) {
+    let event = match journal.snapshot() {
+        Some(value) => format!("S\t{kind}\t{value}"),
+        None => "S\t-\t".into(),
+    };
+    let _ = events.send((event, None));
+}
+fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
+    use advhd_probe::SceneUpdate::*;
+    match update {
+        Capture { .. } => "capture".into(),
+        Picture { pc, .. } => format!("picture:{pc}"),
+        Motion { pc, .. } => format!("motion:{pc}"),
+        IdleMotion {
+            pc, final_frame, ..
+        } => format!("idle:{pc}:{final_frame}"),
+        MaskedStart { pc, .. } => format!("mask-start:{pc}"),
+        MaskedProgress {
+            pc,
+            progress,
+            complete,
+            ..
+        } => format!("mask:{pc}:{}:{complete}", progress.to_bits()),
+        CapturedTransitionStart { pc, .. } => format!("transition-start:{pc}"),
+        CapturedTransitionProgress {
+            pc,
+            progress,
+            complete,
+            ..
+        } => format!("transition:{pc}:{}:{complete}", progress.to_bits()),
+        ParallelTextVisible { id, parallel } => format!("visible:{id}:{parallel}"),
+        PollParallelText { id, .. } => format!("poll:{id}"),
+        TextWaitRemaining { id, clear_page, .. } => format!("remaining:{id}:{clear_page}"),
+        CheckpointAvailability(value) => format!("checkpoint:{value}"),
+        AutoSave {
+            script,
+            pc,
+            ordinal,
+            enabled,
+            ..
+        } => format!("auto:{script}:{pc}:{ordinal}:{enabled}"),
+        Choice {
+            script,
+            pc,
+            options,
+            ..
+        } => format!(
+            "options:{script}:{pc}:{}",
+            options
+                .iter()
+                .map(|(id, _)| id.to_string())
+                .collect::<Vec<_>>()
+                .join("/")
+        ),
+        ShortcutRestrictions {
+            gestures_disabled,
+            data_disabled,
+        } => format!("restrictions:{gestures_disabled}:{data_disabled}"),
+        MoviePrepare { resource } => format!("prepare:{resource}"),
+        MoviePlay { pc, mode, .. } => format!("movie:{pc}:{mode}"),
+        ClearDialogue => "clear".into(),
+        ClearTextHistory => "history-clear".into(),
+        ClickVoice(_) => "click-query".into(),
+        TitleMenu { completed_anna, .. } => format!("title:{completed_anna}"),
+        Tick(delta) => format!("tick:{delta}"),
+        EffectTick(delta) => format!("effect:{delta}"),
+    }
 }
 
 fn wait_scene_tick(
@@ -788,11 +1154,18 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
     restore_marker: jint,
     choices: JString,
     foreground: jboolean,
+    journal: JString,
 ) {
+    native_progress("nativeStart entered");
     let result = (|| -> Result<(), String> {
         let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
         let script = String::from(env.get_string(&restore_script).map_err(|e| e.to_string())?);
         let choices = String::from(env.get_string(&choices).map_err(|e| e.to_string())?);
+        let journal = String::from(env.get_string(&journal).map_err(|e| e.to_string())?);
+        native_progress(&format!(
+            "nativeStart parsed journal_bytes={} pc={restore_to}",
+            journal.len()
+        ));
         start(
             root,
             script,
@@ -800,6 +1173,7 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
             restore_marker,
             choices,
             foreground != 0,
+            journal,
         )
     })();
     if let Err(e) = result {
@@ -1073,9 +1447,16 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeAdvance(
 }
 #[no_mangle]
 pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStop(mut env: JNIEnv, _: JObject) {
+    native_progress(&format!(
+        "nativeStop entered thread={:?}",
+        std::thread::current().id()
+    ));
     match session().lock() {
         Ok(mut current) => {
             if let Some(s) = current.take() {
+                native_progress(
+                    "nativeStop took active session; sending Cancel and dropping event receiver",
+                );
                 let _ = s.input.send(Input::Cancel);
             }
         }

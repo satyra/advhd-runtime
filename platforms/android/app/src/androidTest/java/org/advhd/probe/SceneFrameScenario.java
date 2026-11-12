@@ -35,6 +35,10 @@ final class SceneFrameScenario {
                     for(int y=254;y<259;y++)for(int x=254;x<259;x++)pixels[2+y*width+x]=0xffe8179a;
                     scene.update(pixels);compare(test,scene,pixels);
                     scene.update(pixels);compare(test,scene,pixels);
+                    // Sparse edits in the clipped final tile and disjoint corners
+                    // must also update the complete CPU image used by saves.
+                    pixels[2]=0xff1973bf;pixels[pixels.length-1]=0xff8b25e1;
+                    scene.update(pixels);compare(test,scene,pixels);
                     fill(pixels,91);scene.update(pixels);compare(test,scene,pixels);
                     translucent(pixels);scene.update(pixels);compare(test,scene,pixels);
                     require(Arrays.equals(before,read(capture)),"Independent transition capture changed");

@@ -223,17 +223,19 @@ pub(crate) struct ParallelExecution<'p, 'b> {
 struct RootCursor<'p, 'b> {
     pc: usize,
     frames: Vec<(&'p crate::NativeProgram<'b>, usize)>,
-    timer: Option<Vec<u16>>,
+    timer: std::collections::VecDeque<Vec<u16>>,
     text: Option<crate::TextWait>,
 }
 
 impl ParallelExecution<'_, '_> {
-    pub(crate) fn complete_root_timer(&mut self, name: &[u16]) {
+    pub(crate) fn complete_root_timer(&mut self, name: &[u16]) -> bool {
         if let Some(root) = &mut self.root {
-            if root.timer.as_deref() == Some(name) {
-                root.timer = None;
+            if let Some(index) = root.timer.iter().position(|wait| wait == name) {
+                root.timer.remove(index);
+                return true;
             }
         }
+        false
     }
 }
 
@@ -314,7 +316,7 @@ impl crate::NativeScriptVm<'_, '_> {
     }
 
     pub fn parallel_wait_pending(&self) -> bool {
-        self.timers.waiting.is_some() || self.transition.waiting || self.parallel_other_wait()
+        self.timer_wait_blocks_dispatch() || self.transition.waiting || self.parallel_other_wait()
     }
 
     fn parallel_other_wait(&self) -> bool {
@@ -374,8 +376,8 @@ impl crate::NativeScriptVm<'_, '_> {
             return Err(ParallelExecutionError::UnsupportedContext { pc });
         }
         let root_wait_pending = match &parallel.root {
-            Some(root) => root.timer.is_some() || root.text.is_some(),
-            None => self.timers.waiting.is_some() || self.pending_text.is_some(),
+            Some(root) => !root.timer.is_empty() || root.text.is_some(),
+            None => !self.timers.waiting.is_empty() || self.pending_text.is_some(),
         };
         let plan = parallel.schedule.plan_tick(ParallelTickInput {
             root_wait_pending,
@@ -420,12 +422,12 @@ impl crate::NativeScriptVm<'_, '_> {
                     parallel.root = Some(RootCursor {
                         pc,
                         frames: std::mem::take(&mut self.frames),
-                        timer: self.timers.waiting.take(),
+                        timer: std::mem::take(&mut self.timers.waiting),
                         text: self.pending_text.take(),
                     });
                 }
                 if dispatch.cancel_child_events {
-                    self.timers.waiting = None;
+                    self.timers.waiting.clear();
                     // Native 521140 removes the child's registration. Layer
                     // tracks still run until the script changes the layer.
                     self.animations.waiting = None;
@@ -626,6 +628,47 @@ mod tests {
     }
 
     #[test]
+    fn one_timer_completion_cannot_remove_both_root_and_child_registration() {
+        let program = crate::NativeProgram::decode(b"\x11t\0\0\0\0\0\0", 2).unwrap();
+        let mut vm = crate::NativeScriptVm::new(
+            crate::NativeControlVm::new(&program, vec![], 0).unwrap(),
+            0,
+        );
+        vm.step_timer(
+            |_| Ok::<_, ()>(vec![116]),
+            crate::TimerSettings {
+                speed: 0,
+                fast: false,
+            },
+        )
+        .unwrap();
+        vm.timers.waiting.push_back(vec![116]);
+        vm.parallel = Some(ParallelExecution {
+            program: &program,
+            schedule: schedule(),
+            dispatch: None,
+            root: Some(RootCursor {
+                pc: 0,
+                frames: vec![],
+                timer: std::collections::VecDeque::from([vec![116]]),
+                text: None,
+            }),
+        });
+        assert_eq!(vm.advance_timers(0), 1);
+        assert_eq!(vm.consume_timer_events(), 1);
+        assert!(vm
+            .parallel
+            .as_ref()
+            .unwrap()
+            .root
+            .as_ref()
+            .unwrap()
+            .timer
+            .is_empty());
+        assert!(vm.has_pending_timer_wait());
+    }
+
+    #[test]
     fn root_text_click_resumes_root_without_advancing_child_pc() {
         struct Advance(usize);
         impl crate::TextAdvanceHost for Advance {
@@ -653,7 +696,7 @@ mod tests {
             root: Some(RootCursor {
                 pc: wait.next_pc,
                 frames: Vec::new(),
-                timer: None,
+                timer: Default::default(),
                 text: Some(wait),
             }),
         });

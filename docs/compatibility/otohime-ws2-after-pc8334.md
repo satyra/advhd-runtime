@@ -701,3 +701,33 @@ Android 性能测量新增 SurfaceFlinger 实际呈现和 gfxinfo。基线 prepa
 工作区定稿默认测试366通过、0失败、71 ignored；外部 callback/AUTOREMOVE 两项另行通过。fmt 与 workspace/all-targets Clippy 通过。另保留本轮自动/快速五格、鼠标、声像、UTF16样式、二维变换PNA终帧639440356的 APK 回归。改动范围为 VM 回调及等待调度、Probe/JNI事件、Android贴帧与存档可用性边界、针对性测试及规格；回想继续跳过。原处理器机器码实验、商业资源、设备截图和构造封包均只保留本机。
 
 最终源码 ARM64 Probe 34/34、native 3/3、启用 Lua 的资源回归35/35通过；两组 Probe 覆盖重叠，不相加为独立覆盖。日志 `round92-final-confirm-arm-{probe,native,lua}.log`。最终 `round92-final-cleanup.json` 确认玩家设置及存档 XML 与本轮初始备份 SHA256 逐字节一致，wm 1280×720/density240恢复，测试包、私有夹具及本轮设备临时文件已清理，主 APK 保留并 force-stop。下一步仍为其他阻塞上下文的回调调度、逐状态持久恢复及真机性能；本轮没有扩展其他平台宿主。
+
+### round93：回调边界持久恢复与计时器组合
+
+基线 `5637dd1`。本轮的持久恢复仍是 Runtime 自有格式，不解析原版二进制存档。新增 J1 语义轨迹，记录事件身份、实际文本输入／选择、轮询结果、ClickVoice及旧版重放跳过决策，按重复事件块压缩。新档按轨迹顺序执行至精确 T（正文）或 W（剩余空页等待）边界，不再仅凭脚本名和 PC 停止；同一 PC 的两次等待因此可区分。恢复期间重建捕获与转场缓存，目标 W 先重现最近正文再清页，随后才开放输入。Kotlin 保存该边界的冻结完整画面，不把晚到的动画帧与较早的轨迹拼接。
+
+定义限制：恢复的是最近发布的 T/W 边界，不是用户点击保存那一毫秒的动画相位；音频恢复轨道，不承诺精确音频游标。callback会话仅在有效边界开放写档，自动存档marker等没有对应快照的位置仍拒绝。普通无callback会话保持已有PC/选择重放存档，旧档不被强制迁移。新轨迹由worker流式SHA256校验目录内全部.arc/.cmv的名称、长度及内容；资源不一致、版本不支持、事件身份分歧或终点缺失明确失败。影片最终帧仍有外部输入不确定性，因此经历MoviePlay后禁用新journal，不把它冒称可确定恢复。轨迹上限100万语义事件/64MiB token字节；损坏或超限输入被拒，在线超限释放记录并禁用本会话新journal，不静默转为旧式callback存档。
+
+计时器组合原码证据见[PNA规格](../WS2_PNA_ANIMATION.md)。真实471900、457380及事件注册／匹配／删除确认：旧timer等待不阻挡ready PNA callback首批；callback再注册timer会结束该批，旧、新等待共同阻塞；同名等待每次事件只删除最早一条。Rust从单Option改为FIFO注册队列，计时池继续推进；首批仅忽略旧等待的阻塞，不冻结计时器。Probe改为回到公共调度循环处理timer，每tick同时推进PNA，避免被原opcode12专用循环挡住callback。其他window/capture/transition/parallel等未验证组合仍保留明确限制。
+
+新增真实资源构造夹具：原PNA2秒后回调，调用者old timer3秒；callback再创建new timer2秒，250个16ms tick后显示CALLBACK_TEST PC41，一次输入返回原CO_01 PC2278。CPU三个外部场景通过，另外两个为原双文本等待和AUTOREMOVE；这不是自然剧情非空callback覆盖。夹具及原码实验仅留本机。
+
+偶发卡顿调查使用无UI像素扫描的quiet采样窗口；原每100ms getPixels/hash确有开销，但去掉后仍出现native render约48.7ms及apply长尾。quiet基线prepare/cold实际55.596/57.548fps，apply中位10.314/9.664ms。与GC完整并发时段重叠不足以解释异常，STW仅微秒级；不把GC总时长当停顿。尝试把完整CPU Bitmap也只写入变化tile的联合包围盒，未变化时不写，仍保留完整快照像素。收益及最终设备结果以下方验收记录为准，不单凭热点推断流畅度。
+
+补充组合：原页PC2278等待时，PNA callback创建2秒timer并yield，全部等待重新生效；即使250tick后timer已完成，旧文本等待仍阻挡callback后续正文。新增第4外部场景确认第1次点击旧页才出现CALLBACK_TEST PC41，第2次点击返回CO_01 PC2323，过程中没有W双等待事件。这与先提交新正文再等待的旧夹具不同，不得合并成同一种点击逻辑。另修复调度迁移后的Motion来源PC与每4tick绘制相位，保持原opcode12的事件契约；原庭院timer演出专项回归已通过。
+
+专用APK已经通过外部force-stop后的两种恢复：slot90正文T恢复后两次输入返回PC2323，slot89空页W恢复后一次输入返回PC2323，重建的journal与冻结缩略图均相等。最初冷恢复暴露旧Activity延迟onDestroy无条件停止新会话的问题，现以Activity持有的native会话所有权约束stop/foreground，避免旧宿主关闭新receiver；不是通过延长测试等待掩盖失败。资源首次校验4,409,653,120字节约39–42秒，新增百分比进度，且仅首次callback注册才扫描；普通无callback启动和页面不扫描、不生成整段snapshot。
+
+AUTOREMOVE的首个T边界本来是黑图，下一动画tick才出现非黑画面；首轮测试误以为T必然非黑而失败，日志hash确认后修正测试，未修改原表现。修正后保存冻结T、观察非黑动画→清层黑，外部杀进程恢复后重现相同顺序且原等待保持，单击返回PC2323。因为初始和终态都黑，不能只凭一张黑截图声称恢复正确；本轮以整个后续事件顺序和点击计数验收。两种timer组合APK也分别通过，详见PNA规格。
+
+负向设备验收通过：J1改J9明确拒绝，PC/input未进入；只修改私有fixture Rio.arc一个字节并保留长度和mtime，仍由内容SHA256检测为resources divergence而拒绝。原资源未修改，私有字节还原后正文T与空页W再次成功恢复。日志 `round93-negative-*`。callback、AUTO、两种timer测试均只在已核对的AdvHD专用index10/emulator-5574/005e2fff执行，Neko未操作。
+
+绘制候选在相同专用模拟器quiet窗口的apply中位从10.314/9.664ms降至7.381/6.744ms，P95从17.885/14.823ms降至11.981/10.582ms。这是集成包同机对照，不是仅单改一行的隔离性能证明；实际SF prepare55.596→58.873fps、cold57.548→57.014fps，后者未提升，不能宣称帧率普遍再提升。帧间隔中位/P95仍16.667ms，最大50/66.667ms；多个33ms呈现间隔附近apply仅6–12ms，仍需定位原生帧生成／调度／呈现队列。新增CPU完整图分离角落及末尾不足tile改动测试通过；硬件120组与完整Bitmap参考绘制的最大通道差仍≤1，13种原生帧hash全集一致；这些是渲染路径回归，不是与商业引擎截图逐像素比较。证据 `round93-pacing-comparison.json`、`round93-final-slow-present-correlation.json`。
+
+恢复完成时同时重置宿主FramePacing的墙钟耗时累计，避免静默回放的render/audio处理时间抵扣恢复后的逻辑等待。这只重置宿主调度计时，不改变已重建的VM timer/PNA经过时间。最终APK及针对该边界的重跑结果以下方定稿验收为准。
+
+定稿APK SHA256：`062601ceb8aa8b0669b1de7e955ed5af4a825c165b9ca93da7cbcad16125085f`，含既有影片库。恢复时钟重置后再次完成T/W保存→外部force-stop→冷恢复及AUTO完整顺序验收；最终quiet实际SF59.081/59.610fps，帧间隔中位/P95均16.667ms、最大33.333ms，apply中位6.611/6.387ms，13种原生帧hash全集一致。这是该两次采样窗口结果，不能抹去前述其它窗口仍有50/66ms慢帧的事实，不能推广为所有设备稳定60fps。日志 `round93-reset-journal-*`、`round93-reset-pacing-summary.json`、`round93-reset-frame-hashes.json`。
+
+最终工作区375通过、0失败、73 ignored；四项真实资源callback组合、三项idle/变换场景及原庭院timer专项另行通过。fmt、Clippy及含影片APK构建通过。ARM64 Probe34/34、native8/8、Lua35/35通过，Probe两组重叠不相加为独立覆盖；native对最后计时修复重新编译、设备执行。原自动／快捷各六次写入保留最新五格、鼠标ON/OFF及坐标、Voice.arc关联pan与点击重播、设置暂停／后台策略、独立capture、冷恢复继续均保持通过。
+
+影响范围：VM timer注册和回调批次，Probe公共timer调度，JNI持久轨迹／恢复边界，Android会话生命周期、存档字段与完整CPU位图更新，以及针对性测试和规格。`round93-final-cleanup.json` 确认设置与存档XML和测试前逐字节SHA相同，原1280×720/density240不变，测试包、私有夹具及round93设备临时文件已移除，主APK保留。回想未进入，未新增其它平台宿主。后续仍需调查window/transition/capture/parallel等callback等待组合、影片之后的可确定恢复、精确动画／音频相位及真机慢帧；这些未标为完成。

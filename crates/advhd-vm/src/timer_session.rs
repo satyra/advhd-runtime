@@ -6,7 +6,7 @@ use advhd_script::native_timers::{TimerCreateParameters, TimerWaitParameters};
 #[derive(Default, Clone)]
 pub(crate) struct TimerSession {
     bank: TimerBank,
-    pub(crate) waiting: Option<Vec<u16>>,
+    pub(crate) waiting: VecDeque<Vec<u16>>,
     events: VecDeque<Vec<u16>>,
 }
 
@@ -40,7 +40,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
             || self.transition.waiting
-            || self.timers.waiting.is_some()
+            || self.timer_wait_blocks_dispatch()
             || self.animations.waiting.is_some()
             || self.pna_session.waiting.is_some()
         {
@@ -104,7 +104,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     self.timers.bank.scale(&name, scale);
                 }
                 if parameters.mode != 0xff {
-                    self.timers.waiting = Some(name);
+                    self.timers.waiting.push_back(name);
+                    // Native 457380 returns a yield for a new registration.
+                    // The next scheduler entry sees both old and new waits.
+                    self.finish_callback_batch();
                 }
             }
         }
@@ -121,7 +124,13 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     }
 
     pub fn has_pending_timer_wait(&self) -> bool {
-        self.timers.waiting.is_some()
+        !self.timers.waiting.is_empty()
+    }
+
+    /// Ready callbacks bypass existing registrations for their first dispatch
+    /// batch. Timers and their completion events continue running normally.
+    pub fn timer_wait_blocks_dispatch(&self) -> bool {
+        !self.callback_batch && self.has_pending_timer_wait()
     }
 
     /// Advance all timers in native pool order and enqueue their type-2 events.
@@ -138,11 +147,15 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     pub fn consume_timer_events(&mut self) -> usize {
         let count = self.timers.events.len();
         for name in self.timers.events.drain(..) {
-            if let Some(parallel) = &mut self.parallel {
-                parallel.complete_root_timer(&name);
+            if self
+                .parallel
+                .as_mut()
+                .is_some_and(|parallel| parallel.complete_root_timer(&name))
+            {
+                continue;
             }
-            if self.timers.waiting.as_ref() == Some(&name) {
-                self.timers.waiting = None;
+            if let Some(index) = self.timers.waiting.iter().position(|wait| *wait == name) {
+                self.timers.waiting.remove(index);
             }
         }
         count

@@ -187,7 +187,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
             || self.transition.waiting
-            || self.timers.waiting.is_some()
+            || self.timer_wait_blocks_dispatch()
             || self.animations.waiting.is_some()
             || self.pna_session.waiting.is_some()
         {
@@ -394,7 +394,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
             || self.transition.waiting
-            || self.timers.waiting.is_some()
+            || self.timer_wait_blocks_dispatch()
             || self.animations.waiting.is_some()
             || self.pna_session.waiting.is_some()
             || self.has_pending_shake_wait()
@@ -454,7 +454,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
             || self.transition.waiting
-            || self.timers.waiting.is_some()
+            || self.timer_wait_blocks_dispatch()
             || self.animations.waiting.is_some()
             || self.pna_session.waiting.is_some()
             || self.location().opcode != Some(0x34)
