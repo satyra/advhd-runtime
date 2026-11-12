@@ -759,3 +759,34 @@ PNA等待从单Option扩展为带全局registration序号的FIFO，与callback�
 剩余：window/parallel/transition/capture等等待组合、旧mode2 PNA与普通callback组合、同层多轨、repeat/3D参数仍不能据本轮推导；恢复仍是发布T/W边界而非点击瞬间的动画相位或音频游标。影片中途保存、跳过/寻址、F1回收、真机与其他版本仍未完成。回想继续跳过。
 
 最终设备ARM测试：Probe 34、native 13、Lua 35全部通过，证据`round94-arm-probe.log`、`round94-arm-native.log`、`round94-arm-lua.log`。`round94-final-cleanup.json/.log`确认player_settings和opening_checkpoint_v1与本轮安装前逐字节一致（SHA256分别ff56725254bc349db01f1c659a0a155253308e0d63f278fcda9a0f9d94797a8f、dc3d4a375ac9eb2ae7a7e41688bc3b0cb0d90d60154c2093e5185321c2de436b），影片帧目录恢复原空清单，测试夹具、设备round94临时文件与测试包已清理；保留上述最终主APK及原1280×720/density240。
+
+
+## round95：图层属性动画混合等待与恢复
+
+基线提交`37af53a`。本轮继续Android优先，回想跳过，不新增桌面宿主。原版参数/处理器证据见[图层动画规格](../WS2_ANIMATION_PARAMETERS.md#round95pna-callback-与图层属性动画等待)。新接通的自然完成组合是旧正文＋callback位置动画，以及旧位置动画＋callback新位置动画：callback在旧等待期间先执行，新等待追加旧队列并在mode2封批，所有残留等待共同参与下一批调度。未封批动画完成事件不再因旧等待存在而丢失，同名仍一次消费最早一条。
+
+影响范围：共享VM动画等待guard、批次合并/事件消费；Probe将callback会话的属性动画等待接入中央循环，同时推进PNA、timer和属性动画，保留普通非callback的已有执行路径；Android减少无功能用途的M帧日志全图哈希扫描，T/V画面边界仍保留日志哈希，渲染像素、存档画面、输入协议和J1格式没有改变。
+
+外部CPU9项真实资源构造回归全部通过，新增两项以第250tick到callback PC79、真实像素移动/最终位置/点击顺序为断言，原7项保持通过。工作区392通过、0失败、78项外部测试默认忽略，Clippy全target通过。CPU和原码调度实验不等同Android实际运行，设备验收另列下文。相关日志只留本机`D:/codex/analysis/round95-{real-callback-final,workspace-final,clippy-final}.log`。
+
+卡顿调查先做同场景基线：8秒内不读取dumpsys且把像素oracle移至测量外的prepare/cold，提交58.986/58.882fps、最大间隔34/36ms、>25ms分别8/6次，无应用GC仍有尖峰；带轮询采样为56.720/58.824fps、最大42/55ms、>25ms21/10次。单次配对不能量化采样因果，但证明慢帧不全由dumpsys或GC引起。旧profile中全图Arrays.hashCode约1.7ms CPU/帧，且只用于M日志，故移除此扫描以减少UI预算占用；不把该优化说成已解决所有慢帧。最终同脚本少轮询对照见下文。
+
+剩余边界：原48 type5记录field64=1可能先截获type0输入，其上层取消/快进尚未证实；有旧动画注册时callback直接提交新正文明确拒绝，不能静默越过旧动画。callback mode3直接return在VM原码层有证据，但Probe仍按批内指令契约拒绝，本轮端到端只验证mode2。window/transition/capture/parallel等等待组合、影片中途保存、点击时精确动画相位和音频游标仍未完成。当前持久恢复仍为J1发布T/W边界，不兼容原版商业存档格式。
+
+
+### round95 独立Android新组合验收
+
+核验LDPlayer index10 `advhd-runtime-qa-20261111`、ADB `emulator-5574`、ro.serialno `005e2fff`后执行，Neko未操作。最终候选含影片ARM64 APK SHA256 `b7957a8c68a085e09c5098def28ae7476435b089ffae2a2cf3a8244ba5c45606`，test APK `625126dcc857b9bfdf119d6f79edafbc86f0a284bec9935a5cd1c925b823f909`。
+
+在effect_speed=0下，两组prepare及外部force-stop cold全部通过：旧正文场景在仍运行的源T2278保存slot89，4.5秒后等待/token仍保持，点击到callback T79保存slot90，再点击回2323。冷恢复slot89重新走动画且保持两次输入顺序；重新Activity加载slot90只需一次点击回2323。双动画场景首次到callback79，左40像素黑、x40..80旧层真实像素可见，保存/冷恢复后一次点击回2278。各发布边界的完整像素hash、JPEG缩略图和存档记录一致。证据`round95-animation-qa.log`及其prepare/cold设备日志，原商业资源仅留本机。
+
+
+### round95 最终回归与性能结论
+
+最终同一APK旧回归通过：存档轮换、鼠标、真实语音关联声像、CPU/GPU瓦片像素/alpha/halo与独立capture；普通callback和AUTOREMOVE的prepare/外部force-stop cold；旧正文＋PNA、旧PNA＋新PNA、旧timer＋新timer、旧正文＋新timer。PC113045 MANPU动态图标在原文本等待中持续变化，设置暂停/恢复、后台OFF/ON、slot90冷恢复及一次点击到PC113302仍通过。当前源码ARM probe34、native13、Lua35全部通过。最终主包SHA仍为上述b7957a8c…，本轮没有重新自然播放完整OP，影片播放/EOF证据沿用round94；CPU影片后callback回归本轮仍通过。
+
+同一8秒少轮询脚本的基线→最终对照：prepare贴帧apply median/p95/max为7.167/11.475/24.368→5.389/8.416/24.407ms，提交58.986→58.963fps，>25ms间隔8→4，最大34→46ms；cold为6.877/12.339/24.888→5.451/7.113/13.751ms，提交58.882→59.685fps，>25ms间隔6→2，最大36→29ms。两组测量区间均无应用GC。最终render median/p95/max为prepare4.999/8.547/21.927ms、cold4.979/8.374/14.597ms。该结果支持减少主线程无用扫描的收益，但prepare长尾没有消除，不能宣称稳定60fps；此处FPS是提交日志统计，不是SurfaceFlinger实际呈现率。少轮询模式仅在末尾取gfx，保留的约113/114行不能当作整个8秒的逐帧呈现证据。
+
+最终日志均在本机`D:/codex/analysis/`：`round95-animation-qa.log`、`round95-key-qa.log`、`round95-journal-qa.log`、`round95-pna-qa.log`、`round95-timer-qa.log`、`round95-text-timer-qa.log`、`round95-arm-{probe,native,lua}.log`、`round95-baseline-summary.json`、`round95-final-pacing-summary.json`及`round95-final-cleanup.json`。测试资源/构造ARC/截图不提交仓库。
+
+最终清理证明：player_settings与opening_checkpoint_v1均恢复本轮开始时原始字节；movie-checkpoints目录开始及结束均不存在；测试夹具、设备round95临时文件已清空、测试包卸载，保留上述主APK和1280×720/density240。初版清单脚本曾把不存在目录的ls报错当作文件名，现以test -d明确检查并修正为目录不存在，原始清单保留raw.json，审计见`round95-frame-manifest-correction.json`；这属于验收工具修正，未改生产状态。完整性能对照另见`round95-free-pacing-comparison.json`。

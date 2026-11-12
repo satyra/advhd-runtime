@@ -11,6 +11,60 @@ use std::{
 
 struct Fixture(PathBuf);
 
+fn position_animation(layer: &[u8], name: &[u8], x: f32, seconds: f32) -> Vec<u8> {
+    use advhd_script::native_animation::AnimationParameters;
+    let mut bytes = vec![0x47];
+    bytes.extend(layer);
+    bytes.push(0);
+    bytes.extend(name);
+    bytes.push(0);
+    bytes.extend(1u16.to_le_bytes()); // Group 1: relative position XY.
+    bytes.extend([0, 0]); // Linear curve, all six numeric fields direct.
+    for value in [x, 0.0, 0.0, 0.0, seconds] {
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes.extend(0i16.to_le_bytes());
+    bytes.extend(0.0f32.to_le_bytes());
+    assert_eq!(
+        AnimationParameters::parse(&bytes[1..]).unwrap(),
+        AnimationParameters {
+            layer_name: layer,
+            animation_name: name,
+            group: 1,
+            curve: 0,
+            indirect_mask: 0,
+            values: [x, 0.0, 0.0, 0.0],
+            duration_seconds: seconds,
+            repeat: 0,
+            delay_seconds: 0.0,
+        }
+    );
+    bytes
+}
+
+fn animation_wait(layer: &[u8], name: &[u8], mode: u8) -> Vec<u8> {
+    use advhd_script::native_animation::AnimationWaitParameters;
+    let mut bytes = vec![0x48];
+    bytes.extend(layer);
+    bytes.push(0);
+    bytes.extend(name);
+    bytes.push(0);
+    bytes.extend(0i16.to_le_bytes());
+    bytes.extend([mode, 0, 0]); // Repeat override, flag and callback all zero.
+    assert_eq!(
+        AnimationWaitParameters::parse(&bytes[1..]).unwrap(),
+        AnimationWaitParameters {
+            layer_name: layer,
+            animation_name: name,
+            repeat_override: 0,
+            wait_mode: mode,
+            flag: 0,
+            callback: b"",
+        }
+    );
+    bytes
+}
+
 fn timer_create(name: &[u8], seconds: f32) -> Vec<u8> {
     let mut bytes = vec![0x11];
     bytes.extend(name);
@@ -75,6 +129,8 @@ enum FixtureKind {
     Movie,
     PnaDuringText,
     PnaBeforeText,
+    AnimationDuringText,
+    AnimationBeforeText,
 }
 
 fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixture, usize) {
@@ -82,6 +138,11 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         timer,
         FixtureKind::PnaDuringText | FixtureKind::PnaBeforeText
     );
+    let animation = matches!(
+        timer,
+        FixtureKind::AnimationDuringText | FixtureKind::AnimationBeforeText
+    );
+    let before_animation = timer == FixtureKind::AnimationBeforeText;
     let timers = matches!(timer, FixtureKind::BeforeText | FixtureKind::DuringText);
     let mut files = OpeningFiles::from_env();
     let mut bytes = fs::read(&files.opening).unwrap();
@@ -98,8 +159,22 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         .iter()
         .map(|b| b.rotate_right(2))
         .collect();
+    // This assertion belongs to the licensed unmodified sample, before any
+    // fixture additions. Constructed programs may legitimately add 47/48.
+    let mut original_decoder =
+        advhd_script::Decoder::new(&body, advhd_script::Profile::AdvHd19910Candidate);
+    let mut original_animation_counts = [0usize; 2];
+    while let Some(i) = original_decoder.next_instruction().unwrap() {
+        match i.opcode {
+            0x14 => break,
+            0x47 => original_animation_counts[0] += 1,
+            0x48 => original_animation_counts[1] += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(original_animation_counts, [9, 4]);
     assert_eq!(body[0x27b], 0x52);
-    if timer == FixtureKind::PnaBeforeText {
+    if timer == FixtureKind::PnaBeforeText || before_animation {
         let original_load =
             advhd_script::native_graphics::GraphicsLoadParameters::parse(&body[0x21e..0x23e])
                 .unwrap();
@@ -145,14 +220,17 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     playback.push(2);
     playback.extend(if autoremove {
         &b"AUTOREMOVE\0\x19\x06"[..]
-    } else if timers || timer == FixtureKind::PnaBeforeText {
+    } else if timers || timer == FixtureKind::PnaBeforeText || before_animation {
         &b"CALLBACK_TEST\0\x19"[..]
     } else {
         &b"CALLBACK_TEST\0\x19\x06"[..]
     });
-    if timers || timer == FixtureKind::PnaBeforeText {
+    if timers || timer == FixtureKind::PnaBeforeText || before_animation {
         if timer == FixtureKind::PnaBeforeText {
             playback.extend(pna_play_on(b"st03", b"st03_OLD", 3.0));
+        }
+        if before_animation {
+            playback.extend(animation_wait(b"st03", b"OLD", 2));
         }
         if timer == FixtureKind::BeforeText {
             playback.extend(timer_create(b"old", 3.0));
@@ -163,6 +241,32 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     playback.extend(0x8acu32.to_le_bytes());
     if timer == FixtureKind::Movie {
         assert_eq!(playback.len(), 74); // 22 bytes remain in the 96-byte patch window.
+    }
+    if animation {
+        let root = PnaPlayParameters::parse(&playback[1..42]).unwrap();
+        assert_eq!(
+            (
+                root.layer,
+                root.animation,
+                root.duration,
+                root.repeats,
+                root.delay,
+                root.mode,
+                root.callback
+            ),
+            (
+                b"st02".as_slice(),
+                b"st02_ANIME".as_slice(),
+                2.0,
+                0,
+                0.0,
+                2,
+                b"CALLBACK_TEST".as_slice()
+            )
+        );
+        if before_animation {
+            assert_eq!(&playback[43..58], animation_wait(b"st03", b"OLD", 2));
+        }
     }
     assert!(playback.len() <= 0x548 - 0x4e8);
     body[0x4e8..0x548].fill(0);
@@ -179,6 +283,10 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     if pna_wait {
         callback.extend(pna_play(b"st02_ANIME", 2.0));
     }
+    if animation {
+        callback.extend(position_animation(b"st02", b"NEW", 80.0, 2.0));
+        callback.extend(animation_wait(b"st02", b"NEW", 2));
+    }
     callback.push(0x14);
     callback.extend(0u32.to_le_bytes());
     callback.extend(b"char\0Callback%K%P\0\0");
@@ -193,7 +301,7 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         .iter()
         .map(|e| (e.name().to_owned(), e.raw_payload().to_vec()))
         .collect();
-    if timer == FixtureKind::PnaBeforeText {
+    if timer == FixtureKind::PnaBeforeText || before_animation {
         let entry = entries
             .iter_mut()
             .find(|(name, _)| name.eq_ignore_ascii_case("ANA039A.ws2"))
@@ -232,6 +340,56 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         );
         assert_eq!(&original[0xb1..], &[5, 0xff]);
         let mut patched = original[..0xb1].to_vec();
+        if before_animation {
+            // Select a real, retained ANA039A frame without a PNA wait.
+            // A loaded PNA has no visible frame until a track is played.
+            extra = b"\x34st03\0ANA039A.PNA\0\x01\x01".to_vec();
+            let load =
+                advhd_script::native_graphics::GraphicsLoadParameters::parse(&extra[1..]).unwrap();
+            assert_eq!(
+                (
+                    load.layer_name,
+                    load.resource_name,
+                    load.option_flag,
+                    load.option_value
+                ),
+                (b"st03".as_slice(), b"ANA039A.PNA".as_slice(), true, 1)
+            );
+            let mut still = b"\x51st03\0STILL\0".to_vec();
+            still.extend(3i16.to_le_bytes());
+            still.extend(0.0f32.to_le_bytes());
+            still.push(0);
+            assert_eq!(
+                PnaKeyParameters::parse(&still[1..]).unwrap(),
+                PnaKeyParameters {
+                    layer: b"st03",
+                    animation: b"STILL",
+                    frame: 3,
+                    fraction: 0.0,
+                    flag: false,
+                }
+            );
+            extra.extend(still);
+            let mut select = b"\x52st03\0STILL\0".to_vec();
+            select.extend(0.0f32.to_le_bytes());
+            select.extend(0i16.to_le_bytes());
+            select.extend(0.0f32.to_le_bytes());
+            select.extend([0, 0]);
+            assert_eq!(
+                PnaPlayParameters::parse(&select[1..]).unwrap(),
+                PnaPlayParameters {
+                    layer: b"st03",
+                    animation: b"STILL",
+                    duration: 0.0,
+                    repeats: 0,
+                    delay: 0.0,
+                    mode: 0,
+                    callback: b"",
+                }
+            );
+            extra.extend(select);
+            extra.extend(position_animation(b"st03", b"OLD", 40.0, 3.0));
+        }
         patched.extend(extra);
         patched.extend([5, 0xff]);
         let mut encoded: Vec<_> = patched.iter().map(|b| b.rotate_left(2)).collect();
@@ -269,6 +427,10 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         fs::write(
             output.join(if autoremove {
                 "round92-autoremove-opening.arc"
+            } else if timer == FixtureKind::AnimationDuringText {
+                "round95-text-animation-opening.arc"
+            } else if before_animation {
+                "round95-animation-waits-opening.arc"
             } else if timer == FixtureKind::PnaDuringText {
                 "round94-text-pna-opening.arc"
             } else if timer == FixtureKind::PnaBeforeText {
@@ -288,6 +450,10 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         fs::write(
             output.join(if autoremove {
                 "round92-autoremove-calls.arc"
+            } else if timer == FixtureKind::AnimationDuringText {
+                "round95-text-animation-calls.arc"
+            } else if before_animation {
+                "round95-animation-waits-calls.arc"
             } else if timer == FixtureKind::PnaDuringText {
                 "round94-text-pna-calls.arc"
             } else if timer == FixtureKind::PnaBeforeText {
@@ -668,4 +834,140 @@ fn run_old_text_new_wait(kind: FixtureKind) {
     assert_eq!(stage.get(), 3);
     assert_eq!(inputs.get(), 2);
     println!("{kind:?} text callback: held original CO_01 PC2278 for250 ticks, PNA callback entered at125 and new2s wait yielded; old text still blocked after wait, first click enabled CALLBACK_TEST PC{callback_pc}, second click returned to CO_01 PC2323.");
+}
+
+#[test]
+#[ignore = "constructed text/property-animation callback script using licensed original archives"]
+fn pna_callback_property_animation_preserves_old_text_before_new_text() {
+    run_animation_callback(FixtureKind::AnimationDuringText);
+}
+
+#[test]
+#[ignore = "constructed property-animation callback script using licensed original archives"]
+fn pna_callback_interrupts_old_property_animation_and_new_animation_yields() {
+    run_animation_callback(FixtureKind::AnimationBeforeText);
+}
+
+fn run_animation_callback(kind: FixtureKind) {
+    let before = kind == FixtureKind::AnimationBeforeText;
+    let (files, _fixture, callback_pc) = fixture_variant(false, kind);
+    // NEW 47 occupies 40 bytes, NEW 48 occupies 15, text occupies 24.
+    assert_eq!(callback_pc, 79);
+    let stage = Cell::new(0);
+    let ticks = Cell::new(0usize);
+    let inputs = Cell::new(0usize);
+    let final_frame = RefCell::new(None::<Frame>);
+    let moving_frame = RefCell::new(None::<Frame>);
+    let saw_old_motion = Cell::new(false);
+    assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+        &files,
+        ProbeScope {
+            delegate_audio_playback: true,
+            retain_history_checkpoints: false,
+            ..ProbeScope::through_composited_transitions()
+        },
+        |text, wait, can_continue, render| {
+            let script = String::from_utf16(&text.script).unwrap();
+            if !before && stage.get() == 0 {
+                assert_eq!((script.as_str(), wait.next_pc), ("CO_01", 2278));
+                stage.set(1);
+            } else if (before && stage.get() == 0) || (!before && stage.get() == 1) {
+                assert_eq!(
+                    (script.as_str(), wait.next_pc),
+                    ("CALLBACK_TEST", callback_pc)
+                );
+                assert_eq!(String::from_utf16(&text.markup.text).unwrap(), "Callback");
+                assert_eq!(
+                    ticks.get(),
+                    250,
+                    "serialized old/new waits would arrive at tick313"
+                );
+                assert_eq!(inputs.get(), usize::from(!before));
+                let frame = render();
+                assert_eq!((frame.width, frame.height), (1280, 720));
+                let black = 0xff000000u32 as i32;
+                let offset = if before { 40 } else { 80 };
+                assert!(
+                    frame
+                        .argb
+                        .chunks(1280)
+                        .all(|row| row[..offset].iter().all(|&p| p == black)),
+                    "completed position tracks must shift every visible source past x={offset}"
+                );
+                assert!(
+                    frame.argb.iter().any(|&p| p != black),
+                    "real ANA039A pixels must remain visible"
+                );
+                if before {
+                    assert!(
+                        frame
+                            .argb
+                            .chunks(1280)
+                            .any(|row| row[40..80].iter().any(|&p| p != black)),
+                        "old st03 must complete at +40, visibly ahead of new st02 at +80"
+                    );
+                }
+                let motion = moving_frame.borrow();
+                let motion = motion
+                    .as_ref()
+                    .expect("property wait must present intermediate CPU motion");
+                assert!(
+                    motion.argb != frame.argb,
+                    "animation must change rendered pixels"
+                );
+                *final_frame.borrow_mut() = Some(frame);
+                stage.set(2);
+            } else {
+                assert_eq!(stage.get(), 2);
+                assert_eq!(inputs.get(), if before { 1 } else { 2 });
+                assert_eq!(
+                    (script.as_str(), wait.next_pc),
+                    ("CO_01", if before { 2278 } else { 2323 })
+                );
+                assert!(
+                    render().argb == final_frame.borrow().as_ref().unwrap().argb,
+                    "completed old/new tracks must remain at their final CPU-rendered position"
+                );
+                stage.set(3);
+                return false;
+            }
+            can_continue
+        },
+        |_| {},
+        |event| {
+            match event {
+                SceneUpdate::Tick(_) | SceneUpdate::EffectTick(_) => {
+                    ticks.set(ticks.get() + 1);
+                    assert!(ticks.get() <= 250, "callback wait serialized or stalled");
+                }
+                SceneUpdate::Motion { render, .. } | SceneUpdate::IdleMotion { render, .. } => {
+                    if (150..=200).contains(&ticks.get()) && moving_frame.borrow().is_none() {
+                        *moving_frame.borrow_mut() = Some(render());
+                    }
+                    if before && ticks.get() > 0 && ticks.get() < 125 {
+                        saw_old_motion.set(true);
+                    }
+                }
+                SceneUpdate::PollParallelText { advance, .. } => {
+                    *advance =
+                        stage.get() == 2 || (!before && stage.get() == 1 && ticks.get() == 250);
+                    if *advance {
+                        inputs.set(inputs.get() + 1);
+                    }
+                }
+                SceneUpdate::TextWaitRemaining { .. } => {
+                    panic!("old text must finish before callback text is submitted")
+                }
+                _ => {}
+            }
+            true
+        }
+    ));
+    assert_eq!(stage.get(), 3);
+    assert_eq!(inputs.get(), if before { 1 } else { 2 });
+    if before {
+        assert!(saw_old_motion.get());
+        println!("AnimationBeforeText retained image: st03 load ANA039A.PNA option=true/1; STILL key frame3 fraction0 flag0, play duration0 repeat0 delay0 mode0 callback empty; ANA039A PC0xb1 load, 0xc5 key, 0xd8 play, 0xf0 OLD47, 0x118 return; CO_01 PC0x513 OLD48 mode2. Callback PC0 NEW47, PC40 NEW48, PC55 text, PC79 return.");
+    }
+    println!("{kind:?}: constructed licensed ANA039A fixture, root PNA2s callback, old st03/OLD position +40/3s mode2 (before-text only), new st02/NEW position +80/2s mode2; group1 curve0 mask0 values[x,0,0,0] repeat0 delay0, 48 repeat_override0 flag0 callback empty; callback text PC79 at250 ticks (serial313 rejected); real CPU pixels move and persist; not a commercial natural-story claim.");
 }

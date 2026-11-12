@@ -33,7 +33,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 
     /// Shared dispatch guard, also available to hosts for preflight diagnostics.
     /// Callback batches admit verified control, text, timers, PNA mode-1 waits
-    /// and immediate transforms; parameter subsets are checked by each handler.
+    /// and layer animation waits; parameter subsets are checked by each handler.
     /// Other instruction families remain explicit diagnostics before effects.
     pub fn validate_callback_instruction(&self) -> Result<(), SessionError> {
         if !self.callback_batch {
@@ -42,6 +42,11 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         let Some(instruction) = self.active_instruction()? else {
             return Ok(());
         };
+        // Type-0 can select an earlier type-5 record before the new text page.
+        // Its selected-record cleanup remains an explicit unsupported boundary.
+        if instruction.opcode == 0x14 && self.has_animation_registrations() {
+            return Err(SessionError::UnsupportedCallbackContext { pc: instruction.pc });
+        }
         if matches!(
             instruction.opcode,
             0x01 | 0x02
@@ -57,6 +62,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 | 0x17
                 | 0x45
                 | 0x46
+                | 0x47
+                | 0x48
                 | 0x52
                 | 0x6e
                 | 0x71
@@ -119,7 +126,6 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
             || self.transition.waiting
-            || self.animations.waiting.is_some()
             || self.pna_session.has_input_wait()
             || self.has_pending_shake_wait()
         {

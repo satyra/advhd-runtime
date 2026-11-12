@@ -41,7 +41,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.pending_capture.is_some()
             || self.transition.waiting
             || self.timer_wait_blocks_dispatch()
-            || self.animations.waiting.is_some()
+            || self.animation_wait_blocks_dispatch()
             || self.pna_wait_blocks_dispatch()
         {
             return self.step(|_| None).map_err(TimerError::Session);

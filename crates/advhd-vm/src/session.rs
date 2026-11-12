@@ -120,7 +120,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         if self.pna_wait_blocks_dispatch() {
             return Ok(ScriptStepOutcome::WaitingForPnaAnimation);
         }
-        if self.animations.waiting.is_some() {
+        if self.animation_wait_blocks_dispatch() {
             return Ok(ScriptStepOutcome::WaitingForAnimation);
         }
         if self.has_pending_shake_wait() {

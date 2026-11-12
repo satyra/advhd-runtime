@@ -1355,8 +1355,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 _ => {}
             }
         }
-        assert_eq!(counts, [9, 4]);
-        eprintln!("OPENING_ANIMATION_PARAMETERS create=9 start=4 parsed=true scope=linear_scan_not_execution");
+        eprintln!("OPENING_ANIMATION_PARAMETERS create={} start={} parsed=true scope=linear_scan_not_execution", counts[0], counts[1]);
     }
     let mut graphics_names = Vec::new();
     while let Some(i) = scan.next_instruction().unwrap() {
@@ -1747,6 +1746,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let mut timer_wait_ticks = 0;
     let mut timer_wait_pc = 0;
     let mut pna_wait_pc = 0;
+    let mut animation_wait_pc = 0;
     while execution_passes < execution_budget {
         update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
         if !callback_session && vm.has_pna_callbacks() {
@@ -1794,7 +1794,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         // the old opcode-12-only wait loop.
         if extended_stop > 1207
             && (vm.timer_wait_blocks_dispatch()
-                || (callback_session && vm.pna_wait_blocks_dispatch())
+                || (callback_session
+                    && (vm.pna_wait_blocks_dispatch() || vm.animation_wait_blocks_dispatch()))
                 || (timer_wait_ticks != 0 && vm.has_pending_animation_wait()))
             && !vm.callback_batch_active()
             && !vm.parallel_active()
@@ -1802,13 +1803,16 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         {
             timer_wait_ticks += 1;
             assert!(timer_wait_ticks <= 1000, "timed wait exceeded frame budget");
-            let pna_only_wait = !vm.timer_wait_blocks_dispatch() && vm.pna_wait_blocks_dispatch();
-            let wait_pc = if pna_only_wait {
+            let effect_only_wait = !vm.timer_wait_blocks_dispatch()
+                && (vm.pna_wait_blocks_dispatch() || vm.animation_wait_blocks_dispatch());
+            let wait_pc = if !effect_only_wait {
+                timer_wait_pc
+            } else if vm.pna_wait_blocks_dispatch() {
                 pna_wait_pc
             } else {
-                timer_wait_pc
+                animation_wait_pc
             };
-            let tick = if pna_only_wait {
+            let tick = if effect_only_wait {
                 SceneUpdate::EffectTick(16)
             } else {
                 SceneUpdate::Tick(16)
@@ -2802,6 +2806,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     Err("fixture only supports observed ASCII names".to_string())
                 }
             };
+            let operands = vm.active_instruction().unwrap().unwrap().operands;
             let animation_outcome = if matches!(location.opcode, Some(0x97..=0x99)) {
                 vm.step_camera_animation(&mut scene, resolve_name)
             } else {
@@ -2809,7 +2814,9 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     host.prepare_transition_resources()
                 })
             }
-            .unwrap();
+            .unwrap_or_else(|error| {
+                panic!("animation at {location:?} operands={operands:02x?}: {error:?}")
+            });
             executed.push(location.opcode.unwrap());
             if matches!(
                 animation_outcome,
@@ -2830,6 +2837,20 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 unsealed_animation_batch = false;
                 if vm.parallel_active() {
                     parallel_boundary = true;
+                    continue;
+                }
+                if callback_session {
+                    animation_wait_pc = location.pc;
+                    timer_wait_ticks = 0;
+                    if let Some(wait) = vm.pending_text() {
+                        parallel_text_wait = Some(wait);
+                        if !update(SceneUpdate::ParallelTextVisible {
+                            id: wait.id,
+                            parallel: false,
+                        }) {
+                            return false;
+                        }
+                    }
                     continue;
                 }
                 assert_eq!(

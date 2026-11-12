@@ -67,7 +67,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.pending_capture.is_some()
             || self.transition.waiting
             || self.timer_wait_blocks_dispatch()
-            || self.animations.waiting.is_some()
+            || self.animation_wait_blocks_dispatch()
             || self.pna_wait_blocks_dispatch()
         {
             return self.step(|_| None).map_err(AnimationError::Session);
@@ -205,7 +205,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.pending_capture.is_some()
             || self.transition.waiting
             || self.timer_wait_blocks_dispatch()
-            || self.animations.waiting.is_some()
+            || self.animation_wait_blocks_dispatch()
             || self.pna_wait_blocks_dispatch()
         {
             return self.step(|_| None).map_err(AnimationError::Session);
@@ -310,7 +310,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         } else {
             let p =
                 AnimationWaitParameters::parse(instruction.operands).expect("validated 48 layout");
-            if p.flag != 0
+            if (self.callback_active_context() && !matches!(p.wait_mode, 2 | 3))
+                || p.flag != 0
                 || !p.callback.is_empty()
                 || !matches!(p.wait_mode, 0 | 2 | 3)
                 || p.repeat_override < -1
@@ -348,6 +349,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     let batch_end = p.wait_mode == 2;
                     if batch_end {
                         self.end_animation_dispatch_batch();
+                        self.finish_callback_batch();
                     }
                     self.control.pc = instruction.next_pc;
                     return Ok(ScriptStepOutcome::AnimationDispatched {
@@ -371,13 +373,25 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     /// batch; repeated calls without new registrations have no effect.
     pub fn end_animation_dispatch_batch(&mut self) {
         if !self.animations.same_batch_waits.is_empty() {
-            self.animations.waiting = Some(std::mem::take(&mut self.animations.same_batch_waits));
+            self.animations
+                .waiting
+                .get_or_insert_with(Vec::new)
+                .append(&mut self.animations.same_batch_waits);
         }
     }
 
     /// Whether the current batch boundary is blocked by animation waits.
     pub fn has_pending_animation_wait(&self) -> bool {
         self.animations.waiting.is_some()
+    }
+
+    pub(crate) fn has_animation_registrations(&self) -> bool {
+        self.has_pending_animation_wait() || !self.animations.same_batch_waits.is_empty()
+    }
+
+    /// Ready callbacks bypass existing registrations for their first batch.
+    pub fn animation_wait_blocks_dispatch(&self) -> bool {
+        !self.callback_batch && self.has_pending_animation_wait()
     }
 
     /// Normal-speed frame update. Caller supplies the native event context;
@@ -434,15 +448,23 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         let mut count = 0;
         while let Some(event) = self.animations.events.front() {
             finish_event(&event.layer, &event.animation, event.context)?;
-            let waits = self
-                .animations
-                .waiting
-                .as_mut()
-                .unwrap_or(&mut self.animations.same_batch_waits);
-            if let Some(index) = waits.iter().position(|key| key == event) {
-                waits.remove(index);
-                if waits.is_empty() {
-                    self.animations.waiting = None;
+            let registered = self.animations.waiting.as_mut().and_then(|waits| {
+                waits.iter().position(|key| key == event).map(|index| {
+                    waits.remove(index);
+                    waits.is_empty()
+                })
+            });
+            if registered == Some(true) {
+                self.animations.waiting = None;
+            }
+            if registered.is_none() {
+                if let Some(index) = self
+                    .animations
+                    .same_batch_waits
+                    .iter()
+                    .position(|key| key == event)
+                {
+                    self.animations.same_batch_waits.remove(index);
                 }
             }
             self.animations.events.pop_front();
@@ -509,5 +531,88 @@ mod tests {
         session.cancel_layer_registrations(&[99]);
         assert!(session.waiting.is_none());
         assert!(session.same_batch_waits.is_empty());
+    }
+    #[test]
+    fn callback_batches_merge_animation_waits_and_consume_matching_fifo() {
+        let program = NativeProgram::decode(&[0x05], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+        let key = |layer| AnimationKey {
+            layer: vec![layer],
+            animation: vec![2],
+            context: -1,
+        };
+        vm.animations.waiting = Some(vec![key(1)]);
+        vm.callback_batch = true;
+        assert!(!vm.animation_wait_blocks_dispatch());
+        vm.animations.same_batch_waits.extend([key(3), key(1)]);
+        vm.end_animation_dispatch_batch();
+        assert_eq!(vm.animations.waiting, Some(vec![key(1), key(3), key(1)]));
+        vm.finish_callback_batch();
+        assert!(vm.animation_wait_blocks_dispatch());
+        let mut saved = vm.clone();
+        for (layer, remaining) in [(1, vec![key(3), key(1)]), (3, vec![key(1)])] {
+            vm.animations.events.push_back(key(layer));
+            vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                .unwrap();
+            assert_eq!(vm.animations.waiting, Some(remaining));
+        }
+        vm.animations.events.push_back(key(1));
+        vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+            .unwrap();
+        assert!(!vm.has_pending_animation_wait());
+        assert_eq!(saved.animations.waiting.as_ref().unwrap().len(), 3);
+        saved.animations.events.push_back(key(3));
+        saved
+            .consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+            .unwrap();
+        assert_eq!(saved.animations.waiting, Some(vec![key(1), key(1)]));
+    }
+
+    #[test]
+    fn callback_rejects_new_text_before_interruptible_animation_cleanup_is_supported() {
+        let program = NativeProgram::decode(&[0x14, 0, 0, 0, 0, 0, 0, 0], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        vm.callback_batch = true;
+        vm.animations.waiting = Some(vec![AnimationKey {
+            layer: vec![1],
+            animation: vec![2],
+            context: -1,
+        }]);
+        assert_eq!(
+            vm.validate_callback_instruction(),
+            Err(SessionError::UnsupportedCallbackContext { pc: 0 })
+        );
+        assert_eq!(vm.location().pc, 0);
+        assert!(vm.has_pending_animation_wait());
+    }
+    #[test]
+    fn completion_searches_old_then_unsealed_waits_without_losing_new_events() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let key = |layer| AnimationKey {
+            layer: vec![layer],
+            animation: vec![2],
+            context: -1,
+        };
+        vm.animations.waiting = Some(vec![key(1)]);
+        vm.animations.same_batch_waits = vec![key(3), key(1)];
+        // A newly registered mode-3 animation can complete before the old wait.
+        vm.animations.events.push_back(key(3));
+        vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+            .unwrap();
+        assert_eq!(vm.animations.waiting, Some(vec![key(1)]));
+        assert_eq!(vm.animations.same_batch_waits, vec![key(1)]);
+        // Identical keys consume the older registration first, exactly once.
+        vm.animations.events.push_back(key(1));
+        vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+            .unwrap();
+        assert!(vm.animations.waiting.is_none());
+        assert_eq!(vm.animations.same_batch_waits, vec![key(1)]);
+        vm.end_animation_dispatch_batch();
+        assert_eq!(vm.animations.waiting, Some(vec![key(1)]));
+        vm.animations.events.push_back(key(1));
+        vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+            .unwrap();
+        assert!(!vm.has_animation_registrations());
     }
 }

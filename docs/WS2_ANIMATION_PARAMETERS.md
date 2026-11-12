@@ -131,3 +131,66 @@ CO_06@0x4234 和 0x42A5 的 0x48 分别启动 bg01、st01 上的 effect01。两�
 CO_09@0x1C197、0x1C1D4、0x1C38E、0x1C3CB、0x1C430、0x1C46D 的 0x47 都引用现有图层 st01 的 effect01，无新资源。依次使用组 1、1、1、1、2、2，曲线均为 3。间接掩码 0xC0 使四个 f32 通道 [5,6,0,0] 的前两项读取变量 5 和 6，后两项为直接零。前两段时长 0.2 秒，后四段 0.3 秒。所有段的 i16 单段重复数为 0，f32 延迟为 0。0x48@0x1C201 用同名层和动画，额外重播数 2、模式 0、flag 0、空回调。0x48@0x1C49A 则使用覆盖 0、模式 2、flag 0、空回调。
 
 隔离执行原 490750、425080、424050，先运行原队列 120 ticks 再追加同名位置和缩放。0 覆盖启动会激活新通道，保留已启动的位置时钟及原重播。追加段参加当前轮，下一轮重播原启动队列。可观测例中，追加的 50 像素位移出现后归零，下一轮第一帧回到原 −5 像素段，缩放保持零。Rust 保留初次启动的队列边界；当前轮结束后按原边界重播，并仍通过 0x48 的匹配完成事件恢复等待。运行中非零重播覆盖未确认。
+
+
+## round95：PNA callback 与图层属性动画等待
+
+本节只扩展既有 47/48 图层属性动画的 callback 调度组合，不表示支持
+48 非空 callback、mode1、flag 非零、并行 callback 上下文，或 99 镜头 callback。
+固定候选原 EXE SHA256 为
+`f3826cfc878aec4fee75b624fd8b04245e5bd26b915f6ca78836dfa8ae9c59b1`。
+本机 `round95-callback-animation-oracle.py/json` 执行原 `471900` 调度器、
+`45F3B0` 的 48 handler、`4565C0` return、`46C3A0/46C520` call/return、
+`51FFF0/520210` 注册与 `5204C0/520600` 阻塞/事件匹配。
+场景查找 `4974C0` 返回构造层，`425080` 启动返回成功，
+`4421E0/484E20` 准备/预取为空替身；参数解码、字符串、资源、正文渲染继承
+已标明替身，`4715D0` 返回 0，09 marker 返回 yield，type5 完成事件显式注入。
+因此这组实验验证原调度、等待注册与完成匹配，未执行原动画时钟或窗口。
+
+48 参数向量为直接图层名 old/new、动画名 move、i16 重播覆盖 0、
+u8 mode 2/3、u8 flag 0、空 callback；其余布局仍见本文前述。
+原 handler 给两种 mode 登记相同 type5、kind0、context -1、field64=1 的记录，
+mode2 返回 1，mode3 返回 0。旧 mode2 等待存在时，ready PNA callback 仍先执行：
+新 mode2 保留旧、新两条等待并 yield 在 callback；新 mode3 保留两条等待，
+同批继续 return 到原 caller 并到 marker。下一调度批重新查询全部等待，
+无论 old/new 哪个先完成，另一条仍阻塞；同名两条注册收到一次完成只删除第一条，
+必须第二次完成才能全部释放。callback 无新等待时 return 后同批原 caller 也可前进，
+下一批旧等待仍生效。
+
+`round95-callback-animation-text-oracle.py/json` 补充原正文 handler 的交叉组合：
+旧正文加 callback 新 mode2 动画，正文 input 可以消费旧正文，但动画仍阻塞；
+动画自然完成后才可 return。旧动画加新正文则存在不同的输入路由：
+`520740..5207AF` 在 type0 名字不匹配、遇到 field64 非零记录时返回其索引，
+不是继续匹配后面的新正文，也不是在 matcher 内删除旧动画。
+此次尚未验证上层 selected-record 取消/快进路径，Rust 对 callback 首批中
+尚有旧动画等待时提交新正文明确返回 `UnsupportedCallbackContext { pc }`，
+不会消费正文或伪造动画完成。已经显示的旧正文与 callback 新动画仍可自然推进；
+动画未完时的中断式输入不在新增支持范围内。
+
+Rust 新增 `animation_wait_blocks_dispatch()`，与 timer/PNA 一样仅让 ready
+callback 的首批绕过旧等待；宿主仍用 `has_pending_animation_wait()` 查询实际注册。
+`end_animation_dispatch_batch` 将新等待追加到旧队列，保留注册顺序和同名项。
+mode2 结束批次，mode3 必须由宿主在真正 yield 处封批，return 本身不是封批边界。
+完成事件按精确图层名、动画名、context 匹配并只移除第一项。
+VM clone 保留旧、新等待及其独立后续完成状态；这只是内存 checkpoint 验证，
+不等同于落盘恢复或 Android 验收。
+
+Probe 本轮端到端范围仅覆盖 mode2。原码实验中的 callback mode3 后直接 return
+虽已证实原调度行为，Probe 的批内指令契约仍会对此明确诊断；不能把 VM 队列支持
+等同于宿主已开放该组合。宿主既有 mode3 后 mode2/timer 等封批路径沿用原范围。
+
+
+### round95 真实资源构造接线
+
+两组夹具复用原ANA039A.PNA和原PNA关键帧程序，root PNA st02_ANIME持续2秒、repeat0、delay0、mode2、callback=CALLBACK_TEST。新增47为NUL直接层名/动画名、group1、curve0、indirect_mask0、四个LE f32 `[x,0,0,0]`、duration秒、i16 repeat0、f32 delay0；48为相同直接名称、i16 repeat_override0、u8 mode2、flag0、空callback。新动画st02/NEW位移+80、2秒，callback PC0创建、PC40开始、PC55提交正文、PC79 return。
+
+`round95-text-animation-{opening,calls}.arc`保留原CO_01 PC2278旧正文；callback新动画自然完成后仍须一次输入消费旧正文，才提交callback正文，再点击回CO_01 PC2323。`round95-animation-waits-{opening,calls}.arc`在原ANA039A return前增加独立st03层并选择真实frame3：PC0xb1加载ANA039A.PNA、option=true/1；PC0xc5的51设置STILL/frame3/fraction0/flag0；PC0xd8的52持续0、repeat0、delay0、mode0、空callback以确定可见帧；PC0xf0的47定义st03/OLD位移+40、3秒，PC0x118 return。root CO_01 PC0x513以48 mode2启动OLD；新旧动画都完成后提交callback正文，一次输入回原PC2278。
+
+两组CPU测试均在第250个16ms tick到callback PC79，排除错误串行等待的313tick；验证中间画面变化、最终左80/40像素黑边、旧层在x40..80仍有真实像素、返回原文后最终位置保持。原资源首个14前47/48数量9/4改由夹具改写前断言；Probe仍逐条验证扫描参数并输出实际数量，不把商业固定指令数作为执行器约束。本轮完整真实资源callback外部测试9/9通过，日志`D:/codex/analysis/round95-real-callback-final.log`。构造ARC只留本机，不冒称原商业剧情自然含非空callback。
+
+此外修正完成事件消费：旧waiting队列未命中时继续查询新same_batch_waits，避免新动画在封批前完成时事件被丢弃、之后形成永久等待；同名先消费旧队列且每次只删一项，新增针对性VM回归。Android与落盘恢复结果另记兼容性报告。
+
+
+### 输入中断后续定位（静态证据，尚未接入）
+
+本机`round95-input-followup.txt`定位到520600的直接调用472854；非负selected索引在472892遍历、47291D..472959解除链结并释放，然后按原event_kind分派。type5到472A75，普通layer/context=-1路径经472B76→472A9C调用423EE0，随后472AA1..472AD4重新登记type5但input_accept=0。静态代码只证实423EE0逐controller写首dword为1；其在424050中如何影响最终增量及完成事件时序仍需实际执行验证，不能直接实现成同步跳到终点。旧正文先登记时匹配正文不会进入此selected type5路径，未发现与本轮旧正文＋新动画范围矛盾。该定位用于下一轮输入中断研究，不扩大本轮支持声明。

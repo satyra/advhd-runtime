@@ -1303,7 +1303,7 @@ class MainActivity : Activity() {
     private fun nativeBitmap(pixels: IntArray): Bitmap =
         Bitmap.createBitmap(pixels, 2, pixels[0], pixels[0], pixels[1], Bitmap.Config.ARGB_8888)
 
-    private fun applyNativeFrame(): Int {
+    private fun applyNativeFrame(): IntArray {
         val pixels = nativeTakeFrame()
         val current = background.drawable as? SceneFrameDrawable
         if (current != null && current.bitmap.width == pixels[0] && current.bitmap.height == pixels[1]) {
@@ -1311,7 +1311,7 @@ class MainActivity : Activity() {
         } else {
             background.setImageDrawable(SceneFrameDrawable(resources, pixels))
         }
-        return pixels.contentHashCode()
+        return pixels
     }
 
     private fun clearCrossfade() {
@@ -1444,8 +1444,10 @@ class MainActivity : Activity() {
                             val fields = event.split('\t')
                             val pc = fields[1]
                             val started = android.os.SystemClock.elapsedRealtimeNanos()
-                            val pixels = applyNativeFrame()
-                            android.util.Log.d("AdvHDFrame", "motion pc=$pc pixels=$pixels")
+                            // Motion hashes are diagnostic only; avoid a full-frame scan
+                            // on every UI update. Published picture/text boundaries retain hashes.
+                            applyNativeFrame()
+                            android.util.Log.d("AdvHDFrame", "motion pc=$pc")
                             if (fields.size >= 3) {
                                 val applyUs = (android.os.SystemClock.elapsedRealtimeNanos() - started) / 1000
                                 val logicalTime = if (fields.size == 4) " logical_ms=${fields[3]}" else ""
@@ -1457,7 +1459,7 @@ class MainActivity : Activity() {
                         "V" -> {
                             val fields = event.split('\t')
                             clearCrossfade()
-                            val pixels = applyNativeFrame()
+                            val pixels = applyNativeFrame().contentHashCode()
                             android.util.Log.d("AdvHDFrame", "picture pc=${fields[1]} pixels=$pixels")
                             val duration = fields[2].toLong()
                             if (duration != 0L) startCrossfade(nativeEffectDuration(duration), nativeEffectDuration(fields[3].toLong()))
@@ -1495,7 +1497,7 @@ class MainActivity : Activity() {
                             noteDisplayedPage(pc)
                             applyDialogueSettings()
                             clearCrossfade()
-                            val pixelHash = applyNativeFrame()
+                            val pixelHash = applyNativeFrame().contentHashCode()
                             android.util.Log.d("AdvHDFrame", "pc=$pc pixels=$pixelHash script=$script")
                             showDialogueText(styleDialogueText(fields[7], fields[6]), target != null)
                             subtitle.visibility = if (dialogueHidden) android.view.View.INVISIBLE else android.view.View.VISIBLE
