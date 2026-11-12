@@ -19,10 +19,12 @@ public final class SaveRotationInstrumentation extends Instrumentation {
     @Override public void onCreate(Bundle arguments) { super.onCreate(arguments); this.arguments = arguments; start(); }
 
     @Override public void onStart() {
+        if (arguments != null && (arguments.containsKey("idle_prepare_only") || arguments.containsKey("idle_restore") || arguments.containsKey("idle_animation"))) { IdleAnimationScenario.run(this,arguments); return; }
+        if (arguments != null && (arguments.containsKey("text_style") || arguments.containsKey("text_style_prepare_only") || arguments.containsKey("text_style_restore"))) { TextStyleScenario.run(this,arguments); return; }
         if (arguments != null && arguments.containsKey("marker_cold_restore")) { AutoSaveMarkerColdScenario.run(this); return; }
         if (arguments != null && arguments.containsKey("associated_pan")) { PanAudioScenario.run(this); return; }
         if (arguments != null && arguments.containsKey("mouse_cursor")) { MouseCursorScenario.run(this); return; }
-        if (arguments != null && arguments.containsKey("marker_archive")) { AutoSaveMarkerScenario.run(this, arguments); return; }
+        if (arguments != null && (arguments.containsKey("marker_archive") || arguments.containsKey("pna_idle_archive"))) { AutoSaveMarkerScenario.run(this, arguments); return; }
         Bundle result = new Bundle();
         SharedPreferences saves = getTargetContext().getSharedPreferences("opening_checkpoint_v1", 0);
         Map<String, ?> before = new HashMap<>(saves.getAll());

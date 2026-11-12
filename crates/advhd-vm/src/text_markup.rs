@@ -14,6 +14,23 @@ pub struct XSpan {
     pub value: u8,
     pub range: std::ops::Range<usize>,
 }
+impl XSpan {
+    /// Native 40A000 selects the point size; 437A10 converts it through
+    /// MulDiv(size, 96, 72) at unit logical-canvas scale before creating a font.
+    /// Device scaling belongs to the renderer, not the script parameter.
+    pub fn logical_font_height(&self) -> u16 {
+        (u16::from(self.value) * 96 + 36) / 72
+    }
+
+    /// The verified font constructor explicitly chooses bold for size 12.
+    pub fn font_weight(&self) -> u16 {
+        if self.value == 12 {
+            700
+        } else {
+            400
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnsupportedTextMarkup {
     pub utf16_offset: usize,
@@ -136,6 +153,25 @@ mod tests {
         assert!(parse("%XS00A%XE").unwrap().x_spans.is_empty());
         for bad in ["%XS21A", "%XE", "%XS2%XE", "%XS1A%XE", "%XS21%XS12B%XE%XE"] {
             assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn x_span_font_matches_native_create_font_arguments() {
+        // Captured from executing native 437A10 with MulDiv/GDI boundary stubs.
+        for (value, height, weight) in [
+            (1, 1, 400),
+            (2, 3, 400),
+            (3, 4, 400),
+            (11, 15, 400),
+            (12, 16, 700),
+            (13, 17, 400),
+            (21, 28, 400),
+            (99, 132, 400),
+        ] {
+            let span = XSpan { value, range: 0..1 };
+            assert_eq!(span.logical_font_height(), height);
+            assert_eq!(span.font_weight(), weight);
         }
     }
 

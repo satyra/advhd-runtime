@@ -100,7 +100,8 @@ pub trait GraphicsHost {
     fn decode_layer_name(&mut self, name: &[u8]) -> Result<Vec<u16>, Self::Error>;
     fn resolve(
         &mut self,
-        parameters: GraphicsLoadParameters<'_>,
+        layer_name: &[u16],
+        resource_name: &[u16],
     ) -> Result<ResolvedGraphic, Self::Error>;
     fn create_standard(
         &mut self,
@@ -177,6 +178,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         scene: &mut SceneState<StandardGraphic<H::Payload>, E>,
         host: &mut H,
         state: GraphicsHostState,
+        limits: crate::StringLimits,
         resolve_script: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
         if self.pending_text.is_some()
@@ -192,7 +194,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 .map_err(GraphicsStepError::Session);
         }
         if matches!(self.location().opcode, Some(0x42 | 0x43)) {
-            return self.step_layer_effect(scene, host);
+            return self.step_layer_effect(scene, host, limits);
         }
         if matches!(self.location().opcode, Some(0x3d | 0x3e)) {
             let pc = self.control.pc;
@@ -224,10 +226,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             }));
         }
         if self.location().opcode == Some(0x45) {
-            return self.get_graphic_vector(scene, host);
+            return self.get_graphic_vector(scene, host, limits);
         }
         if self.location().opcode == Some(0x46) {
-            return self.set_graphic_vector(scene, host);
+            return self.set_graphic_vector(scene, host, limits);
         }
         if self.location().opcode != Some(0x33) {
             return self
@@ -243,7 +245,24 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         let instruction = self.control.program.instructions[index];
         let parameters = GraphicsLoadParameters::parse(instruction.operands)
             .expect("profile decoder validated opcode 33 operands");
-        let resolved = host.resolve(parameters).map_err(GraphicsStepError::Host)?;
+        let layer = host
+            .decode_layer_name(parameters.layer_name)
+            .map_err(GraphicsStepError::Host)?;
+        let resource = host
+            .decode_layer_name(parameters.resource_name)
+            .map_err(GraphicsStepError::Host)?;
+        let layer = self
+            .named_strings
+            .resolve(&layer, crate::StringMode::Expanded, limits)
+            .map_err(GraphicsStepError::Name)?;
+        let resource = self
+            .named_strings
+            .resolve(&resource, crate::StringMode::Resource, limits)
+            .map_err(GraphicsStepError::Name)?;
+        // Archive selection must see the expanded field-10 resource, not its key.
+        let resolved = host
+            .resolve(&layer, &resource)
+            .map_err(GraphicsStepError::Host)?;
         self.apply_graphic(
             scene,
             host,
@@ -430,7 +449,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.pna_session.waiting.is_some()
             || self.location().opcode != Some(0x34)
         {
-            return self.step_with_graphics(scene, host, state, |_| None);
+            return self.step_with_graphics(scene, host, state, limits, |_| None);
         }
         let index = self
             .control
@@ -481,10 +500,11 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         scene: &mut SceneState<StandardGraphic<H::Payload>, E>,
         host: &mut H,
         state: GraphicsHostState,
+        limits: crate::StringLimits,
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
         use advhd_script::native_graphics::CharacterPartParameters;
         if self.parallel_wait_pending() || self.location().opcode != Some(0x39) {
-            return self.step_with_graphics(scene, host, state, |_| None);
+            return self.step_with_graphics(scene, host, state, limits, |_| None);
         }
         let pc = self.control.pc;
         let index = self
@@ -498,6 +518,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         let name = host
             .decode_layer_name(parameters.layer_name)
             .map_err(GraphicsStepError::Host)?;
+        let name = self
+            .named_strings
+            .resolve(&name, crate::StringMode::Expanded, limits)
+            .map_err(GraphicsStepError::Name)?;
         if let Some(layer) = scene.layers.get_mut(&name) {
             if layer.payload.kind == GraphicKind::Pna {
                 if parameters.mode != 2 || parameters.visible != 1 {
@@ -618,6 +642,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         &mut self,
         scene: &mut SceneState<StandardGraphic<H::Payload>, E>,
         host: &mut H,
+        limits: crate::StringLimits,
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
         let pc = self.control.pc;
         let index = self
@@ -634,6 +659,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         let name = host
             .decode_layer_name(&instruction.operands[..end])
             .map_err(GraphicsStepError::Host)?;
+        let name = self
+            .named_strings
+            .resolve(&name, crate::StringMode::Expanded, limits)
+            .map_err(GraphicsStepError::Name)?;
         if let Some(layer) = scene.layers.get_mut(&name) {
             if instruction.opcode == 0x43 {
                 layer.payload.effects.clear();
@@ -669,6 +698,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         &mut self,
         scene: &SceneState<StandardGraphic<H::Payload>, E>,
         host: &mut H,
+        limits: crate::StringLimits,
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
         let from = self.control.pc;
         let index = self
@@ -681,6 +711,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         let name = host
             .decode_layer_name(&instruction.operands[..name_end])
             .map_err(GraphicsStepError::Host)?;
+        let name = self
+            .named_strings
+            .resolve(&name, crate::StringMode::Expanded, limits)
+            .map_err(GraphicsStepError::Name)?;
         let args = &instruction.operands[name_end + 1..];
         let property = u16::from_le_bytes(args[..2].try_into().unwrap());
         let mut destinations = [0; 4];
@@ -717,6 +751,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         &mut self,
         scene: &mut SceneState<StandardGraphic<H::Payload>, E>,
         host: &mut H,
+        limits: crate::StringLimits,
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
         let from = self.control.pc;
         let index = self
@@ -729,6 +764,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         let name = host
             .decode_layer_name(&instruction.operands[..name_end])
             .map_err(GraphicsStepError::Host)?;
+        let name = self
+            .named_strings
+            .resolve(&name, crate::StringMode::Expanded, limits)
+            .map_err(GraphicsStepError::Name)?;
         let args = &instruction.operands[name_end + 1..];
         let property = u16::from_le_bytes(args[..2].try_into().unwrap());
         let mut values = [0.0; 4];

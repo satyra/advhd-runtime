@@ -3,3 +3,5 @@
 mod bridge;
 #[cfg(any(target_os = "android", test))]
 mod choice_history;
+#[cfg(any(target_os = "android", test))]
+mod frame_pacing;

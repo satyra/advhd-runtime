@@ -1,4 +1,3 @@
-use advhd_script::native_graphics::GraphicsLoadParameters;
 use advhd_vm::*;
 use std::{cell::RefCell, rc::Rc};
 struct Resource(usize, Rc<RefCell<Vec<usize>>>);
@@ -15,6 +14,7 @@ struct Host {
     query_error: bool,
     mos: bool,
     notices: Vec<bool>,
+    selected_parts: Vec<i16>,
 }
 fn wide(b: &[u8]) -> Vec<u16> {
     b.iter().map(|&x| u16::from(x)).collect()
@@ -31,10 +31,17 @@ impl GraphicsHost for Host {
     fn decode_layer_name(&mut self, name: &[u8]) -> Result<Vec<u16>, Self::Error> {
         Ok(wide(name))
     }
-    fn resolve(&mut self, p: GraphicsLoadParameters<'_>) -> Result<ResolvedGraphic, Self::Error> {
+    fn resolve(
+        &mut self,
+        layer_name: &[u16],
+        resource_name: &[u16],
+    ) -> Result<ResolvedGraphic, Self::Error> {
         Ok(ResolvedGraphic {
-            layer_name: wide(p.layer_name),
-            identity: identity(p.resource_name),
+            layer_name: layer_name.to_vec(),
+            identity: GraphicIdentity {
+                archive: wide(b"a.arc"),
+                resource: resource_name.to_vec(),
+            },
         })
     }
     fn create_standard(
@@ -60,10 +67,130 @@ impl GraphicsHost for Host {
         self.notices.push(present);
     }
 }
+const LIMITS: StringLimits = StringLimits {
+    max_expansions: 128,
+    max_units: 32768,
+};
 const STATE: GraphicsHostState = GraphicsHostState {
     capture_object_present: false,
     notification_enabled: true,
 };
+
+#[test]
+fn standard_resource_names_expand_before_host_routing_and_reuse() {
+    let bytes = b"\x6e@layer\0a\0\x6e@image\0bg_day.png\0\x33@layer\0@image\0\x01\x02\x33a\0BG_DAY.PNG\0\x00\x09";
+    let program = NativeProgram::decode(bytes, 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+    let mut host = Host::default();
+    let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+    for _ in 0..2 {
+        vm.step_named_string(|b| Ok::<_, ()>(wide(b)), LIMITS)
+            .unwrap();
+    }
+    let pc = vm.location().pc;
+    assert!(matches!(
+        vm.step_with_graphics(
+            &mut scene,
+            &mut host,
+            STATE,
+            StringLimits {
+                max_expansions: 0,
+                max_units: 0
+            },
+            |_| None
+        ),
+        Err(GraphicsStepError::Name(NamedStringError::LengthLimit))
+    ));
+    assert_eq!(vm.location().pc, pc);
+    assert_eq!(host.loads, 0);
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
+        .unwrap();
+    let layer = scene.layer(&wide(b"a")).unwrap();
+    assert_eq!(layer.payload.identity.resource, wide(b"BG_DAY.PNG"));
+    assert!(layer.payload.enabled);
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
+        .unwrap();
+    assert_eq!(host.loads, 1);
+    assert_eq!(scene.layer(&wide(b"a")).unwrap().payload.option, 9);
+    assert!(scene.layer(&wide(b"a")).unwrap().payload.enabled);
+}
+
+#[test]
+fn named_character_parts_reach_the_existing_pna_layer() {
+    let bytes = b"\x34a\0one.pna\0\x01\x01\x6e@REF\0a\0\x39@REF\0\x02\x01\x02\x03\0\x07\0";
+    let program = NativeProgram::decode(bytes, 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+    let mut host = Host::default();
+    let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+    vm.step_pna_graphics(&mut scene, &mut host, STATE, LIMITS)
+        .unwrap();
+    vm.step_named_string(|b| Ok::<_, ()>(wide(b)), LIMITS)
+        .unwrap();
+    vm.step_character_parts(&mut scene, &mut host, STATE, LIMITS)
+        .unwrap();
+    assert_eq!(host.selected_parts, [3, 7]);
+    assert_eq!(scene.layer(&wide(b"a")).unwrap().payload.payload.0, 2);
+    assert_eq!(*host.dropped.borrow(), [1]);
+    assert_eq!(vm.location().pc, bytes.len());
+}
+
+#[test]
+fn graphic_properties_and_effects_resolve_field6_named_layers() {
+    let mut bytes = b"\x33a\0image\0\x01\x01\x6e@REF\0a\0\x46@REF\0\0\0\0".to_vec();
+    for value in [33f32, 44., 55., 66.] {
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes.extend(b"\x45@REF\0\0\0");
+    for value in [0f32, 1., 2., 3.] {
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes.extend(b"\x42@REF\0\0\0\x43@REF\0");
+    let program = NativeProgram::decode(&bytes, 16).unwrap();
+    let mut vm = NativeScriptVm::new(
+        NativeControlVm::with_numbers(&program, vec![], vec![777.; 4], 0).unwrap(),
+        4,
+    );
+    let mut host = Host::default();
+    let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
+        .unwrap();
+    vm.step_named_string(|b| Ok::<_, ()>(wide(b)), LIMITS)
+        .unwrap();
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
+        .unwrap();
+    assert_eq!(
+        scene.layer(&wide(b"a")).unwrap().payload.vectors[0],
+        [33., 44., 55.]
+    );
+    let pc = vm.location().pc;
+    assert!(matches!(
+        vm.step_with_graphics(
+            &mut scene,
+            &mut host,
+            STATE,
+            StringLimits {
+                max_expansions: 0,
+                max_units: 0
+            },
+            |_| None
+        ),
+        Err(GraphicsStepError::Name(NamedStringError::LengthLimit))
+    ));
+    assert_eq!(vm.location().pc, pc);
+    assert_eq!(vm.control().numbers(), [777.; 4]);
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
+        .unwrap();
+    assert_eq!(vm.control().numbers(), [33., 44., 55., 777.]);
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
+        .unwrap();
+    assert_eq!(
+        scene.layer(&wide(b"a")).unwrap().payload.effects,
+        [LayerEffect::Monochrome]
+    );
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
+        .unwrap();
+    assert!(scene.layer(&wide(b"a")).unwrap().payload.effects.is_empty());
+}
 #[test]
 fn reuse_preserves_payload_enabled_association_and_events_replacement_keeps_slot() {
     let p = NativeProgram::decode(
@@ -98,7 +225,7 @@ fn reuse_preserves_payload_enabled_association_and_events_replacement_keeps_slot
             }
         )
         .is_ok());
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     scene.push_event(NamedSceneEvent {
         kind: 5,
@@ -106,7 +233,7 @@ fn reuse_preserves_payload_enabled_association_and_events_replacement_keeps_slot
         payload: (),
     });
     scene.take_dirty();
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     assert_eq!(host.loads, 1);
     assert!(host.dropped.borrow().is_empty());
@@ -115,7 +242,7 @@ fn reuse_preserves_payload_enabled_association_and_events_replacement_keeps_slot
     let a = &scene.layer(&wide(b"a")).unwrap().payload;
     assert!(a.enabled);
     assert_eq!(a.option, 9);
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     assert_eq!(scene.layer_order(), [wide(b"before"), wide(b"a")]);
     assert_eq!(*host.dropped.borrow(), [1]);
@@ -157,13 +284,13 @@ fn replacement_preserves_association_and_failed_prepare_keeps_old_state() {
     scene.take_dirty();
     host.load_error = true;
     assert!(matches!(
-        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None),
+        vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None),
         Err(GraphicsStepError::Host("load"))
     ));
     host.load_error = false;
     host.query_error = true;
     assert!(matches!(
-        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None),
+        vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None),
         Err(GraphicsStepError::Host("query"))
     ));
     assert_eq!(vm.control().pc(), 0);
@@ -171,7 +298,7 @@ fn replacement_preserves_association_and_failed_prepare_keeps_old_state() {
     assert_eq!(*host.dropped.borrow(), [1]);
     assert!(host.notices.is_empty());
     host.query_error = false;
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     let a = scene.layer(&wide(b"a")).unwrap();
     assert_eq!(a.associated_name, wide(b"parent"));
@@ -201,6 +328,7 @@ fn notification_matches_all_native_capture_mos_enabled_branches() {
                         capture_object_present: capture,
                         notification_enabled: enabled,
                     },
+                    LIMITS,
                     |_| None,
                 )
                 .unwrap();
@@ -226,11 +354,11 @@ fn vector_updates_validate_all_indirect_inputs_before_writing() {
     );
     let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
     let mut host = Host::default();
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     let pc = vm.control().pc();
     assert!(matches!(
-        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None),
+        vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None),
         Err(GraphicsStepError::Session(SessionError::Control(
             VmError::IndirectNumberIndexOutOfBounds { .. }
         )))
@@ -248,7 +376,7 @@ fn vector_updates_validate_all_indirect_inputs_before_writing() {
         NativeControlVm::with_numbers(&p, vec![], vec![7.0], pc).unwrap(),
         2,
     );
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     assert_eq!(
         scene.layer(&wide(b"a")).unwrap().payload.vectors[2],
@@ -310,9 +438,9 @@ fn direct_vectors_match_original_native_memory_bits() {
         let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
         let mut host = Host::default();
         let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
-        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
             .unwrap();
-        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
             .unwrap();
         let bits: Vec<_> = scene
             .layer(&wide(b"a"))
@@ -379,7 +507,7 @@ fn read_vectors_match_native_bits_and_ordered_alias_writes() {
             )
             .is_ok());
         scene.take_dirty();
-        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
             .unwrap();
         assert_eq!(
             vm.control()
@@ -416,19 +544,19 @@ fn color_property_copies_four_values_and_reads_destinations_in_order() {
     );
     let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
     let mut host = Host::default();
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     assert_eq!(scene.layer(&wide(b"a")).unwrap().payload.color, [1.0; 4]);
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     let graphic = &scene.layer(&wide(b"a")).unwrap().payload;
     assert_eq!(graphic.color.map(f32::to_bits), color.map(f32::to_bits));
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     assert_eq!(vm.control().numbers()[4], color[0]);
     assert_eq!(vm.control().numbers()[5].to_bits(), color[2].to_bits());
     assert_eq!(vm.control().numbers()[6], color[3]);
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     assert_eq!(
         scene
@@ -439,7 +567,7 @@ fn color_property_copies_four_values_and_reads_destinations_in_order() {
             .map(f32::to_bits),
         color.map(f32::to_bits)
     );
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     let graphic = &scene.layer(&wide(b"a")).unwrap().payload;
     assert_eq!(graphic.color, [1.0; 4]);
@@ -460,7 +588,7 @@ fn read_vector_validates_unused_destination_even_when_layer_missing() {
         let mut host = Host::default();
         let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
         assert!(matches!(
-            vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None),
+            vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None),
             Err(GraphicsStepError::Session(SessionError::Control(_)))
         ));
         assert_eq!(vm.control().pc(), 0);
@@ -477,7 +605,7 @@ fn read_vector_validates_unused_destination_even_when_layer_missing() {
     );
     let mut host = Host::default();
     let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     assert_eq!(vm.control().pc(), bytes.len());
     assert_eq!(vm.control().numbers(), [99.0; 8]);
@@ -496,13 +624,13 @@ fn standard_graphic_reuse_preserves_running_animation_replacement_drops_it() {
     let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
     let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
     let mut host = Host::default();
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     for _ in 0..2 {
         vm.step_animation(&mut scene, |name| Ok::<_, ()>(wide(name)), || Ok(()))
             .unwrap();
     }
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     assert!(scene
         .layer(&wide(b"a"))
@@ -515,7 +643,7 @@ fn standard_graphic_reuse_preserves_running_animation_replacement_drops_it() {
         scene.layer(&wide(b"a")).unwrap().payload.vectors[0],
         [1.0, 2.0, 0.0]
     );
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     assert!(!scene
         .layer(&wide(b"a"))
@@ -544,6 +672,17 @@ impl PnaGraphicsHost for Host {
         option: u8,
     ) -> Result<Resource, Self::Error> {
         self.create_standard(id, enabled, option)
+    }
+}
+impl PnaCharacterHost for Host {
+    fn prepare_character_parts(
+        &mut self,
+        id: &GraphicIdentity,
+        _: &Resource,
+        indices: &[i16],
+    ) -> Result<Resource, Self::Error> {
+        self.selected_parts = indices.to_vec();
+        self.create_standard(id, true, 1)
     }
 }
 const STRING_LIMITS: StringLimits = StringLimits {
@@ -593,7 +732,7 @@ fn pna_named_creation_reuse_and_cross_kind_replacement() {
     );
     assert_eq!(host.loads, 1);
     assert!(!scene.take_dirty());
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     assert_eq!(scene.layer(&a).unwrap().payload.kind, GraphicKind::Standard);
     assert_eq!(host.loads, 2); // same names, different native type: replace
@@ -624,7 +763,7 @@ fn pna_failure_preserves_existing_layer_pc_and_notifications() {
         let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
         let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
         let mut host = Host::default();
-        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
             .unwrap();
         let pc = vm.control().pc();
         scene.take_dirty();
@@ -655,7 +794,7 @@ fn layer_effects_append_in_order_and_clear_without_replacing_image() {
     let mut host = Host::default();
     let name = wide(b"st01");
     for count in [0, 1, 2, 0] {
-        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
             .unwrap();
         assert_eq!(
             scene.layer(&name).unwrap().payload.effects,
@@ -663,7 +802,7 @@ fn layer_effects_append_in_order_and_clear_without_replacing_image() {
         );
     }
     for _ in 0..2 {
-        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
             .unwrap();
     }
     assert_eq!(
@@ -672,7 +811,7 @@ fn layer_effects_append_in_order_and_clear_without_replacing_image() {
     );
     let pc = vm.control().pc();
     assert!(matches!(
-        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None),
+        vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None),
         Err(GraphicsStepError::UnsupportedLayerEffect { id: 17, .. })
     ));
     assert_eq!(vm.control().pc(), pc);
@@ -688,7 +827,7 @@ fn scene_effects_keep_duplicates_across_layer_clear_and_reject_unknown_ids() {
     let mut scene: SceneState<StandardGraphic<Resource>, ()> = Default::default();
     let mut host = Host::default();
     for _ in 0..4 {
-        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
             .unwrap();
     }
     assert_eq!(
@@ -699,12 +838,12 @@ fn scene_effects_keep_duplicates_across_layer_clear_and_reject_unknown_ids() {
             LayerEffect::BlurVertical
         ]
     );
-    vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+    vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
         .unwrap();
     assert!(scene.effects().is_empty());
     let pc = vm.control().pc();
     assert!(matches!(
-        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None),
+        vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None),
         Err(GraphicsStepError::UnsupportedSceneEffect { id: -1, .. })
     ));
     assert_eq!(vm.control().pc(), pc);

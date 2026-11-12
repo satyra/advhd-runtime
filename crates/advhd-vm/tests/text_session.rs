@@ -83,6 +83,134 @@ fn body(text: &[u8], flag: u8) -> Vec<u8> {
 }
 
 #[test]
+fn named_timer_elapses_while_only_the_text_input_is_waiting() {
+    let mut bytes = b"\x11timer\0\0".to_vec();
+    bytes.extend(0.04f32.to_le_bytes());
+    bytes.extend(body(b"Held%K%P", 0));
+    let program = NativeProgram::decode(&bytes, 8).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![false], 0).unwrap(), 4);
+    vm.step_timer(
+        |n| Ok::<_, ()>(n.iter().map(|&b| u16::from(b)).collect()),
+        TimerSettings {
+            speed: 0,
+            fast: false,
+        },
+    )
+    .unwrap();
+    let mut text = TextState::default();
+    text.read_lines.insert(vec![83], ReadLines::new(1));
+    let mut host = Host::default();
+    vm.step_text(&mut text, &mut host, &[83]).unwrap();
+    let wait = vm.pending_text().unwrap();
+    let pc = vm.location().pc;
+    assert_eq!(vm.advance_timers(16), 0);
+    assert_eq!(vm.consume_timer_events(), 0);
+    assert_eq!(vm.advance_timers(24), 1);
+    assert_eq!(vm.consume_timer_events(), 1);
+    assert_eq!(vm.consume_timer_events(), 0);
+    assert!(vm.timers().iter().next().is_none());
+    assert_eq!(vm.pending_text(), Some(wait));
+    assert_eq!(vm.location().pc, pc);
+    assert_eq!(
+        vm.advance_text(wait, &mut host).unwrap(),
+        TextAdvance::Resumed { pc: wait.next_pc }
+    );
+    assert_eq!(
+        vm.advance_text(wait, &mut host).unwrap(),
+        TextAdvance::Ignored
+    );
+}
+
+#[test]
+fn pna_clock_frames_and_completion_do_not_consume_the_text_input() {
+    let bytes = body(b"Held%K%P", 0);
+    let program = NativeProgram::decode(&bytes, 8).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![false], 0).unwrap(), 4);
+    let mut text = TextState::default();
+    text.read_lines.insert(vec![83], ReadLines::new(1));
+    let mut host = Host::default();
+    vm.step_text(&mut text, &mut host, &[83]).unwrap();
+    let wait = vm.pending_text().unwrap();
+    let pc = vm.location().pc;
+    let mut bank = PnaAnimationBank::default();
+    for (frame, fraction) in [(0, 0.), (1, 0.5), (2, 1.)] {
+        bank.register(
+            vec![65],
+            PnaKey {
+                frame,
+                fraction,
+                flag: false,
+            },
+        )
+        .unwrap();
+    }
+    bank.play_once(&[65], 240, 0, 16).unwrap();
+    let mut scene: SceneState<StandardGraphic<()>, ()> = SceneState::default();
+    assert!(scene
+        .insert_layer(
+            vec![76],
+            SceneLayer {
+                associated_name: vec![],
+                payload: StandardGraphic {
+                    kind: GraphicKind::Pna,
+                    pna: Some(bank),
+                    identity: GraphicIdentity {
+                        archive: vec![],
+                        resource: vec![]
+                    },
+                    enabled: true,
+                    option: 1,
+                    association_mode: 0,
+                    vectors: [[0.; 3], [0.; 3], [1.; 3]],
+                    color: [1.; 4],
+                    source_rect: None,
+                    effects: vec![],
+                    payload: (),
+                    secondary_mask: None,
+                    secondary_mask_offset: [0.; 2],
+                    animations: Default::default(),
+                }
+            }
+        )
+        .is_ok());
+    assert!(scene.animation_running());
+    assert_eq!(vm.advance_pna_animations(&mut scene, 16), 0);
+    assert_eq!(
+        scene
+            .layer(&[76])
+            .unwrap()
+            .payload
+            .pna
+            .as_ref()
+            .unwrap()
+            .visible_frame(),
+        Some(0)
+    );
+    assert_eq!(vm.advance_pna_animations(&mut scene, 104), 0);
+    assert_eq!(
+        scene
+            .layer(&[76])
+            .unwrap()
+            .payload
+            .pna
+            .as_ref()
+            .unwrap()
+            .visible_frame(),
+        Some(1)
+    );
+    assert_eq!(vm.advance_pna_animations(&mut scene, 120), 1);
+    assert!(!scene.animation_running());
+    assert_eq!(vm.consume_pna_events(), 1);
+    assert_eq!(vm.consume_pna_events(), 0);
+    assert_eq!(vm.pending_text(), Some(wait));
+    assert_eq!(vm.location().pc, pc);
+    assert_eq!(
+        vm.advance_text(wait, &mut host).unwrap(),
+        TextAdvance::Resumed { pc: wait.next_pc }
+    );
+}
+
+#[test]
 fn text_checkpoint_precedes_archival_and_all_dispatch_stays_waiting() {
     let bytes = body(b"One\\nTwo%K%P", 0);
     let program = NativeProgram::decode(&bytes, 8).unwrap();

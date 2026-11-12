@@ -444,6 +444,14 @@ pub enum SceneUpdate<'a> {
         pc: usize,
         render: &'a dyn Fn() -> Frame,
     },
+    /// Idle presentation may drop intermediate frames to catch up with the
+    /// host clock. Completion frames must still be presented.
+    IdleMotion {
+        pc: usize,
+        final_frame: bool,
+        logical_elapsed_ms: u64,
+        render: &'a dyn Fn() -> Frame,
+    },
     MaskedStart {
         pc: usize,
         effect: MaskedTransition,
@@ -469,6 +477,7 @@ pub enum SceneUpdate<'a> {
     },
     ParallelTextVisible {
         id: u64,
+        parallel: bool,
     },
     PollParallelText {
         id: u64,
@@ -792,9 +801,14 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             }
             Ok(name.iter().map(|&b| u16::from(b)).collect())
         }
-        fn resolve(&mut self, p: GraphicsLoadParameters<'_>) -> Result<ResolvedGraphic, String> {
-            let archive_name = if p
-                .resource_name
+        fn resolve(
+            &mut self,
+            layer_name: &[u16],
+            resource_name: &[u16],
+        ) -> Result<ResolvedGraphic, String> {
+            let resource = String::from_utf16(resource_name).map_err(|e| e.to_string())?;
+            let resource_bytes = resource.as_bytes();
+            let archive_name = if resource_bytes
                 .get(..4)
                 .is_some_and(|p| p.eq_ignore_ascii_case(b"ev_c"))
             {
@@ -806,8 +820,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     .to_string_lossy()
                     .encode_utf16()
                     .collect()
-            } else if p
-                .resource_name
+            } else if resource_bytes
                 .get(..4)
                 .is_some_and(|p| p.eq_ignore_ascii_case(b"ev_s"))
             {
@@ -818,7 +831,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     .to_string_lossy()
                     .encode_utf16()
                     .collect()
-            } else if let Some(path) = match p.resource_name.get(..4) {
+            } else if let Some(path) = match resource_bytes.get(..4) {
                 Some(prefix) if prefix.eq_ignore_ascii_case(b"ev_a") => Some(&self.anna_archive),
                 Some(prefix) if prefix.eq_ignore_ascii_case(b"cut_") => {
                     Some(&self.patch_graphics_archive)
@@ -830,8 +843,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     .to_string_lossy()
                     .encode_utf16()
                     .collect()
-            } else if p
-                .resource_name
+            } else if resource_bytes
                 .get(..2)
                 .is_some_and(|p| p.eq_ignore_ascii_case(b"bg"))
             {
@@ -842,8 +854,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     .to_string_lossy()
                     .encode_utf16()
                     .collect()
-            } else if p
-                .resource_name
+            } else if resource_bytes
                 .get(..2)
                 .is_some_and(|p| p.eq_ignore_ascii_case(b"st"))
             {
@@ -858,10 +869,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 self.archive_name.clone()
             };
             Ok(ResolvedGraphic {
-                layer_name: self.decode_layer_name(p.layer_name)?,
+                layer_name: layer_name.to_vec(),
                 identity: GraphicIdentity {
                     archive: archive_name,
-                    resource: self.decode_layer_name(p.resource_name)?,
+                    resource: resource_name.to_vec(),
                 },
             })
         }
@@ -1726,7 +1737,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         } else {
             0
         };
-    for _ in 0..execution_budget {
+    let mut execution_passes = 0;
+    while execution_passes < execution_budget {
         update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
         if let Some(wait) = parallel_text_wait {
             if !vm.parallel_active() || (parallel_boundary && parallel_ticks != 0) {
@@ -1763,24 +1775,29 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         return false;
                     }
                     let rain_moved = noise_effects.advance(16);
-                    let camera_moved = scene.camera_animation_running();
-                    if camera_moved {
-                        vm.advance_animations(&mut scene, 16, 16, -1);
+                    vm.advance_timers(16);
+                    vm.consume_timer_events();
+                    let animation_moved = scene.animation_running();
+                    let mut completed = 0;
+                    if animation_moved {
+                        completed += vm.advance_animations(&mut scene, 16, 16, -1);
+                        completed += vm.advance_pna_animations(&mut scene, 16);
                         update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
                         vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                             .unwrap();
+                        vm.consume_pna_events();
                     }
                     idle_effect_ticks = idle_effect_ticks.wrapping_add(1);
-                    if (rain_moved || camera_moved)
-                        && (idle_effect_ticks.is_multiple_of(4)
-                            || (camera_moved && !scene.camera_animation_running()))
+                    if (animation_moved || (rain_moved && idle_effect_ticks.is_multiple_of(4)))
                         && !vm
                             .scene_shake()
                             .is_some_and(|s| s.uses_frame_effect() && s.active())
                     {
                         let render = || render_scene(&scene, &noise_effects, &host, wait.from);
-                        if !update(SceneUpdate::Motion {
+                        if !update(SceneUpdate::IdleMotion {
                             pc: wait.from,
+                            final_frame: completed != 0,
+                            logical_elapsed_ms: u64::from(idle_effect_ticks) * 16,
                             render: &render,
                         }) {
                             return false;
@@ -1792,7 +1809,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     {
                         let finished = vm.advance_scene_shake(16);
                         let shake = vm.scene_shake().unwrap();
-                        if finished || shake.elapsed().is_multiple_of(64) {
+                        if animation_moved || finished || shake.elapsed().is_multiple_of(64) {
                             let transform = shake.draw_frame(2, [1280, 720], || {
                                 next_shake_random(&mut shake_random_state)
                             });
@@ -1800,8 +1817,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                                 let frame = render_scene(&scene, &noise_effects, &host, wait.from);
                                 frame.shake(transform)
                             };
-                            if !update(SceneUpdate::Motion {
+                            if !update(SceneUpdate::IdleMotion {
                                 pc: wait.from,
+                                final_frame: finished || completed != 0,
+                                logical_elapsed_ms: u64::from(idle_effect_ticks) * 16,
                                 render: &render,
                             }) {
                                 return false;
@@ -1812,6 +1831,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 }
             }
         }
+        // Host idle frames must not exhaust the bounded script dispatch budget.
+        execution_passes += 1;
         if parallel_boundary {
             vm.observe_parallel_batch().unwrap();
             if parallel_ticks != 0 {
@@ -2075,9 +2096,15 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             let parallel_wait = can_continue
                 && (vm.parallel_active()
                     || shake.is_some()
-                    || (pacing_scene
-                        && (noise_effects.has_rain() || scene.camera_animation_running())));
-            if parallel_wait && !update(SceneUpdate::ParallelTextVisible { id: wait.id }) {
+                    || (pacing_scene && noise_effects.has_rain())
+                    || scene.animation_running()
+                    || vm.timers().iter().next().is_some());
+            if parallel_wait
+                && !update(SceneUpdate::ParallelTextVisible {
+                    id: wait.id,
+                    parallel: vm.parallel_active(),
+                })
+            {
                 return false;
             }
             let transform = shake.and_then(|s| {
@@ -2383,17 +2410,25 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     limits,
                 )
                 .unwrap();
-            vm.step_pna_playback(
-                &mut scene,
-                &mut host,
-                StringLimits {
-                    max_expansions: 128,
-                    max_units: 32768,
-                },
-                16,
-            )
-            .unwrap();
+            let outcome = vm
+                .step_pna_playback(
+                    &mut scene,
+                    &mut host,
+                    StringLimits {
+                        max_expansions: 128,
+                        max_units: 32768,
+                    },
+                    16,
+                )
+                .unwrap();
             executed.push(0x52);
+            if matches!(
+                outcome,
+                ScriptStepOutcome::Control(advhd_vm::StepOutcome::Advanced { .. })
+            ) {
+                // Native mode 0 starts the clock without a script wait.
+                continue;
+            }
             assert_eq!(
                 vm.step(|_| None).unwrap(),
                 ScriptStepOutcome::WaitingForPnaAnimation
@@ -2484,6 +2519,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 GraphicsHostState {
                     capture_object_present: true,
                     notification_enabled: true,
+                },
+                StringLimits {
+                    max_expansions: 128,
+                    max_units: 32768,
                 },
             )
             .unwrap();
@@ -3125,6 +3164,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             GraphicsHostState {
                 capture_object_present: true,
                 notification_enabled: true,
+            },
+            StringLimits {
+                max_expansions: 128,
+                max_units: 32768,
             },
             |name| {
                 if include_pna || name == call_name {

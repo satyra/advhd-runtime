@@ -1,4 +1,3 @@
-use advhd_script::native_graphics::GraphicsLoadParameters;
 use advhd_vm::*;
 fn wide(b: &[u8]) -> Result<Vec<u16>, &'static str> {
     Ok(b.iter().map(|&b| b as u16).collect())
@@ -23,7 +22,7 @@ impl GraphicsHost for Host {
     fn decode_layer_name(&mut self, b: &[u8]) -> Result<Vec<u16>, Self::Error> {
         wide(b)
     }
-    fn resolve(&mut self, _: GraphicsLoadParameters<'_>) -> Result<ResolvedGraphic, Self::Error> {
+    fn resolve(&mut self, _: &[u16], _: &[u16]) -> Result<ResolvedGraphic, Self::Error> {
         Err("unexpected resolve")
     }
     fn create_standard(
@@ -193,7 +192,7 @@ fn real_clock_completion_must_be_consumed_and_cannot_be_bypassed() {
         ScriptStepOutcome::WaitingForPnaAnimation
     );
     assert_eq!(
-        vm.step_with_graphics(&mut scene, &mut host, STATE, |_| None)
+        vm.step_with_graphics(&mut scene, &mut host, STATE, LIMITS, |_| None)
             .unwrap(),
         ScriptStepOutcome::WaitingForPnaAnimation
     );

@@ -135,6 +135,22 @@ impl<L, E> SceneState<L, E> {
     }
 }
 
+impl<P, E> SceneState<crate::StandardGraphic<P>, E> {
+    /// Animation clocks are independent of a pending text input wait.
+    pub fn animation_running(&self) -> bool {
+        self.camera_animation_running()
+            || self.layers.values().any(|layer| {
+                let graphic = &layer.payload;
+                graphic.animations.is_running()
+                    || (graphic.enabled
+                        && graphic
+                            .pna
+                            .as_ref()
+                            .is_some_and(crate::PnaAnimationBank::is_running))
+            })
+    }
+}
+
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     /// Execute with an explicitly supplied scene. Non-scene instructions retain
     /// the usual pending-window/capture and call-resolution behavior.

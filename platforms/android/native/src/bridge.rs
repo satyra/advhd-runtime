@@ -1,4 +1,5 @@
 use crate::choice_history::parse_replay_choices;
+use crate::frame_pacing::FramePacing;
 use jni::{
     objects::{JIntArray, JObject, JString},
     sys::{jboolean, jint, jintArray, jlong, jstring},
@@ -87,13 +88,22 @@ fn start(
         let replay_choices = RefCell::new(replay_choices);
         let deferred_advance = Cell::new(None);
         let parallel_text_id = Cell::new(None);
-        let render_credit = Cell::new(Duration::ZERO);
-        let send_motion = |pc, frame, started: Instant| {
+        let idle_text_id = Cell::new(None);
+        let pacing = FramePacing::default();
+        let send_motion = |pc, frame, started: Instant, logical_ms: Option<u64>| {
             let elapsed = started.elapsed();
-            render_credit.set(elapsed);
-            events
-                .send((format!("M\t{pc}\t{}", elapsed.as_micros()), Some(frame)))
-                .is_ok()
+            let timing = logical_ms
+                .map(|value| format!("\t{value}"))
+                .unwrap_or_default();
+            let sent = events
+                .send((
+                    format!("M\t{pc}\t{}{timing}", elapsed.as_micros()),
+                    Some(frame),
+                ))
+                .is_ok();
+            // Include time blocked by the UI queue, not just composition.
+            pacing.account_work(started.elapsed());
+            sent
         };
         let mut captured = None;
         let mut masked_transition = None;
@@ -111,24 +121,29 @@ fn start(
                     {
                         assert!(replay_choices.borrow().is_empty(), "unused saved choices");
                         replaying.set(false);
-                    }
-                    if !replaying.get()
-                        && !text.markup.x_spans.is_empty()
-                        && events
-                            .send((
-                                format!("S\tPC {} XS {:?}", wait.from, text.markup.x_spans),
-                                None,
-                            ))
-                            .is_err()
-                    {
-                        return false;
+                        pacing.reset();
                     }
                     let parallel_text = parallel_text_id.get() == Some(wait.id);
                     let body = String::from_utf16(&text.markup.text).expect("validated text");
+                    let spans = text
+                        .markup
+                        .x_spans
+                        .iter()
+                        .map(|span| {
+                            format!(
+                                "{}:{}:{}:{}",
+                                span.range.start,
+                                span.range.end,
+                                span.logical_font_height(),
+                                span.font_weight()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(";");
                     if events
                         .send((
                             format!(
-                                "T\t{}\t{}\t{}\t{script}\t{parallel_text}\t{body}",
+                                "T\t{}\t{}\t{}\t{script}\t{parallel_text}\t{spans}\t{body}",
                                 wait.id, wait.next_pc, can_continue
                             ),
                             (!replaying.get()).then(render),
@@ -141,10 +156,10 @@ fn start(
                         end_pc.set(wait.next_pc);
                         return false;
                     }
-                    if parallel_text {
+                    if idle_text_id.get() == Some(wait.id) {
                         return true;
                     }
-                    render_credit.set(Duration::ZERO);
+                    pacing.reset();
                     loop {
                         match input.recv() {
                             Ok(Input::Advance(id)) if foreground.get() && id == wait.id => {
@@ -170,7 +185,11 @@ fn start(
                             associated,
                         } => format!("P\t{slot}\t{value}\t{}", u8::from(associated)),
                     };
+                    let started = Instant::now();
                     let _ = events.send((event, None));
+                    if !replaying.get() {
+                        pacing.account_work(started.elapsed());
+                    }
                 },
                 |update| {
                     if replaying.get()
@@ -206,10 +225,25 @@ fn start(
                                 .send((format!("V\t{pc}\t{duration}\t{delay}"), Some(render())))
                                 .is_ok()
                         }
+                        advhd_probe::SceneUpdate::IdleMotion { final_frame, .. }
+                            if !pacing.present_idle(final_frame) =>
+                        {
+                            true
+                        }
                         advhd_probe::SceneUpdate::Motion { pc, render } => {
                             let started = Instant::now();
                             let frame = render();
-                            send_motion(pc, frame, started)
+                            send_motion(pc, frame, started, None)
+                        }
+                        advhd_probe::SceneUpdate::IdleMotion {
+                            pc,
+                            render,
+                            logical_elapsed_ms,
+                            ..
+                        } => {
+                            let started = Instant::now();
+                            let frame = render();
+                            send_motion(pc, frame, started, Some(logical_elapsed_ms))
                         }
                         advhd_probe::SceneUpdate::MaskedStart {
                             pc,
@@ -260,7 +294,7 @@ fn start(
                                     .expect("masked transition started");
                                 previous.compose_masked_transition(next, mask, *effect, progress)
                             };
-                            send_motion(pc, frame, started)
+                            send_motion(pc, frame, started, None)
                         }
                         advhd_probe::SceneUpdate::CapturedTransitionStart {
                             pc,
@@ -299,17 +333,29 @@ fn start(
                                     .expect("captured transition started");
                                 previous.compose_transition(next, *effect, progress)
                             };
-                            send_motion(pc, frame, started)
+                            send_motion(pc, frame, started, None)
                         }
-                        advhd_probe::SceneUpdate::ParallelTextVisible { id } => {
-                            parallel_text_id.set(Some(id));
+                        advhd_probe::SceneUpdate::ParallelTextVisible { id, parallel } => {
+                            idle_text_id.set(Some(id));
+                            parallel_text_id.set(parallel.then_some(id));
                             true
                         }
                         advhd_probe::SceneUpdate::PollParallelText { id, advance } => {
+                            if replaying.get() {
+                                *advance = true;
+                                idle_text_id.set(None);
+                                parallel_text_id.set(None);
+                                return true;
+                            }
                             loop {
                                 match input.try_recv() {
                                     Ok(Input::Advance(value)) => deferred_advance.set(Some(value)),
-                                    Ok(Input::Foreground(value)) => foreground.set(value),
+                                    Ok(Input::Foreground(value)) => {
+                                        foreground.set(value);
+                                        if !value {
+                                            pacing.reset();
+                                        }
+                                    }
                                     Ok(Input::Movie(_) | Input::Choice(..)) => {}
                                     Ok(Input::Cancel) | Err(TryRecvError::Disconnected) => {
                                         return false
@@ -317,8 +363,10 @@ fn start(
                                     Err(TryRecvError::Empty) => break,
                                 }
                             }
-                            *advance = deferred_advance.take() == Some(id);
+                            *advance = foreground.get() && deferred_advance.get() == Some(id);
                             if *advance {
+                                deferred_advance.set(None);
+                                idle_text_id.set(None);
                                 parallel_text_id.set(None);
                             }
                             true
@@ -355,6 +403,7 @@ fn start(
                             }
                             if restored {
                                 replaying.set(false);
+                                pacing.reset();
                             }
                             events
                                 .send((
@@ -381,6 +430,7 @@ fn start(
                                 && replay_choices.borrow().is_empty();
                             if restore_choice {
                                 replaying.set(false);
+                                pacing.reset();
                             } else if replaying.get() {
                                 let (saved_script, saved_pc, id) = replay_choices
                                     .borrow_mut()
@@ -467,13 +517,12 @@ fn start(
                                 } else {
                                     Duration::from_millis(u64::from(delta))
                                 };
-                            let credit = render_credit.get();
-                            render_credit.set(credit.saturating_sub(interval));
                             wait_scene_tick(
                                 &input,
                                 &foreground,
                                 &deferred_advance,
-                                interval.saturating_sub(credit),
+                                &pacing,
+                                pacing.tick_delay(interval),
                             )
                         }
                     }
@@ -507,6 +556,7 @@ fn wait_scene_tick(
     input: &Receiver<Input>,
     foreground: &Cell<bool>,
     deferred_advance: &Cell<Option<u64>>,
+    pacing: &FramePacing,
     mut remaining: Duration,
 ) -> bool {
     loop {
@@ -527,7 +577,12 @@ fn wait_scene_tick(
         };
         match message {
             Input::Cancel => return false,
-            Input::Foreground(value) => foreground.set(value),
+            Input::Foreground(value) => {
+                foreground.set(value);
+                if !value {
+                    pacing.reset();
+                }
+            }
             Input::Advance(id) => deferred_advance.set(Some(id)),
             Input::Movie(_) | Input::Choice(..) => {}
         }

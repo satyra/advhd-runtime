@@ -142,7 +142,7 @@ class MainActivity : Activity() {
     private fun gestureAssignments(): IntArray =
         intArrayOf(6, 0, 5, 2).mapIndexed { index, value -> settings.getInt("gesture_${index + 1}", value) }.toIntArray()
     private var textReveal: ValueAnimator? = null
-    private var revealingText = ""
+    private var revealingText: CharSequence = ""
     private var displayedWasSeen = false
     private var seenIdentity = ""
     private var seenPages = mutableSetOf<String>()
@@ -214,21 +214,40 @@ class MainActivity : Activity() {
         return true
     }
 
-    private fun showDialogueText(text: String, immediate: Boolean) {
+    private inner class NativeTextStyle(private val logicalHeight: Int, private val weight: Int) : android.text.style.MetricAffectingSpan() {
+        private fun apply(paint: android.text.TextPaint) {
+            paint.textSize = logicalHeight * messageScale
+            paint.typeface = android.graphics.Typeface.create(paint.typeface,
+                if (weight == 700) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+        }
+        override fun updateDrawState(paint: android.text.TextPaint) = apply(paint)
+        override fun updateMeasureState(paint: android.text.TextPaint) = apply(paint)
+    }
+
+    private fun styleDialogueText(text: String, definitions: String): CharSequence {
+        val styled = android.text.SpannableString(text)
+        if (definitions.isNotEmpty()) for (definition in definitions.split(';')) {
+            val fields = definition.split(':').map(String::toInt)
+            styled.setSpan(NativeTextStyle(fields[2], fields[3]), fields[0], fields[1], android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        return styled
+    }
+
+    private fun showDialogueText(text: CharSequence, immediate: Boolean) {
         finishTextReveal()
         val delay = nativeGlyphDelay(settings.getInt("message_speed", 95))
-        val count = text.codePointCount(0, text.length)
+        val count = Character.codePointCount(text, 0, text.length)
         if (immediate || delay == 0 || count <= 1 || playback == Playback.SkipAll || playback == Playback.ReadOnly) {
             subtitle.text = text
             return
         }
         revealingText = text
-        subtitle.text = text.substring(0, text.offsetByCodePoints(0, 1))
+        subtitle.text = text.subSequence(0, Character.offsetByCodePoints(text, 0, 1))
         val animation = ValueAnimator.ofInt(1, count).apply {
             duration = (count - 1).toLong() * delay
             interpolator = LinearInterpolator()
             addUpdateListener {
-                subtitle.text = text.substring(0, text.offsetByCodePoints(0, it.animatedValue as Int))
+                subtitle.text = text.subSequence(0, Character.offsetByCodePoints(text, 0, it.animatedValue as Int))
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(ended: Animator) {
@@ -835,7 +854,7 @@ class MainActivity : Activity() {
         if (dataActionsDisabled || parallelTextDisplayed) return
         val pc = currentPc ?: return
         val name = speaker.text.toString()
-        val text = if (textReveal != null) revealingText else subtitle.text.toString()
+        val text = (if (textReveal != null) revealingText else subtitle.text).toString()
         val preview = if (name.isEmpty()) text else "$name　$text"
         writeCheckpoint(slot, pc, currentScript, preview, automatic = false)
     }
@@ -1347,7 +1366,6 @@ class MainActivity : Activity() {
                             }
                         }
                         "F" -> stopAudio(event)
-                        "S" -> android.util.Log.i("AdvHDText", "Native span preserved, presentation pending: " + event.substringAfter('\t'))
                         "H" -> dialogueHistory.add(event.substringAfter('\t'))
                         "I" -> {
                             dialogueHistory.clear()
@@ -1383,9 +1401,10 @@ class MainActivity : Activity() {
                             val started = android.os.SystemClock.elapsedRealtimeNanos()
                             val pixels = applyNativeFrame()
                             android.util.Log.d("AdvHDFrame", "motion pc=$pc pixels=$pixels")
-                            if (fields.size == 3) {
+                            if (fields.size >= 3) {
                                 val applyUs = (android.os.SystemClock.elapsedRealtimeNanos() - started) / 1000
-                                android.util.Log.d("AdvHDPerf", "pc=$pc render_us=${fields[2]} apply_us=$applyUs")
+                                val logicalTime = if (fields.size == 4) " logical_ms=${fields[3]}" else ""
+                                android.util.Log.d("AdvHDPerf", "pc=$pc render_us=${fields[2]} apply_us=$applyUs$logicalTime")
                             }
                             val label = "演出 · PC $pc"
                             if (waitId == null && status.text != label) status.text = label
@@ -1407,9 +1426,9 @@ class MainActivity : Activity() {
                             status.text = "演出 · PC ${fields[1]}"
                         }
                         "T" -> {
-                            val fields = event.split('\t', limit = 7)
+                            val fields = event.split('\t', limit = 8)
                             val pc = fields[2].toInt()
-                            dialogueHistory.add(if (currentSpeaker.isEmpty()) fields[6] else "$currentSpeaker\n${fields[6]}")
+                            dialogueHistory.add(if (currentSpeaker.isEmpty()) fields[7] else "$currentSpeaker\n${fields[7]}")
                             val script = fields[4]
                             val target = restorePc
                             if (target != null && (restoreMarker != 0 || pc != target || script != restoreScript)) {
@@ -1430,7 +1449,7 @@ class MainActivity : Activity() {
                             clearCrossfade()
                             val pixelHash = applyNativeFrame()
                             android.util.Log.d("AdvHDFrame", "pc=$pc pixels=$pixelHash script=$script")
-                            showDialogueText(fields[6], target != null)
+                            showDialogueText(styleDialogueText(fields[7], fields[6]), target != null)
                             subtitle.visibility = if (dialogueHidden) android.view.View.INVISIBLE else android.view.View.VISIBLE
                             showMessageBackground(!dialogueHidden)
                             speaker.visibility = if (dialogueHidden || speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE

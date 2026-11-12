@@ -947,7 +947,7 @@ impl Frame {
         effects: &[advhd_vm::LayerEffect],
         mask: Mask<'_>,
     ) {
-        self.draw_layer((size, rgba), transform, paint, effects, mask, None);
+        self.draw_layer::<true>((size, rgba), transform, paint, effects, mask, None);
     }
 
     pub(crate) fn standard_cached(
@@ -959,7 +959,7 @@ impl Frame {
         mask: Mask<'_>,
         cache: &mut LayerFilterCache,
     ) {
-        self.draw_layer(
+        self.draw_layer::<true>(
             ([image.width(), image.height()], image.rgba()),
             transform,
             paint,
@@ -969,7 +969,7 @@ impl Frame {
         );
     }
 
-    fn draw_layer(
+    fn draw_layer<const CLIP_BOUNDS: bool>(
         &mut self,
         (size, rgba): ([u32; 2], &[u8]),
         transform: LayerTransform,
@@ -992,7 +992,12 @@ impl Frame {
         assert!(w > 0 && h > 0);
         assert_eq!(rgba.len() as u64, u64::from(w) * u64::from(h) * 4);
         assert!(position.iter().all(|v| v.is_finite()));
-        assert!(scale.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(scale.iter().all(|v| v.is_finite()));
+        // Native 48B560 passes signed scale to D3DXMatrixScaling with CULL_NONE.
+        // A zero axis has no area; negative axes mirror the sampled image.
+        if scale.contains(&0.0) {
+            return;
+        }
         assert!(color.iter().all(|value| value.is_finite()));
         let left = position[0] + w as f32 * 0.5 * (1.0 - scale[0]);
         let top = position[1] + h as f32 * 0.5 * (1.0 - scale[1]);
@@ -1000,6 +1005,48 @@ impl Frame {
         assert!(z_degrees.is_finite());
         // Native 48B647 multiplies degrees by this f32 radians coefficient.
         let (sin, cos) = (z_degrees * f32::from_bits(0x3c8efa35)).sin_cos();
+        let corners = [
+            [0.0, 0.0],
+            [w as f32, 0.0],
+            [0.0, h as f32],
+            [w as f32, h as f32],
+        ]
+        .map(|[sx, sy]| {
+            let [dx, dy] = [sx - centre[0], sy - centre[1]];
+            [
+                position[0] + centre[0] + scale[0] * (cos * dx + sin * dy),
+                position[1] + centre[1] + scale[1] * (-sin * dx + cos * dy),
+            ]
+        });
+        let x0 = corners
+            .iter()
+            .map(|p| p[0])
+            .fold(f32::INFINITY, f32::min)
+            .floor()
+            .clamp(0.0, self.width as f32) as u32;
+        let x1 = corners
+            .iter()
+            .map(|p| p[0])
+            .fold(f32::NEG_INFINITY, f32::max)
+            .ceil()
+            .clamp(0.0, self.width as f32) as u32;
+        let y0 = corners
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::INFINITY, f32::min)
+            .floor()
+            .clamp(0.0, self.height as f32) as u32;
+        let y1 = corners
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max)
+            .ceil()
+            .clamp(0.0, self.height as f32) as u32;
+        let (x0, x1, y0, y1) = if CLIP_BOUNDS {
+            (x0, x1, y0, y1)
+        } else {
+            (0, self.width, 0, self.height)
+        };
         let postprocess = effects
             .iter()
             .any(|effect| *effect != advhd_vm::LayerEffect::Monochrome);
@@ -1050,7 +1097,7 @@ impl Frame {
             Vec::new()
         };
         let unrotated_x: Vec<_> = if z_degrees == 0.0 {
-            (0..self.width)
+            (x0..x1)
                 .map(|x| ((x as f32 + 0.5 - left) / scale[0]).floor())
                 .collect()
         } else {
@@ -1061,14 +1108,14 @@ impl Frame {
                 std::array::from_fn::<_, 256, _>(|value| (value as f32 * gain).round() as u8)
             })
         });
-        for y in 0..self.height {
+        for y in y0..y1 {
             let unrotated_y = ((y as f32 + 0.5 - top) / scale[1]).floor();
             if z_degrees == 0.0 && !(0.0..h as f32).contains(&unrotated_y) {
                 continue;
             }
-            for x in 0..self.width {
+            for x in x0..x1 {
                 let (sx, sy) = if z_degrees == 0.0 {
-                    (unrotated_x[x as usize], unrotated_y)
+                    (unrotated_x[(x - x0) as usize], unrotated_y)
                 } else {
                     let dx = (x as f32 + 0.5 - position[0] - centre[0]) / scale[0];
                     let dy = (y as f32 + 0.5 - position[1] - centre[1]) / scale[1];
@@ -1329,6 +1376,81 @@ fn sample_mask_red(mask: &advhd_image::DecodedImage, u: f32, v: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_quad_bounds_match_full_canvas_inverse_sampling() {
+        let png = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 244, 34, 127, 138, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 96, 96,
+            248, 255, 255, 255, 127, 6, 6, 0, 17, 247, 3, 253, 191, 193, 40, 184, 0, 0, 0, 0, 73,
+            69, 78, 68, 174, 66, 96, 130,
+        ];
+        let mask = advhd_image::decode_png_rgba8(&png, Default::default()).unwrap();
+        let pixels: Vec<u8> = (0..48).map(|v| (v * 73) as u8).collect();
+        for position in [[0., 0.], [-3.5, 2.5], [6.5, -2.5], [0.5, 0.5]] {
+            for scale in [
+                [1., 1.],
+                [-1., 1.],
+                [1., -1.],
+                [-1.7, -0.3],
+                [0., 1.],
+                [1., 0.],
+            ] {
+                for z_degrees in [0., 15., 45., 90., 135., 180., 270.] {
+                    for effects in [
+                        vec![],
+                        vec![advhd_vm::LayerEffect::Monochrome],
+                        vec![
+                            advhd_vm::LayerEffect::BlurHorizontal,
+                            advhd_vm::LayerEffect::BlurVertical,
+                        ],
+                    ] {
+                        for mask in [None, Some((&mask, [0.3, -0.6]))] {
+                            let transform = LayerTransform {
+                                position,
+                                scale,
+                                z_degrees,
+                            };
+                            let paint = LayerPaint {
+                                color: [0.7, 0.8, 0.9, 0.6],
+                                additive: false,
+                                source_rect: None,
+                            };
+                            let mut clipped = Frame::black(8, 7);
+                            let mut reference = clipped.clone();
+                            clipped.draw_layer::<true>(
+                                ([4, 3], &pixels),
+                                transform,
+                                paint,
+                                &effects,
+                                mask,
+                                None,
+                            );
+                            reference.draw_layer::<false>(
+                                ([4, 3], &pixels),
+                                transform,
+                                paint,
+                                &effects,
+                                mask,
+                                None,
+                            );
+                            assert_eq!(
+                                clipped.argb, reference.argb,
+                                "position={position:?} scale={scale:?} roll={z_degrees}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let pixels = [255, 0, 0, 255, 0, 255, 0, 255];
+        let mut mirrored = Frame::black(2, 1);
+        mirrored.standard([2, 1], &pixels, [0.; 2], [-1., 1.], [1.; 4], &[]);
+        assert_eq!(mirrored.argb, [0xff00ff00u32 as i32, 0xffff0000u32 as i32]);
+        let mut flat = Frame::black(2, 1);
+        flat.standard([2, 1], &pixels, [0.; 2], [0., 1.], [1.; 4], &[]);
+        assert_eq!(flat.argb, [0xff000000u32 as i32; 2]);
+    }
 
     #[test]
     fn cropped_child_follows_parent_camera_pivot() {

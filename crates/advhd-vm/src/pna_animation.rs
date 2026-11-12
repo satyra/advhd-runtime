@@ -204,6 +204,14 @@ impl PnaTrack {
     }
 }
 impl PnaAnimationBank {
+    pub fn is_running(&self) -> bool {
+        self.tracks.values().any(|track| {
+            track
+                .playback
+                .as_ref()
+                .is_some_and(|play| play.clock.phase() != crate::TransitionClockPhase::Finished)
+        })
+    }
     pub fn check_play(&self, name: &[u16]) -> Result<&[i16], PnaPlayError> {
         let track = self
             .tracks
