@@ -102,6 +102,42 @@ impl<L, E> SceneState<L, E> {
         }
     }
 
+    /// Shared verified 4984A0 selection and following 520F50 event phase.
+    /// This does not add opcode 37's separate associated-object traversal.
+    pub(crate) fn clear_primary_layers_and_events(
+        &mut self,
+        selector: &[u16],
+        pc: usize,
+    ) -> Result<(), SessionError> {
+        if selector == [42] {
+            self.clear_all_layers();
+            return Ok(());
+        }
+        if selector
+            .iter()
+            .any(|&unit| unit > 127 || b".\\^$*+?()[]{}|".contains(&(unit as u8)))
+            || self
+                .layers
+                .values()
+                .any(|layer| !layer.associated_name.is_empty())
+        {
+            return Err(SessionError::UnsupportedLayerSelector { pc });
+        }
+        let names: Vec<_> = self
+            .layers
+            .keys()
+            .filter(|name| {
+                selector.is_empty() || name.windows(selector.len()).any(|part| part == selector)
+            })
+            .cloned()
+            .collect();
+        for name in names {
+            self.remove_layer(&name);
+        }
+        self.cancel_layer_events(selector);
+        Ok(())
+    }
+
     /// One scan of remaining objects, mirroring 0x498180. This is deliberately
     /// not recursive. Returned names are for the caller's subsequent event pass.
     pub fn remove_associated_layers(&mut self, selector: &[u16]) -> Vec<Vec<u16>> {
@@ -161,6 +197,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         scene: &mut SceneState<L, E>,
         resolve: impl FnMut(&[u8]) -> Option<&'program crate::NativeProgram<'bytes>>,
     ) -> Result<ScriptStepOutcome, SessionError> {
+        self.validate_callback_instruction()?;
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
@@ -198,35 +235,12 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             return self.step(resolve);
         }
         let next = instruction.next_pc;
-        if instruction.operands == b"*\0" {
-            scene.clear_all_layers();
-        } else {
-            let pattern = &instruction.operands[..instruction.operands.len() - 1];
-            // The original 4984A0 uses the same 44B300 regex search as 3F.
-            // Only ASCII literal patterns and scenes without associated
-            // objects are supported here. Association traversal is separate
-            // native work and must not be silently replaced by recursion.
-            if pattern
-                .iter()
-                .any(|b| !b.is_ascii() || b".\\^$*+?()[]{}|".contains(b))
-                || scene.layers.values().any(|l| !l.associated_name.is_empty())
-            {
-                return Err(SessionError::UnsupportedLayerSelector { pc });
-            }
-            let selector: Vec<u16> = pattern.iter().map(|&b| u16::from(b)).collect();
-            let names: Vec<_> = scene
-                .layers
-                .keys()
-                .filter(|name| {
-                    selector.is_empty() || name.windows(selector.len()).any(|s| s == selector)
-                })
-                .cloned()
-                .collect();
-            for name in names {
-                scene.remove_layer(&name);
-            }
-            scene.cancel_layer_events(&selector);
-        }
+        let selector: Vec<u16> = instruction.operands[..instruction.operands.len() - 1]
+            .iter()
+            .map(|&unit| u16::from(unit))
+            .collect();
+        scene.clear_primary_layers_and_events(&selector, pc)?;
+        self.cancel_layer_registrations(&selector);
         self.control.pc = next;
         Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
             from: pc,

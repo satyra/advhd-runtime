@@ -99,6 +99,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         mut decode: impl FnMut(&[u8]) -> Result<Vec<u16>, E>,
         limits: StringLimits,
     ) -> Result<ScriptStepOutcome, PnaStepError<E>> {
+        self.validate_callback_instruction()
+            .map_err(PnaStepError::Session)?;
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()

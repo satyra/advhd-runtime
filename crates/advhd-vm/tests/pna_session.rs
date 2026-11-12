@@ -326,3 +326,347 @@ fn previous_track_completion_does_not_release_another_track_wait() {
     vm.step_with_scene(&mut scene, |_| None).unwrap();
     assert!(scene.layer_order().is_empty());
 }
+
+fn callback_playback(layer: u8, mode: u8, target: &[u8]) -> Vec<u8> {
+    let mut bytes = playback(layer, mode, 0.24);
+    bytes.pop();
+    bytes.extend(target);
+    bytes.push(0);
+    bytes
+}
+
+#[test]
+fn nonempty_callbacks_register_asynchronously_for_all_four_modes() {
+    for mode in 0..=3 {
+        let bytes = callback_playback(b'a', mode, b"AUTOREMOVE");
+        let program = NativeProgram::decode(&bytes, 10).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+        let mut scene = scene(true);
+        let mut host = Host::default();
+        assert_eq!(
+            vm.step_pna_playback(&mut scene, &mut host, LIMITS, 16)
+                .unwrap(),
+            ScriptStepOutcome::Control(StepOutcome::Advanced {
+                from: 0,
+                to: bytes.len(),
+                opcode: 0x52
+            })
+        );
+        assert!(!vm.dispatch_pna_input_event(0));
+        assert!(vm.pending_pna_callback().is_none());
+        assert_eq!(vm.advance_pna_animations(&mut scene, 16), 0);
+        assert_eq!(vm.advance_pna_animations(&mut scene, 224), 1);
+        assert_eq!(vm.consume_pna_events(), 1);
+        let expected = wide(b"AUTOREMOVE").unwrap();
+        assert_eq!(
+            vm.pending_pna_callback(),
+            Some((expected.as_slice(), &[97][..], &[98][..]))
+        );
+        // Event consumption never executes or drops a ready callback.
+        assert_eq!(vm.consume_pna_events(), 0);
+        assert!(scene.layer(&[97]).is_some());
+        assert_eq!(vm.pending_pna_callback().unwrap().0, expected);
+        assert!(vm.dispatch_ready_pna_autoremove(&mut scene).unwrap());
+        assert!(scene.layer(&[97]).is_none());
+        assert!(!vm.has_pna_callbacks());
+        assert!(!vm.dispatch_ready_pna_autoremove(&mut scene).unwrap());
+    }
+}
+
+#[test]
+fn callback_target_uses_resource_expansion_before_registration() {
+    let mut bytes = b"\x6e@target\0callback\0".to_vec();
+    bytes.extend(callback_playback(b'a', 3, b"@target"));
+    let program = NativeProgram::decode(&bytes, 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+    vm.step_named_string(wide, LIMITS).unwrap();
+    let mut scene = scene(true);
+    vm.step_pna_playback(&mut scene, &mut Host::default(), LIMITS, 16)
+        .unwrap();
+    vm.advance_pna_animations(&mut scene, 16);
+    vm.advance_pna_animations(&mut scene, 224);
+    vm.consume_pna_events();
+    assert_eq!(
+        vm.pending_pna_callback().unwrap().0,
+        wide(b"CALLBACK").unwrap()
+    );
+}
+
+#[derive(Clone)]
+struct CallbackSnapshot<'p, 'b> {
+    _vm: NativeScriptVm<'p, 'b>,
+    _text: TextSubmission,
+}
+#[derive(Default)]
+struct CallbackTextHost {
+    finishes: usize,
+}
+impl TextAdvanceHost for CallbackTextHost {
+    type Error = ();
+    fn finish_unvoiced_page(&mut self) -> Result<(), ()> {
+        self.finishes += 1;
+        Ok(())
+    }
+}
+impl<'p, 'b: 'p> TextHost<'p, 'b> for CallbackTextHost {
+    type Error = ();
+    type Checkpoint = Option<std::rc::Rc<CallbackSnapshot<'p, 'b>>>;
+    fn decode_text(&self, bytes: &[u8]) -> Result<Vec<u16>, ()> {
+        Ok(bytes.iter().map(|b| u16::from(*b)).collect())
+    }
+    fn use_name_window(&self) -> bool {
+        false
+    }
+    fn prepare_unvoiced_text(
+        &self,
+        submission: &TextSubmission,
+    ) -> Result<TextHistoryContext<Self::Checkpoint>, ()> {
+        let _ = submission;
+        Ok(TextHistoryContext {
+            mode: 0,
+            source_checkpoint: None,
+            metadata_index: 0,
+        })
+    }
+    fn submit_and_capture(
+        &mut self,
+        vm: &NativeScriptVm<'p, 'b>,
+        text: &TextState<Self::Checkpoint>,
+    ) -> Result<Self::Checkpoint, ()> {
+        Ok(Some(std::rc::Rc::new(CallbackSnapshot {
+            _vm: vm.clone(),
+            _text: text.current.clone().unwrap(),
+        })))
+    }
+    fn complete_empty_page(&mut self, _: bool) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+fn callback_text(text: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0x14, 0, 0, 0, 0, 0];
+    bytes.extend(text);
+    bytes.extend([0, 0]);
+    bytes
+}
+
+#[test]
+fn callback_return_continues_caller_in_same_batch_without_consuming_old_text_wait() {
+    let mut bytes = callback_playback(b'a', 0, b"CB");
+    bytes.extend(callback_text(b"Original%K%P"));
+    let caller_marker = bytes.len();
+    bytes.extend(b"\x0b\x00\x00\x01");
+    let root = NativeProgram::decode(&bytes, 10).unwrap();
+    let callback = NativeProgram::decode(b"\x04INNER\0\x05", 4).unwrap();
+    let inner = NativeProgram::decode(b"\x0b\x01\x00\x01\x05", 4).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&root, vec![false; 2], 0).unwrap(), 3);
+    let mut scene = scene(true);
+    let mut graphics = Host::default();
+    let mut host = CallbackTextHost::default();
+    let mut text = TextState::default();
+    text.read_lines.insert(vec![83], ReadLines::new(1));
+    vm.step_pna_playback(&mut scene, &mut graphics, LIMITS, 16)
+        .unwrap();
+    vm.step_text(&mut text, &mut host, &[83]).unwrap();
+    let old = vm.pending_text().unwrap();
+    vm.advance_pna_animations(&mut scene, 16);
+    vm.advance_pna_animations(&mut scene, 224);
+    vm.consume_pna_events();
+    assert_eq!(
+        vm.dispatch_ready_pna_callback(|_| Some(&callback)).unwrap(),
+        PnaCallbackDispatch::Called {
+            from: caller_marker,
+            return_pc: caller_marker
+        }
+    );
+    assert!(vm.pending_text().is_none());
+    assert!(vm.callback_active_context());
+    vm.step(|name| (name == b"INNER").then_some(&inner))
+        .unwrap();
+    vm.step(|_| None).unwrap();
+    vm.step(|_| None).unwrap();
+    vm.step(|_| None).unwrap();
+    assert_eq!(vm.control().pc(), caller_marker);
+    assert!(vm.callback_batch_active());
+    vm.step(|_| None).unwrap();
+    assert_eq!(vm.control().flags(), [true, true]);
+    vm.finish_callback_batch();
+    assert!(!vm.callback_active_context());
+    assert_eq!(vm.pending_text(), Some(old));
+    assert_eq!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::WaitingForText(old)
+    );
+    assert_eq!(
+        text.current.as_ref().unwrap().markup.text,
+        wide(b"Original").unwrap()
+    );
+    assert_eq!(
+        vm.advance_text(old, &mut host).unwrap(),
+        TextAdvance::Resumed { pc: bytes.len() }
+    );
+}
+
+#[test]
+fn callback_text_adds_wait_and_two_distinct_inputs_consume_oldest_first() {
+    let mut bytes = callback_playback(b'a', 0, b"CB");
+    bytes.extend(callback_text(b"Original%K%P"));
+    bytes.extend(b"\x0b\x00\x00\x01");
+    let root = NativeProgram::decode(&bytes, 10).unwrap();
+    let mut child_bytes = callback_text(b"Callback%K%P");
+    child_bytes.push(5);
+    let child = NativeProgram::decode(&child_bytes, 4).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&root, vec![false], 0).unwrap(), 3);
+    let mut scene = scene(true);
+    let mut graphics = Host::default();
+    let mut host = CallbackTextHost::default();
+    let mut text = TextState::default();
+    text.read_lines.insert(vec![83], ReadLines::new(1));
+    text.read_lines.insert(vec![67], ReadLines::new(1));
+    vm.step_pna_playback(&mut scene, &mut graphics, LIMITS, 16)
+        .unwrap();
+    vm.step_text(&mut text, &mut host, &[83]).unwrap();
+    let old = vm.pending_text().unwrap();
+    vm.advance_pna_animations(&mut scene, 16);
+    vm.advance_pna_animations(&mut scene, 224);
+    vm.consume_pna_events();
+    assert_eq!(
+        vm.dispatch_ready_pna_callback(|_| None),
+        Err(SessionError::MissingTarget { pc: old.next_pc })
+    );
+    assert!(vm.pending_pna_callback().is_some());
+    assert_eq!(vm.depth(), 0);
+    assert_eq!(vm.pending_text(), Some(old));
+    vm.dispatch_ready_pna_callback(|_| Some(&child)).unwrap();
+    assert_eq!(
+        vm.active_instruction().unwrap().unwrap().operands,
+        &child_bytes[1..child_bytes.len() - 1]
+    );
+    vm.step_text(&mut text, &mut host, &[67]).unwrap();
+    let displayed = vm.pending_text().unwrap();
+    assert!(!vm.callback_batch_active());
+    assert!(vm.has_nested_text_waits());
+    assert_eq!(
+        vm.advance_text(old, &mut host).unwrap(),
+        TextAdvance::Ignored
+    );
+    let mut saved = vm.clone();
+    let TextAdvance::StillWaiting { wait: rearmed } =
+        vm.advance_text(displayed, &mut host).unwrap()
+    else {
+        panic!("first input must consume the old registration")
+    };
+    assert_ne!(rearmed.id, displayed.id);
+    assert!(!vm.has_nested_text_waits());
+    assert_eq!(host.finishes, 1);
+    assert_eq!(
+        vm.advance_text(displayed, &mut host).unwrap(),
+        TextAdvance::Ignored
+    );
+    assert_eq!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::WaitingForText(rearmed)
+    );
+    assert!(matches!(
+        saved.advance_text(displayed, &mut host).unwrap(),
+        TextAdvance::StillWaiting { .. }
+    ));
+    assert_eq!(vm.pending_text(), Some(rearmed));
+    assert_eq!(
+        text.current.as_ref().unwrap().markup.text,
+        wide(b"Callback").unwrap()
+    );
+    assert_eq!(
+        vm.advance_text(rearmed, &mut host).unwrap(),
+        TextAdvance::Resumed {
+            pc: child_bytes.len() - 1
+        }
+    );
+    vm.step(|_| None).unwrap();
+    assert!(!vm.callback_active_context());
+    vm.step(|_| None).unwrap();
+    assert_eq!(vm.control().flags(), [true]);
+    assert!(vm.pending_text().is_none());
+}
+
+#[test]
+fn callback_first_batch_rejects_unverified_timer_before_host_or_vm_changes() {
+    let bytes = callback_playback(b'a', 0, b"CB");
+    let root = NativeProgram::decode(&bytes, 4).unwrap();
+    let mut callback_bytes = b"\x11t\0\0".to_vec();
+    callback_bytes.extend(0.1f32.to_le_bytes());
+    let callback = NativeProgram::decode(&callback_bytes, 4).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&root, vec![], 0).unwrap(), 2);
+    let mut scene = scene(true);
+    vm.step_pna_playback(&mut scene, &mut Host::default(), LIMITS, 16)
+        .unwrap();
+    vm.advance_pna_animations(&mut scene, 16);
+    vm.advance_pna_animations(&mut scene, 224);
+    vm.consume_pna_events();
+    vm.dispatch_ready_pna_callback(|_| Some(&callback)).unwrap();
+    assert!(matches!(
+        vm.step_timer(
+            |_| -> Result<Vec<u16>, ()> { panic!("no host effects") },
+            TimerSettings {
+                speed: 0,
+                fast: false
+            }
+        ),
+        Err(TimerError::Session(
+            SessionError::UnsupportedCallbackInstruction {
+                pc: 0,
+                opcode: 0x11
+            }
+        ))
+    ));
+    assert_eq!(vm.control().pc(), 0);
+    assert!(vm.timers().iter().next().is_none());
+    assert!(vm.callback_batch_active());
+}
+
+#[test]
+fn resolved_empty_callback_uses_blocking_mode_and_rejects_empty_mode_three_before_preparation() {
+    for mode in [2, 3] {
+        let mut bytes = b"\x6e@target\0\0".to_vec();
+        let from = bytes.len();
+        bytes.extend(callback_playback(b'a', mode, b"@target"));
+        let program = NativeProgram::decode(&bytes, 10).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+        vm.step_named_string(wide, LIMITS).unwrap();
+        let mut scene = scene(true);
+        let mut host = Host::default();
+        let result = vm.step_pna_playback(&mut scene, &mut host, LIMITS, 16);
+        if mode == 2 {
+            assert_eq!(
+                result.unwrap(),
+                ScriptStepOutcome::AnimationDispatched {
+                    from,
+                    to: bytes.len(),
+                    batch_end: true,
+                }
+            );
+            assert_eq!(host.prepares, 1);
+            assert_eq!(
+                vm.step(|_| None).unwrap(),
+                ScriptStepOutcome::WaitingForPnaAnimation
+            );
+            assert!(vm.dispatch_pna_input_event(0));
+        } else {
+            assert!(matches!(
+                result,
+                Err(PnaPlaybackError::Play(PnaPlayError::UnsupportedParameters))
+            ));
+            assert_eq!(host.prepares, 0);
+            assert_eq!(vm.control().pc(), from);
+            assert!(!scene
+                .layer(&[97])
+                .unwrap()
+                .payload
+                .pna
+                .as_ref()
+                .unwrap()
+                .is_running());
+        }
+        assert!(!vm.has_pna_callbacks());
+    }
+}

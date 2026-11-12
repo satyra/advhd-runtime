@@ -21,6 +21,18 @@ pub(crate) struct AnimationSession {
     events: VecDeque<AnimationKey>,
 }
 
+impl AnimationSession {
+    pub(crate) fn cancel_layer_registrations(&mut self, selector: &[u16]) {
+        if let Some(waits) = &mut self.waiting {
+            waits.retain(|wait| wait.layer != selector);
+            if waits.is_empty() {
+                self.waiting = None;
+            }
+        }
+        self.same_batch_waits.retain(|wait| wait.layer != selector);
+    }
+}
+
 #[derive(Debug)]
 pub enum AnimationError<E> {
     Session(SessionError),
@@ -48,6 +60,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         scene: &mut SceneState<StandardGraphic<P>, S>,
         mut resolve_name: impl FnMut(&[u8]) -> Result<Vec<u16>, E>,
     ) -> Result<ScriptStepOutcome, AnimationError<E>> {
+        self.validate_callback_instruction()
+            .map_err(AnimationError::Session)?;
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
@@ -184,6 +198,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         mut resolve_name: impl FnMut(&[u8]) -> Result<Vec<u16>, E>,
         mut prepare_wait: impl FnMut() -> Result<(), E>,
     ) -> Result<ScriptStepOutcome, AnimationError<E>> {
+        self.validate_callback_instruction()
+            .map_err(AnimationError::Session)?;
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
@@ -473,5 +489,25 @@ mod tests {
                 0
             );
         }
+    }
+    #[test]
+    fn layer_cancellation_removes_registrations_but_keeps_completion_notifications() {
+        let key = |layer| AnimationKey {
+            layer: vec![layer],
+            animation: vec![1],
+            context: -1,
+        };
+        let mut session = AnimationSession {
+            waiting: Some(vec![key(97), key(99)]),
+            same_batch_waits: vec![key(97), key(99)],
+            events: VecDeque::from([key(97)]),
+        };
+        session.cancel_layer_registrations(&[97]);
+        assert_eq!(session.waiting, Some(vec![key(99)]));
+        assert_eq!(session.same_batch_waits, vec![key(99)]);
+        assert_eq!(session.events, VecDeque::from([key(97)]));
+        session.cancel_layer_registrations(&[99]);
+        assert!(session.waiting.is_none());
+        assert!(session.same_batch_waits.is_empty());
     }
 }

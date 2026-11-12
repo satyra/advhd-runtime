@@ -31,6 +31,9 @@ impl ShortcutState {
 #[derive(Clone)]
 pub struct NativeScriptVm<'program, 'bytes> {
     pub(crate) pending_text: Option<crate::TextWait>,
+    pub(crate) callback_text_waits: std::collections::VecDeque<crate::TextWait>,
+    pub(crate) callback_batch: bool,
+    pub(crate) callback_frames: Vec<usize>,
     pub(crate) next_text_id: u64,
     pub(crate) speaker_name: Vec<u16>,
     pub(crate) face_name: String,
@@ -43,7 +46,7 @@ pub struct NativeScriptVm<'program, 'bytes> {
     pub(crate) control: NativeControlVm<'program, 'bytes>,
     pub(crate) read_choices: std::collections::BTreeMap<String, std::collections::BTreeSet<u16>>,
     pub(crate) frames: Vec<(&'program NativeProgram<'bytes>, usize)>,
-    max_depth: usize,
+    pub(crate) max_depth: usize,
     shortcuts: ShortcutState,
     pub(crate) parallel: Option<crate::parallel::ParallelExecution<'program, 'bytes>>,
     pub(crate) pending_window: Option<PendingWindow>,
@@ -56,6 +59,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     pub fn new(control: NativeControlVm<'program, 'bytes>, max_depth: usize) -> Self {
         Self {
             pending_text: None,
+            callback_text_waits: Default::default(),
+            callback_batch: false,
+            callback_frames: Vec::new(),
             next_text_id: 0,
             speaker_name: Vec::new(),
             face_name: String::new(),
@@ -110,6 +116,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         if let Some(wait) = self.pending_text {
             return Ok(ScriptStepOutcome::WaitingForText(wait));
         }
+        self.validate_callback_instruction()?;
         if self.pna_session.waiting.is_some() {
             return Ok(ScriptStepOutcome::WaitingForPnaAnimation);
         }
@@ -241,6 +248,13 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 self.control.program = program;
                 self.control.pc = return_pc;
                 self.frames.pop();
+                if self
+                    .callback_frames
+                    .last()
+                    .is_some_and(|depth| *depth == self.frames.len() + 1)
+                {
+                    self.callback_frames.pop();
+                }
                 Ok(ScriptStepOutcome::Returned {
                     from: pc,
                     to: return_pc,
@@ -335,6 +349,9 @@ pub enum SessionError {
     MissingTarget { pc: usize },
     DepthLimit { pc: usize, limit: usize },
     EmptyStack { pc: usize },
+    UnsupportedCallbackContext { pc: usize },
+    UnsupportedCallbackAutoRemove { pc: usize },
+    UnsupportedCallbackInstruction { pc: usize, opcode: u8 },
 }
 
 impl std::fmt::Display for SessionError {
@@ -376,6 +393,17 @@ impl std::fmt::Display for SessionError {
             Self::MissingTarget { pc } => write!(f, "VM at 0x{pc:X}: unresolved call target"),
             Self::DepthLimit { pc, limit } => write!(f, "VM at 0x{pc:X}: call depth limit {limit}"),
             Self::EmptyStack { pc } => write!(f, "VM at 0x{pc:X}: return with empty stack"),
+            Self::UnsupportedCallbackAutoRemove { pc } => write!(
+                f,
+                "VM at 0x{pc:X}: AUTOREMOVE callback requires scene-aware dispatch"
+            ),
+            Self::UnsupportedCallbackContext { pc } => {
+                write!(f, "VM at 0x{pc:X}: unverified callback wait context")
+            }
+            Self::UnsupportedCallbackInstruction { pc, opcode } => write!(
+                f,
+                "VM at 0x{pc:X}: unverified callback batch opcode 0x{opcode:02X}"
+            ),
         }
     }
 }

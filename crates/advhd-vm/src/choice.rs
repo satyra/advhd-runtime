@@ -55,6 +55,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         id: u16,
         resolve: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
     ) -> Result<ScriptStepOutcome, ChoiceError> {
+        self.validate_callback_instruction()
+            .map_err(ChoiceError::Session)?;
         let location = self.location();
         let pc = location.pc;
         let option = self

@@ -250,7 +250,11 @@ impl crate::NativeScriptVm<'_, '_> {
     /// Both cursors operate on the same control registers and scene.
     pub fn begin_parallel(&mut self) -> Result<(), ParallelExecutionError> {
         let pc = self.control.pc;
-        if self.parallel.is_some() || !self.frames.is_empty() || self.parallel_wait_pending() {
+        if self.callback_batch
+            || self.parallel.is_some()
+            || !self.frames.is_empty()
+            || self.parallel_wait_pending()
+        {
             return Err(ParallelExecutionError::UnsupportedContext { pc });
         }
         let program = self.control.program;

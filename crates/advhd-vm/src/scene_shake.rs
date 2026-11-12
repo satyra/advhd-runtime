@@ -173,6 +173,8 @@ impl NativeScriptVm<'_, '_> {
         &mut self,
         settings: TransitionSettings,
     ) -> Result<ScriptStepOutcome, ShakeError> {
+        self.validate_callback_instruction()
+            .map_err(ShakeError::Session)?;
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()

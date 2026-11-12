@@ -39,6 +39,8 @@ impl NativeScriptVm<'_, '_> {
         host: &mut H,
         limits: StringLimits,
     ) -> Result<ScriptStepOutcome, AudioStopError<H::Error>> {
+        self.validate_callback_instruction()
+            .map_err(AudioStopError::Session)?;
         self.step_audio_stop_with_voice_key(host, limits, None)
     }
 
@@ -49,6 +51,8 @@ impl NativeScriptVm<'_, '_> {
         limits: StringLimits,
         voice_key: Option<&[u8]>,
     ) -> Result<ScriptStepOutcome, AudioStopError<H::Error>> {
+        self.validate_callback_instruction()
+            .map_err(AudioStopError::Session)?;
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()

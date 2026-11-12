@@ -146,6 +146,23 @@ PC17890 的实际参数为 NUL 字符串 st02、模式 2、启用字节 1、计�
 非空callback仍明确拒绝，不能仅根据注册type10便伪造执行。原处理器`460E90`非空分支在mode0/1/2/3的构造观测均注册固定`registration_kind=2、input_accept=0`，返回0；不是透传原mode。`520600`匹配双名称后仅置ready，忽略完成事件context；`520500`按注册链顺序返回首个ready且不消费。`471900`在检查普通阻塞前处理ready，所以kind0/context0等待仍在链中时可以进入回调。普通字符串路径`471A0D→46C3A0`复用WS2普通call（非Lua、新线程或传递图层参数），成功后`471A20→5205A0`删除恰一条ready。原call/return实验恢复caller PC12345，栈深0→1→0，返回帧保存脚本名、PC和零值。特殊名`AUTOREMOVE`走`4984A0`清指定层、`520F50`清关联注册，不能按普通WS2名处理。
 
 上述事件原码实验在本机`round91-callback-ready-oracle.py/json`、`round91-callback-call-return-oracle.py/json`，调用／资源边界替身已注明。调度call失败会保留ready，但原call在加载前已经修改返回栈并释放旧脚本，因此未证明失败原子回滚。真实文本对象及输入状态的完整保存恢复仍未执行核对；现有Rust的全局pending_text会阻止callback脚本推进，直接加名称队列会造成假支持。后续必须先验证“对白等待中回调进入、返回后原对白仍需点击”及AUTOREMOVE关联生命周期，再接入运行时。
+
+### round92：回调批次、共享文本等待和AUTOREMOVE接入
+
+本节以新增原码实验修正／扩展上节调查，不把先前假设“return后立即恢复旧对白等待”作为实现语义。仍针对同一1.9.9.10样本及上述EXE哈希。`0x52`全部字段保持原布局：两个field6 NUL名称、LE f32 duration、i16 repeat、f32 delay、u8 mode、field10 NUL callback。先完成名称／间接变量展开，再判断callback是否为空：非空支持已实测mode0..3，固定异步注册kind2，mode不透传；展开为空按普通mode0..2处理，mode3仍在准备资源前拒绝。当前duration非负、repeat0及原已支持关键帧范围不变；其他参数组合不静默忽略。
+
+- `471900`先取ready，再检查普通阻塞注册；进入callback的首个执行批次绕过已有文本等待。`46C3A0`压当前脚本与当前PC，进入callback PC0，使用同一变量及调用栈。`4565C0/46C520`成功return返回0，因此同一批次继续执行caller后续指令；return本身不是yield。下一批才重新检查仍在链中的等待。原实验使用显式返回yield的marker边界，不代表普通变量赋值天然yield。
+- callback新`0x14`向全局事件链追加第二条`context0 / 阻塞类别0 / event kind0 / %Message% / registration kind0`，不替换旧等待。真实`471900`派发的handler实参context仍0，新脚本`+0C=0`，不是手动改变上下文的实验。
+- 每次type0只移除首条匹配等待。原`47283D..472A19→520600→caller unlink→472260→4B1760→4E8130/4E7C80`清理的是**当前选中消息组件**，不是事件所属的旧正文。当前页有`%P`时首个输入就清当前callback页；第二条等待仍存在。无`%P`时记录保留。return不重新显示旧正文。
+- 原`4F58B0`处理合成`WM_LBUTTONDOWN/UP`，经`4778A0/477F60`及真实`4B0E50/4E80C0`，两轮按下抬起各产生恰一条空名称type0/context-1。清页后vector为0表示没有揭示中的内容，因此第二次点击仍可发继续事件；等待数2→1→0。配置／组件树查找、坐标变换、命中测试、路由预拦截及队列记录使用明确替身，Lua对象为空；这是原机器码路由实验，不是向商业游戏真实窗口发送输入。支持边界限正常整页显示、消息区无按钮命中、无Lua覆盖。
+
+以上本地实验为`round92-callback-{text-lifecycle,scheduler-text,text-clear,empty-input-clear,second-input,win-mouse}-oracle.py/json`。Rust按同一顺序保存旧等待注册，新正文仍使用共享TextState，不做旧页栈。首次输入返回`StillWaiting`并产生新宿主token，重复旧token不能消费剩余等待；第二输入后普通return恢复caller PC。token是宿主防重复输入机制，不是原事件链字段。程序读取、正文identity和read-table取当前callback程序，不能误用主线脚本的PC索引。
+
+type10匹配也只处理最早一条同双名称注册；重复完成事件在首条未删时不会越过它使第二条ready。callback与普通PNA wait维持相对注册顺序。`AUTOREMOVE`经`4984A0`清主选择器图层，再经`520F50`按**精确名称**取消type5/7/10/11注册（含自身），不增加opcode37的额外关联对象扫描，timer type2保留。随后`5205A0`重新从链头找首个kind2 ready：若另一层也ready，会继续删除另一层的该条记录而不执行它；不能私自修成“只删除原选中token”。四组合原码对照在`round92-autoremove-ready-delete-oracle.json`，Rust保留此观测行为；已发出的完成通知不被当作注册删除。场景清理仍只支持已验证的通配／ASCII literal选择器范围，关联对象或regex未知组合报错。
+
+当前普通callback进入仅支持无其他等待或仅有文本等待；并行上下文、timer／transition／window等进入组合明确报错。首批允许已验证控制、调用返回、正文及即时向量／字符串操作；其他opcode报告PC与操作码。callback执行期间触发新的未验证等待不会用默认行为替代。内存VM clone保留注册顺序、调用栈和等待队列；Android持久档目前按剧情重放，不能可靠重现定时callback，因此首次注册即禁用本session的手动、快速和自动写档（早于下一条自动档marker），读取已有档仍可用，重开session清除限制。
+
+真实资源构造回归保留原PNA资源和原关键帧子程序：原第一条播放改为2秒mode2、callback=`CALLBACK_TEST`，注册后加入构造`0x19`，再跳原首句。125个16ms空闲tick后从`CO_01 PC2278`进入构造`CALLBACK_TEST PC24`正文`Callback%K%P`；首个Advance清页并重新武装新token，第二次回到原`CO_01 PC2323`。另一夹具callback=`AUTOREMOVE`，动画结束清层为不透明黑，但原PC2278/input保留，单击到2323。两条CPU及Android APK流程已验证；构造文本与封包仅在本机生成，不冒称原剧情自然使用了非空callback。本样本原扫描224处52均为空callback的事实不变。
 ## 播放前反转动画键
 
 CO_05@0x7137 的 0x6B 参数是 NUL 结尾的直接图层名 st02 和动画名 st02_ANIME。原 464720 只对类型 2 的图层调用 4D1DB0 查找轨道。原 4D1320 反转键顺序，并以反转前最后一键的时间为基准，对每键执行绝对差。独立执行原函数和 ANA033B 的 31 个实际键，帧号 0 至 30 变为 30 至 0，首四个时间为 0、0.032999992、0.064999998、0.097，最后时间仍为 0.968。Rust 保留帧资源索引及每键属性，仅在首次播放前应用该变换。原处理器对播放中轨道另有时间与状态路径，尚未接入。

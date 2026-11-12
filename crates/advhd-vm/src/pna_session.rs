@@ -23,13 +23,53 @@ struct PnaEvent {
 }
 #[derive(Clone)]
 pub(crate) struct PnaWait {
+    registration: u64,
     event: PnaEvent,
     accepts_input: bool,
+}
+/// A nonempty 52 callback is a fixed native kind-2 registration, independent
+/// of the playback mode. Its target is already decoded in resource-string mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PnaCallback {
+    registration: u64,
+    event: PnaEvent,
+    pub(crate) target: Vec<u16>,
+    ready: bool,
 }
 #[derive(Default, Clone)]
 pub(crate) struct PnaSession {
     pub(crate) waiting: Option<PnaWait>,
     events: VecDeque<PnaEvent>,
+    callbacks: Vec<PnaCallback>,
+    next_registration: u64,
+}
+impl PnaSession {
+    pub(crate) fn has_callbacks(&self) -> bool {
+        !self.callbacks.is_empty()
+    }
+
+    pub(crate) fn cancel_layer_registrations(&mut self, selector: &[u16]) {
+        if self
+            .waiting
+            .as_ref()
+            .is_some_and(|wait| wait.event.layer == selector)
+        {
+            self.waiting = None;
+        }
+        self.callbacks
+            .retain(|callback| callback.event.layer != selector);
+    }
+
+    pub(crate) fn ready_callback(&self) -> Option<&PnaCallback> {
+        self.callbacks.iter().find(|callback| callback.ready)
+    }
+
+    /// Call only after successful dispatch. Reading a ready registration does
+    /// not consume it, including when the host cannot resolve its script.
+    pub(crate) fn remove_ready_callback(&mut self) -> Option<PnaCallback> {
+        let index = self.callbacks.iter().position(|callback| callback.ready)?;
+        Some(self.callbacks.remove(index))
+    }
 }
 #[derive(Debug)]
 pub enum PnaPlaybackError<E> {
@@ -40,9 +80,10 @@ pub enum PnaPlaybackError<E> {
     NotPlayback { pc: usize },
 }
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
-    /// Nonnegative duration, non-repeating playback, modes 0 through 2,
-    /// empty callback, and keys without per-key transitions. Other branches
-    /// remain explicit errors. Renderer reads the track's current_frame state.
+    /// Nonnegative duration, non-repeating playback, modes 0 through 2 for
+    /// empty callbacks or 0 through 3 for nonempty callbacks, and keys without
+    /// per-key transitions. Other branches remain explicit errors. The renderer
+    /// reads the track's current_frame state; callback execution is separate.
     pub fn step_pna_playback<H: PnaAnimationHost, S>(
         &mut self,
         scene: &mut SceneState<StandardGraphic<H::Payload>, S>,
@@ -50,6 +91,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         limits: StringLimits,
         first_tick_cap: u32,
     ) -> Result<ScriptStepOutcome, PnaPlaybackError<H::Error>> {
+        self.validate_callback_instruction()
+            .map_err(PnaPlaybackError::Session)?;
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
@@ -71,7 +114,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             .map_err(|e| PnaPlaybackError::Session(SessionError::Control(e)))?;
         let i = self.control.program.instructions[index];
         let p = PnaPlayParameters::parse(i.operands).expect("validated 52 layout");
-        if p.repeats != 0 || p.mode > 2 || !p.callback.is_empty() {
+        if p.repeats != 0 || p.mode > 3 {
             return Err(PnaPlaybackError::Play(PnaPlayError::UnsupportedParameters));
         }
         let ticks = |value: f32| {
@@ -98,6 +141,21 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             .named_strings
             .resolve(&animation, StringMode::Expanded, limits)
             .map_err(PnaPlaybackError::Name)?;
+        let callback = if p.callback.is_empty() {
+            None
+        } else {
+            let target = host
+                .decode_layer_name(p.callback)
+                .map_err(PnaPlaybackError::Host)?;
+            let target = self
+                .named_strings
+                .resolve(&target, StringMode::Resource, limits)
+                .map_err(PnaPlaybackError::Name)?;
+            (!target.is_empty()).then_some(target)
+        };
+        if callback.is_none() && p.mode == 3 {
+            return Err(PnaPlaybackError::Play(PnaPlayError::UnsupportedParameters));
+        }
         if let Some(object) = scene
             .layers
             .get_mut(&layer)
@@ -118,11 +176,21 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 first_tick_cap,
             )
             .map_err(PnaPlaybackError::Play)?;
-            if p.mode != 0 {
+            if let Some(target) = callback {
+                self.pna_session.callbacks.push(PnaCallback {
+                    registration: self.pna_session.next_registration,
+                    event: PnaEvent { layer, animation },
+                    target,
+                    ready: false,
+                });
+                self.pna_session.next_registration += 1;
+            } else if p.mode != 0 {
                 self.pna_session.waiting = Some(PnaWait {
+                    registration: self.pna_session.next_registration,
                     event: PnaEvent { layer, animation },
                     accepts_input: p.mode == 2,
                 });
+                self.pna_session.next_registration += 1;
                 self.control.pc = i.next_pc;
                 return Ok(ScriptStepOutcome::AnimationDispatched {
                     from,
@@ -169,17 +237,46 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     pub fn consume_pna_events(&mut self) -> usize {
         let mut count = 0;
         while let Some(event) = self.pna_session.events.pop_front() {
-            if self
+            let callback = self
+                .pna_session
+                .callbacks
+                .iter_mut()
+                .find(|callback| callback.event == event);
+            let wait = self
                 .pna_session
                 .waiting
                 .as_ref()
-                .is_some_and(|wait| wait.event == event)
-            {
+                .filter(|wait| wait.event == event);
+            if wait.is_some_and(|wait| {
+                callback
+                    .as_ref()
+                    .is_none_or(|callback| wait.registration < callback.registration)
+            }) {
                 self.pna_session.waiting = None;
+            } else if let Some(callback) = callback {
+                callback.ready = true;
             }
             count += 1;
         }
         count
+    }
+
+    /// Includes registrations whose completion event has not arrived yet.
+    pub fn has_pna_callbacks(&self) -> bool {
+        self.pna_session.has_callbacks()
+    }
+
+    /// Observe the first ready callback in registration order without consuming
+    /// it. The tuple is (resource-mode target, layer, animation). AUTOREMOVE
+    /// remains a distinct target; this accessor does not execute any callback.
+    pub fn pending_pna_callback(&self) -> Option<(&[u16], &[u16], &[u16])> {
+        self.pna_session.ready_callback().map(|callback| {
+            (
+                callback.target.as_slice(),
+                callback.event.layer.as_slice(),
+                callback.event.animation.as_slice(),
+            )
+        })
     }
 
     /// Dispatches a native input event to the current PNA wait. Type 0
@@ -215,6 +312,7 @@ mod tests {
                 .collect();
             let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 1);
             vm.pna_session.waiting = Some(PnaWait {
+                registration: 0,
                 event: PnaEvent {
                     layer: vec![1],
                     animation: vec![2],
@@ -228,6 +326,226 @@ mod tests {
             assert_eq!(vm.consume_pna_events(), 1);
             assert_eq!(u32::from(vm.pna_session.waiting.is_some()), v[3]);
             assert_eq!(vm.consume_pna_events(), 0);
+        }
+    }
+    #[test]
+    fn ready_callbacks_keep_registration_order_and_consume_only_on_success() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        for (layer, animation, target) in [(1, 2, 10), (3, 4, 20)] {
+            vm.pna_session.callbacks.push(PnaCallback {
+                registration: target,
+                event: PnaEvent {
+                    layer: vec![layer],
+                    animation: vec![animation],
+                },
+                target: vec![target as u16],
+                ready: false,
+            });
+        }
+        // The second registration completes first; then the first becomes ready.
+        for (layer, animation) in [(3, 4), (1, 99), (99, 2), (1, 2), (1, 2)] {
+            vm.pna_session.events.push_back(PnaEvent {
+                layer: vec![layer],
+                animation: vec![animation],
+            });
+        }
+        assert_eq!(vm.consume_pna_events(), 5);
+        assert_eq!(vm.pending_pna_callback().unwrap().0, [10]);
+        // A failed resolver only observes the registration and cannot consume it.
+        let mut saved = vm.clone();
+        assert_eq!(vm.pending_pna_callback(), saved.pending_pna_callback());
+        assert_eq!(vm.pna_session.remove_ready_callback().unwrap().target, [10]);
+        assert_eq!(vm.pna_session.remove_ready_callback().unwrap().target, [20]);
+        assert!(vm.pending_pna_callback().is_none());
+        assert_eq!(
+            saved.pna_session.remove_ready_callback().unwrap().target,
+            [10]
+        );
+        assert_eq!(saved.pending_pna_callback().unwrap().0, [20]);
+    }
+    #[test]
+    fn one_completion_marks_only_first_matching_registration() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let event = PnaEvent {
+            layer: vec![1],
+            animation: vec![2],
+        };
+        for registration in 0..2 {
+            vm.pna_session.callbacks.push(PnaCallback {
+                registration,
+                event: event.clone(),
+                target: vec![registration as u16],
+                ready: false,
+            });
+        }
+        for _ in 0..2 {
+            vm.pna_session.events.push_back(event.clone());
+            vm.consume_pna_events();
+            assert_eq!(
+                vm.pna_session
+                    .callbacks
+                    .iter()
+                    .map(|c| c.ready)
+                    .collect::<Vec<_>>(),
+                [true, false]
+            );
+        }
+        vm.pna_session.remove_ready_callback();
+        assert!(vm.pending_pna_callback().is_none());
+        vm.pna_session.events.push_back(event);
+        vm.consume_pna_events();
+        assert_eq!(vm.pending_pna_callback().unwrap().0, [1]);
+    }
+
+    #[test]
+    fn blocking_and_callback_registrations_share_matching_order() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        let event = PnaEvent {
+            layer: vec![1],
+            animation: vec![2],
+        };
+        for wait_first in [false, true] {
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+            vm.pna_session.waiting = Some(PnaWait {
+                registration: u64::from(!wait_first),
+                event: event.clone(),
+                accepts_input: false,
+            });
+            vm.pna_session.callbacks.push(PnaCallback {
+                registration: u64::from(wait_first),
+                event: event.clone(),
+                target: vec![10],
+                ready: false,
+            });
+            vm.pna_session.events.push_back(event.clone());
+            vm.consume_pna_events();
+            assert_eq!(vm.pna_session.waiting.is_none(), wait_first);
+            assert_eq!(vm.pending_pna_callback().is_none(), wait_first);
+        }
+    }
+    #[test]
+    fn autoremove_clears_same_layer_registrations_then_rescans_first_ready() {
+        use std::{cell::RefCell, rc::Rc};
+        struct Resource(u16, Rc<RefCell<Vec<u16>>>);
+        impl Drop for Resource {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(self.0);
+            }
+        }
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        for same_layer in [false, true] {
+            for second_ready in [false, true] {
+                let mut vm =
+                    NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+                for (registration, layer, target, ready) in [
+                    (0, b'a', "AUTOREMOVE", true),
+                    (
+                        1,
+                        if same_layer { b'a' } else { b'c' },
+                        "NEXT",
+                        second_ready,
+                    ),
+                ] {
+                    vm.pna_session.callbacks.push(PnaCallback {
+                        registration,
+                        event: PnaEvent {
+                            layer: vec![u16::from(layer)],
+                            animation: vec![2],
+                        },
+                        target: target.encode_utf16().collect(),
+                        ready,
+                    });
+                }
+                vm.pna_session.waiting = Some(PnaWait {
+                    registration: 2,
+                    event: PnaEvent {
+                        layer: vec![97],
+                        animation: vec![99],
+                    },
+                    accepts_input: false,
+                });
+                vm.timers.waiting = Some(vec![97]);
+                let drops = Rc::new(RefCell::new(Vec::new()));
+                let mut scene: SceneState<Resource, ()> = SceneState::default();
+                for name in [97, 99] {
+                    assert!(scene
+                        .insert_layer(
+                            vec![name],
+                            crate::SceneLayer {
+                                associated_name: vec![],
+                                payload: Resource(name, drops.clone()),
+                            }
+                        )
+                        .is_ok());
+                }
+                for kind in [2, 5, 7, 10, 11] {
+                    scene.push_event(crate::NamedSceneEvent {
+                        kind,
+                        name: vec![97],
+                        payload: (),
+                    });
+                }
+                scene.take_dirty();
+                assert!(vm.dispatch_ready_pna_autoremove(&mut scene).unwrap());
+                assert_eq!(*drops.borrow(), [97]);
+                assert!(scene.layer(&[97]).is_none());
+                assert!(scene.layer(&[99]).is_some());
+                assert!(scene.take_dirty());
+                assert!(!scene.take_dirty());
+                assert_eq!(
+                    scene
+                        .events()
+                        .iter()
+                        .map(|event| event.kind)
+                        .collect::<Vec<_>>(),
+                    [2]
+                );
+                assert!(vm.pna_session.waiting.is_none());
+                assert!(vm.has_pending_timer_wait());
+                // Native 520F50 deletes all same-primary records. Its following
+                // 5205A0 also deletes the other layer if that record was ready.
+                assert_eq!(vm.has_pna_callbacks(), !same_layer && !second_ready);
+                assert!(!vm.dispatch_ready_pna_autoremove(&mut scene).unwrap());
+                vm.pna_session.events.push_back(PnaEvent {
+                    layer: vec![97],
+                    animation: vec![2],
+                });
+                vm.consume_pna_events();
+                assert!(vm.pending_pna_callback().is_none());
+                assert_eq!(*drops.borrow(), [97]);
+            }
+        }
+    }
+
+    #[test]
+    fn autoremove_missing_layer_and_unsupported_selector_keep_native_event_rules() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        for (selector, unsupported) in [(vec![97], false), (vec![97, 46], true)] {
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+            vm.pna_session.callbacks.push(PnaCallback {
+                registration: 0,
+                event: PnaEvent {
+                    layer: selector,
+                    animation: vec![2],
+                },
+                target: "AUTOREMOVE".encode_utf16().collect(),
+                ready: true,
+            });
+            let mut scene: SceneState<(), ()> = SceneState::default();
+            let result = vm.dispatch_ready_pna_autoremove(&mut scene);
+            if unsupported {
+                assert_eq!(
+                    result,
+                    Err(SessionError::UnsupportedLayerSelector { pc: 0 })
+                );
+                assert!(vm.pending_pna_callback().is_some());
+            } else {
+                assert_eq!(result, Ok(true));
+                assert!(!vm.has_pna_callbacks());
+            }
+            assert!(!scene.take_dirty());
         }
     }
 }

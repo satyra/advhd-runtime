@@ -509,3 +509,6 @@ pub use audio_stop::{AudioStop, AudioStopError, AudioStopHost};
 
 mod scene_shake;
 pub use scene_shake::{SceneShake, SceneShakeFrame, ShakeError, ShakeValueError};
+
+mod callback_session;
+pub use callback_session::PnaCallbackDispatch;

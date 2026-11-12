@@ -340,6 +340,15 @@ fn start(
                             parallel_text_id.set(parallel.then_some(id));
                             true
                         }
+                        advhd_probe::SceneUpdate::CheckpointAvailability(allowed) => {
+                            events.send((format!("L\t{allowed}"), None)).is_ok()
+                        }
+                        advhd_probe::SceneUpdate::TextWaitRemaining { id, clear_page } => {
+                            idle_text_id.set(Some(id));
+                            events
+                                .send((format!("W\t{id}\t{clear_page}"), None))
+                                .is_ok()
+                        }
                         advhd_probe::SceneUpdate::PollParallelText { id, advance } => {
                             if replaying.get() {
                                 *advance = true;

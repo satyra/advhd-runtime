@@ -484,6 +484,11 @@ pub enum SceneUpdate<'a> {
         id: u64,
         advance: &'a mut bool,
     },
+    TextWaitRemaining {
+        id: u64,
+        clear_page: bool,
+    },
+    CheckpointAvailability(bool),
     AutoSave {
         script: &'a str,
         pc: usize,
@@ -1369,6 +1374,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let calls_bytes = read_archive(&calls_path).unwrap();
     let calls = WillV2Archive::parse(&calls_bytes).unwrap();
     let call_scripts = ScriptArchive::new(&calls);
+    // Callback programs need their own source identity for text/read tracking.
+    let callback_scripts = ScriptArchive::new(&calls);
     let system_roots = transferred_text_limit.map(|_| ScriptArchive::new(&calls));
     let transfer_scripts = |name: &[u8]| {
         // Verified getRioArcFileName routes for the sample's system scripts.
@@ -1735,8 +1742,49 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             0
         };
     let mut execution_passes = 0;
+    let mut callback_session = false;
     while execution_passes < execution_budget {
         update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
+        if !callback_session && vm.has_pna_callbacks() {
+            callback_session = true;
+            if !update(SceneUpdate::CheckpointAvailability(false)) {
+                return false;
+            }
+        }
+        if !vm.callback_batch_active() && vm.pending_pna_callback().is_some() {
+            if vm
+                .dispatch_ready_pna_autoremove(&mut scene)
+                .unwrap_or_else(|error| panic!("PNA AUTOREMOVE at {:?}: {error:?}", vm.location()))
+            {
+                update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
+                if !update(SceneUpdate::Motion {
+                    pc: vm.location().pc,
+                    render: &|| render_scene(&scene, &noise_effects, &host, vm.location().pc),
+                }) {
+                    return false;
+                }
+            } else {
+                let dispatch = vm
+                    .dispatch_ready_pna_callback(|name| {
+                        let name = String::from_utf16(name).expect("decoded callback name");
+                        assert!(
+                            name.is_ascii(),
+                            "unverified callback archive name encoding: {name}"
+                        );
+                        callback_scripts.program(name.as_bytes(), true)
+                    })
+                    .unwrap_or_else(|error| {
+                        panic!("PNA callback at {:?}: {error:?}", vm.location())
+                    });
+                if matches!(dispatch, advhd_vm::PnaCallbackDispatch::Called { .. }) {
+                    parallel_text_wait = None;
+                    queued_input = None;
+                    if !update(SceneUpdate::CheckpointAvailability(false)) {
+                        return false;
+                    }
+                }
+            }
+        }
         if let Some(wait) = parallel_text_wait {
             if !vm.parallel_active() || (parallel_boundary && parallel_ticks != 0) {
                 let mut advance = true;
@@ -1758,15 +1806,29 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
                         stop_voice,
                     };
-                    assert_eq!(
-                        vm.advance_parallel_root_text(wait, &mut advance_host)
-                            .unwrap(),
-                        TextAdvance::Resumed { pc: wait.next_pc }
-                    );
+                    let result = vm
+                        .advance_parallel_root_text(wait, &mut advance_host)
+                        .unwrap();
                     for event in advance_host.audio.playback.drain(..) {
                         on_audio(event);
                     }
-                    parallel_text_wait = None;
+                    match result {
+                        TextAdvance::Resumed { .. } => parallel_text_wait = None,
+                        TextAdvance::StillWaiting { wait } => {
+                            parallel_text_wait = Some(wait);
+                            if !update(SceneUpdate::ParallelTextVisible {
+                                id: wait.id,
+                                parallel: false,
+                            }) || !update(SceneUpdate::TextWaitRemaining {
+                                id: wait.id,
+                                clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
+                            }) {
+                                return false;
+                            }
+                        }
+                        TextAdvance::Ignored => panic!("active text input rejected"),
+                    }
+                    continue;
                 } else if !vm.parallel_active() {
                     if !update(SceneUpdate::Tick(16)) {
                         return false;
@@ -1882,6 +1944,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             parallel_boundary = false;
         }
         let location = vm.location();
+        vm.validate_callback_instruction()
+            .unwrap_or_else(|error| panic!("callback instruction at {location:?}: {error:?}"));
         if vm.parallel_child_at_bound() {
             parallel_boundary = true;
             continue;
@@ -1918,7 +1982,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         }
         if matches!(location.opcode, Some(0x07 | 0x0f)) && transferred_text_limit.is_some() {
             let target = if location.opcode == Some(0x07) {
-                let operands = opening_instructions[&location.pc].operands;
+                let operands = vm.active_instruction().unwrap().unwrap().operands;
                 vm.step(|name| transfer_scripts(name).program(name, true))
                     .unwrap_or_else(|error| panic!("script transfer at {location:?}: {error:?}"));
                 &operands[..operands.len() - 1]
@@ -1989,7 +2053,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 "no Advance without presenter input"
             );
             assert!(extended_stop >= 2323);
-            assert!(message.active && !message.text.is_empty());
+            assert!(message.active);
             let mut stop_voice = true;
             if !update(SceneUpdate::ClickVoice(&mut stop_voice)) {
                 return false;
@@ -2001,14 +2065,25 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
                 stop_voice,
             };
-            assert_eq!(
-                vm.advance_text(wait, &mut input_host).unwrap(),
-                TextAdvance::Resumed { pc: wait.next_pc }
-            );
+            let result = vm.advance_text(wait, &mut input_host).unwrap();
             for event in audio.as_mut().unwrap().playback.drain(..) {
                 on_audio(event);
             }
             delivered_input = Some(wait);
+            if let TextAdvance::StillWaiting { wait } = result {
+                parallel_text_wait = Some(wait);
+                if !update(SceneUpdate::ParallelTextVisible {
+                    id: wait.id,
+                    parallel: false,
+                }) || !update(SceneUpdate::TextWaitRemaining {
+                    id: wait.id,
+                    clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
+                }) {
+                    return false;
+                }
+            } else {
+                assert!(matches!(result, TextAdvance::Resumed { .. }));
+            }
             continue;
         }
         if location.opcode == Some(0x14) && vm.transition_active() {
@@ -2037,9 +2112,25 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             );
         }
         if matches!(location.opcode, Some(0x14 | 0x17)) {
+            let active_script = location.origin.unwrap_or(&script_identity);
+            let active_units: Vec<u16> = active_script.encode_utf16().collect();
+            if !text_state.read_lines.contains_key(&active_units) {
+                let bytes = callback_scripts
+                    .body(active_script.as_bytes())
+                    .expect("callback text source");
+                let mut decoder = Decoder::new(bytes, Profile::AdvHd19910Candidate);
+                let mut instructions = BTreeMap::new();
+                while let Some(instruction) = decoder.next_instruction().unwrap() {
+                    instructions.insert(instruction.pc, instruction);
+                }
+                text_state.read_lines.insert(
+                    active_units.clone(),
+                    ReadLines::new(text_line_count(&instructions)),
+                );
+            }
             let mut text_host = MessageHost {
                 retain_history_checkpoints,
-                script: &script_identity,
+                script: active_script,
                 scene: &scene,
                 audio: audio.as_mut().unwrap(),
                 name: &name_host,
@@ -2048,7 +2139,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 calls: &mut message_calls,
             };
             let result = vm
-                .step_text(&mut text_state, &mut text_host, &script_units)
+                .step_text(&mut text_state, &mut text_host, &active_units)
                 .unwrap_or_else(|error| panic!("text at {location:?}: {error:?}"));
             if result == ScriptStepOutcome::TextHistoryCleared {
                 if !update(SceneUpdate::ClearTextHistory) {
@@ -2095,7 +2186,11 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     || shake.is_some()
                     || (pacing_scene && noise_effects.has_rain())
                     || scene.animation_running()
-                    || vm.timers().iter().next().is_some());
+                    || vm.timers().iter().next().is_some()
+                    || callback_session);
+            if !update(SceneUpdate::CheckpointAvailability(!callback_session)) {
+                return false;
+            }
             if parallel_wait
                 && !update(SceneUpdate::ParallelTextVisible {
                     id: wait.id,
@@ -2319,7 +2414,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             .unwrap_or_else(|error| {
                 panic!(
                     "movie at {location:?} operands={:02x?}: {error:?}",
-                    opening_instructions[&location.pc].operands
+                    vm.active_instruction().unwrap().unwrap().operands
                 )
             });
             executed.push(0x35);
@@ -2360,7 +2455,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 .unwrap_or_else(|error| {
                     panic!(
                         "movie at {location:?} operands={:02x?}: {error:?}",
-                        opening_instructions[&location.pc].operands
+                        vm.active_instruction().unwrap().unwrap().operands
                     )
                 });
             if !complete {
@@ -2384,7 +2479,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         }
         if include_pna_play && location.opcode == Some(0x52) {
             let p = advhd_script::native_pna::PnaPlayParameters::parse(
-                opening_instructions[&location.pc].operands,
+                vm.active_instruction().unwrap().unwrap().operands,
             )
             .unwrap();
             let limits = StringLimits {
@@ -2708,7 +2803,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 first_tick_cap: 16,
             };
             let transition_parameters = advhd_script::native_effects::TransitionParameters::parse(
-                opening_instructions[&location.pc].operands,
+                vm.active_instruction().unwrap().unwrap().operands,
             )
             .unwrap();
             let zoom = transition_parameters.effective_index() == 15;
@@ -3155,6 +3250,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             executed.push(location.opcode.unwrap());
             continue;
         }
+        let callback_context = vm.callback_active_context();
         let outcome = vm.step_with_graphics(
             &mut scene,
             &mut host,
@@ -3167,7 +3263,9 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 max_units: 32768,
             },
             |name| {
-                if include_pna || name == call_name {
+                if callback_context {
+                    callback_scripts.program(name, true)
+                } else if include_pna || name == call_name {
                     call_scripts.program(name, false)
                 } else {
                     None
@@ -3234,7 +3332,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 }
                 // VM accepts only verified capture mode 0. Confirm the actual
                 // decoded instruction rather than maintaining a list of story PCs.
-                let instruction = opening_instructions[&location.pc];
+                let instruction = vm.active_instruction().unwrap().unwrap();
                 assert_eq!(instruction.opcode, 0x64);
                 assert_eq!(instruction.operands, [0]);
                 if location.origin == Some(script_identity.as_str())

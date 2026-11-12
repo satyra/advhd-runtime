@@ -53,6 +53,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         host: &mut H,
         settings: TransitionSettings,
     ) -> Result<ScriptStepOutcome, TransitionError<H::Error>> {
+        self.validate_callback_instruction()
+            .map_err(TransitionError::Session)?;
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()

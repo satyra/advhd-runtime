@@ -287,6 +287,8 @@ impl crate::NativeScriptVm<'_, '_> {
         effects: &mut NamedEffects,
         mut decode: impl FnMut(&[u8]) -> Vec<u16>,
     ) -> Result<crate::ScriptStepOutcome, NoiseStepError> {
+        self.validate_callback_instruction()
+            .map_err(NoiseStepError::Session)?;
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()

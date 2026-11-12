@@ -181,6 +181,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         limits: crate::StringLimits,
         resolve_script: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
+        self.validate_callback_instruction()
+            .map_err(GraphicsStepError::Session)?;
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
@@ -286,6 +288,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         mut decode: impl FnMut(&[u8]) -> Result<Vec<u16>, H>,
         prepare: impl FnOnce(&[u16], bool) -> Result<P, H>,
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H>> {
+        self.validate_callback_instruction()
+            .map_err(GraphicsStepError::Session)?;
         let pc = self.control.pc;
         let index = self
             .control
@@ -347,6 +351,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         decode: impl FnOnce(&[u8]) -> Result<Vec<u16>, H>,
         play: impl FnOnce(&mut P, u8) -> Result<bool, H>,
     ) -> Result<bool, GraphicsStepError<H>> {
+        self.validate_callback_instruction()
+            .map_err(GraphicsStepError::Session)?;
         let pc = self.control.pc;
         let index = self
             .control
@@ -382,6 +388,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         mut load: impl FnMut(&[u16], &[u16]) -> Result<P, H>,
         limits: crate::StringLimits,
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H>> {
+        self.validate_callback_instruction()
+            .map_err(GraphicsStepError::Session)?;
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
@@ -440,6 +448,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         state: GraphicsHostState,
         limits: crate::StringLimits,
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
+        self.validate_callback_instruction()
+            .map_err(GraphicsStepError::Session)?;
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
@@ -502,6 +512,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         state: GraphicsHostState,
         limits: crate::StringLimits,
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
+        self.validate_callback_instruction()
+            .map_err(GraphicsStepError::Session)?;
         use advhd_script::native_graphics::CharacterPartParameters;
         if self.parallel_wait_pending() || self.location().opcode != Some(0x39) {
             return self.step_with_graphics(scene, host, state, limits, |_| None);

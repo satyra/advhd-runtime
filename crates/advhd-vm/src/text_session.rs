@@ -110,6 +110,11 @@ pub trait TextAdvanceHost {
 pub enum TextAdvance {
     /// No matching displayed request: duplicate or stale input does nothing.
     Ignored,
+    /// One earlier %Message% registration was consumed. The current page is
+    /// cleared and the host must arm this fresh input token, even for an empty page.
+    StillWaiting {
+        wait: TextWait,
+    },
     Resumed {
         pc: usize,
     },
@@ -142,6 +147,15 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             return Ok(TextAdvance::Ignored);
         }
         host.finish_unvoiced_page()?;
+        if self.callback_text_waits.pop_front().is_some() {
+            let wait = TextWait {
+                id: self.next_text_id,
+                ..displayed
+            };
+            self.next_text_id += 1;
+            self.pending_text = Some(wait);
+            return Ok(TextAdvance::StillWaiting { wait });
+        }
         self.pending_text = None;
         Ok(TextAdvance::Resumed {
             pc: self.control.pc,
@@ -166,6 +180,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         {
             return self.step(|_| None).map_err(TextError::Session);
         }
+        self.validate_callback_instruction()
+            .map_err(TextError::Session)?;
         let pc = self.control.pc;
         if !matches!(self.location().opcode, Some(0x14 | 0x17)) {
             return Err(TextError::NotText { pc });
@@ -260,6 +276,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             };
             next.pending_text = Some(wait);
             next.next_text_id += 1;
+            next.finish_callback_batch();
             let checkpoint = host
                 .submit_and_capture(&next, &next_text)
                 .map_err(TextError::Host)?;

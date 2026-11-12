@@ -19,6 +19,9 @@ public final class SaveRotationInstrumentation extends Instrumentation {
     @Override public void onCreate(Bundle arguments) { super.onCreate(arguments); this.arguments = arguments; start(); }
 
     @Override public void onStart() {
+        if (arguments != null && arguments.containsKey("callback_opening_archive")) { CallbackInputScenario.run(this,arguments); return; }
+        if (arguments != null && arguments.containsKey("scene_tiles")) { SceneFrameScenario.run(this); return; }
+        if (arguments != null && arguments.containsKey("scene_tiles_gpu")) { SceneFrameScenario.runGpu(this); return; }
         if (arguments != null && (arguments.containsKey("idle_prepare_only") || arguments.containsKey("idle_restore") || arguments.containsKey("idle_animation"))) { IdleAnimationScenario.run(this,arguments); return; }
         if (arguments != null && (arguments.containsKey("text_style") || arguments.containsKey("text_style_prepare_only") || arguments.containsKey("text_style_restore"))) { TextStyleScenario.run(this,arguments); return; }
         if (arguments != null && arguments.containsKey("marker_cold_restore")) { AutoSaveMarkerColdScenario.run(this); return; }

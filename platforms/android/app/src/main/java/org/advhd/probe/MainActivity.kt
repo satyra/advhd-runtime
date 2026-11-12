@@ -112,6 +112,7 @@ class MainActivity : Activity() {
     private var dialogueHidden = false
     private var dataActionsDisabled = false
     private var parallelTextDisplayed = false
+    private var callbackCheckpointBlocked = false
     private var gesturesDisabled = false
     private var restorePc: Int? = null
     private var restoreMarker = 0
@@ -153,6 +154,7 @@ class MainActivity : Activity() {
             if (playback == Playback.Automatic && audioSlots.values.any { it.spoken }) {
                 handler.postDelayed(this, 250)
             } else {
+                android.util.Log.d("AdvHDInput", "automatic advance request id=$waitId pc=$currentPc playback=$playback")
                 subtitle.performClick()
             }
         }
@@ -412,7 +414,7 @@ class MainActivity : Activity() {
                     false
                 } else if (action in 431..440) {
                     val slot = dataSlotAt(dataPage, action - 431)
-                    if (page == 4) waitId != null && !parallelTextDisplayed && !dataActionsDisabled
+                    if (page == 4) waitId != null && !parallelTextDisplayed && !callbackCheckpointBlocked && !dataActionsDisabled
                     else !dataActionsDisabled && slot != null && checkpointPc(slot) != null
                 } else true
             }) { action ->
@@ -851,7 +853,7 @@ class MainActivity : Activity() {
     }
 
     private fun saveCheckpoint(slot: Int) {
-        if (dataActionsDisabled || parallelTextDisplayed) return
+        if (dataActionsDisabled || parallelTextDisplayed || callbackCheckpointBlocked) return
         val pc = currentPc ?: return
         val name = speaker.text.toString()
         val text = (if (textReveal != null) revealingText else subtitle.text).toString()
@@ -860,6 +862,10 @@ class MainActivity : Activity() {
     }
 
     private fun writeCheckpoint(slot: Int, pc: Int, script: String, preview: String, automatic: Boolean, marker: Int = 0) {
+        if (callbackCheckpointBlocked) {
+            android.util.Log.d("AdvHDSave", "Checkpoint unavailable while callback replay is unsupported: slot=$slot script=$script pc=$pc")
+            return
+        }
         val frame = (background.drawable as BitmapDrawable).bitmap
         val thumbnail = Bitmap.createScaledBitmap(frame, 160, 90, true)
         val jpeg = ByteArrayOutputStream()
@@ -924,7 +930,7 @@ class MainActivity : Activity() {
     }
 
     private fun chooseCheckpoint(save: Boolean) {
-        if (dataActionsDisabled || (save && parallelTextDisplayed)) return
+        if (dataActionsDisabled || (save && (parallelTextDisplayed || callbackCheckpointBlocked))) return
         val slots = (1..90).filter { save || checkpointPc(it) != null }
         if (slots.isEmpty()) {
             status.text = "没有可读取的存档"
@@ -1005,6 +1011,7 @@ class MainActivity : Activity() {
         dialogueHidden = false
         dataActionsDisabled = false
         parallelTextDisplayed = false
+        callbackCheckpointBlocked = false
         gesturesDisabled = false
         restorePc = null
         restoreMarker = 0
@@ -1265,7 +1272,12 @@ class MainActivity : Activity() {
 
     private fun applyNativeFrame(): Int {
         val pixels = nativeTakeFrame()
-        background.setImageBitmap(nativeBitmap(pixels))
+        val current = background.drawable as? SceneFrameDrawable
+        if (current != null && current.bitmap.width == pixels[0] && current.bitmap.height == pixels[1]) {
+            current.update(pixels)
+        } else {
+            background.setImageDrawable(SceneFrameDrawable(resources, pixels))
+        }
         return pixels.contentHashCode()
     }
 
@@ -1459,7 +1471,7 @@ class MainActivity : Activity() {
                                 if (waitId != null) "点击字幕继续" else "当前片段已结束"
                             subtitle.isClickable = waitId != null
                             parallelTextDisplayed = fields[5].toBooleanStrict()
-                            saveButton.isEnabled = !dataActionsDisabled && !parallelTextDisplayed
+                            saveButton.isEnabled = !dataActionsDisabled && !parallelTextDisplayed && !callbackCheckpointBlocked
                             messageMenu.invalidate()
                             scheduleAutomaticAdvance()
                         }
@@ -1467,9 +1479,26 @@ class MainActivity : Activity() {
                             val fields = event.split('\t')
                             gesturesDisabled = fields[1].toBooleanStrict()
                             dataActionsDisabled = fields[2].toBooleanStrict()
-                            saveButton.isEnabled = !dataActionsDisabled && waitId != null
+                            saveButton.isEnabled = !dataActionsDisabled && waitId != null && !parallelTextDisplayed && !callbackCheckpointBlocked
                             loadButton.isEnabled = !dataActionsDisabled
                             messageMenu.invalidate()
+                        }
+                        "L" -> {
+                            callbackCheckpointBlocked = !event.substringAfter('\t').toBooleanStrict()
+                            saveButton.isEnabled = !dataActionsDisabled && waitId != null && !parallelTextDisplayed && !callbackCheckpointBlocked
+                            messageMenu.invalidate()
+                        }
+                        "W" -> {
+                            val fields = event.split('\t')
+                            finishTextReveal()
+                            if (fields[2].toBooleanStrict()) subtitle.text = ""
+                            waitId = fields[1].toLong()
+                            subtitle.visibility = if (dialogueHidden) android.view.View.INVISIBLE else android.view.View.VISIBLE
+                            subtitle.isClickable = true
+                            saveButton.isEnabled = !dataActionsDisabled && !parallelTextDisplayed && !callbackCheckpointBlocked
+                            status.text = "真实脚本 · PC $currentPc · 点击字幕继续"
+                            messageMenu.invalidate()
+                            scheduleAutomaticAdvance()
                         }
                         "Q" -> {
                             try {
@@ -1659,6 +1688,7 @@ class MainActivity : Activity() {
                     return@setOnClickListener
                 }
                 val id = waitId ?: return@setOnClickListener
+                android.util.Log.d("AdvHDInput", "subtitle advance id=$id pc=$currentPc script=$currentScript playback=$playback callback_checkpoint_blocked=$callbackCheckpointBlocked")
                 waitId = null
                 lastVoiceEvent = null
                 messageMenu.invalidate()
@@ -1717,7 +1747,7 @@ class MainActivity : Activity() {
                 2 -> waitId != null && !gesturesDisabled && (displayedWasSeen || settings.getBoolean("skip_all", false))
                 3 -> waitId != null && !gesturesDisabled
                 4 -> waitId != null && lastVoiceEvent != null
-                7, 9 -> waitId != null && !dataActionsDisabled && !parallelTextDisplayed
+                7, 9 -> waitId != null && !dataActionsDisabled && !parallelTextDisplayed && !callbackCheckpointBlocked
                 8 -> waitId != null && !dataActionsDisabled && checkpointPc(0) != null
                 10 -> waitId != null && !dataActionsDisabled && (1..90).any { checkpointPc(it) != null }
                 else -> false
@@ -1875,7 +1905,7 @@ class MainActivity : Activity() {
                 speaker.visibility = if (speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
             } else messageAction(6)
             1 -> if (!dialogueHidden) messageAction(1)
-            2 -> if (!dialogueHidden && !dataActionsDisabled && !parallelTextDisplayed) messageAction(9)
+            2 -> if (!dialogueHidden && !dataActionsDisabled && !parallelTextDisplayed && !callbackCheckpointBlocked) messageAction(9)
             3 -> if (!dialogueHidden && !dataActionsDisabled && (1..90).any { checkpointPc(it) != null }) messageAction(10)
         }
         return true

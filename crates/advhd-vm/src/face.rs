@@ -20,6 +20,8 @@ impl NativeScriptVm<'_, '_> {
         &mut self,
         host: &mut H,
     ) -> Result<ScriptStepOutcome, FaceError<H::Error>> {
+        self.validate_callback_instruction()
+            .map_err(FaceError::Session)?;
         if self.parallel_wait_pending() {
             return self.step(|_| None).map_err(FaceError::Session);
         }
