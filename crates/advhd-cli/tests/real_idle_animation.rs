@@ -75,6 +75,16 @@ fn original_looping_layer_keeps_moving_during_text_input_wait() {
 #[test]
 #[ignore = "constructed script using licensed original PNA frames; not a natural story path"]
 fn constructed_mode0_pna_animates_and_finishes_during_an_ordinary_text_wait() {
+    run_pna_idle_fixture(false);
+}
+
+#[test]
+#[ignore = "constructed transformed script using licensed cropped PNA frames"]
+fn constructed_cropped_pna_keeps_parent_rotation_and_scale_during_text_wait() {
+    run_pna_idle_fixture(true);
+}
+
+fn run_pna_idle_fixture(transformed: bool) {
     use advhd_archive::WillV2Archive;
     use advhd_script::{Decoder, Footer8Envelope, Profile};
     use std::{fs, path::PathBuf};
@@ -82,6 +92,9 @@ fn constructed_mode0_pna_animates_and_finishes_during_an_ordinary_text_wait() {
     impl Drop for Fixture {
         fn drop(&mut self) {
             fs::remove_file(self.0.join("AdvHD.cmv")).unwrap();
+            if self.0.join("Rio.arc").exists() {
+                fs::remove_file(self.0.join("Rio.arc")).unwrap();
+            }
             fs::remove_dir(&self.0).unwrap();
         }
     }
@@ -117,12 +130,71 @@ fn constructed_mode0_pna_animates_and_finishes_during_an_ordinary_text_wait() {
     body[tail + 10] = 0;
     body[0x29c] = 0x06;
     body[0x29d..0x2a1].copy_from_slice(&0x8acu32.to_le_bytes());
+    if transformed {
+        // Select the original three-frame cropped resource. The four-key registration
+        // fixture below repeats its final frame instead of requesting nonexistent frame 3.
+        let names: Vec<_> = body[0x21d..0x247]
+            .windows(7)
+            .enumerate()
+            .filter_map(|(i, value)| (value == b"ANA039A").then_some(0x21d + i))
+            .collect();
+        assert_eq!(names.len(), 2);
+        for start in names.into_iter().take(1) {
+            body[start..start + 7].copy_from_slice(b"ANA010A");
+        }
+        let mut setters = Vec::new();
+        for (property, values) in [(1u8, [0.0f32, 0.0, 30.0, 0.0]), (2, [1.2, 0.8, 1.0, 0.0])] {
+            setters.extend_from_slice(b"\x46st02\0");
+            setters.extend_from_slice(&[property, 0, 0]);
+            for value in values {
+                setters.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        setters.push(0x06);
+        setters.extend_from_slice(&0x8acu32.to_le_bytes());
+        body[0x29d..0x2a1].copy_from_slice(&0x4e8u32.to_le_bytes());
+        body[0x4e8..0x548].fill(0x00);
+        body[0x4e8..0x4e8 + setters.len()].copy_from_slice(&setters);
+    }
     for (out, value) in bytes[offset..offset + body.len()].iter_mut().zip(body) {
         *out = value.rotate_left(2);
     }
-    let dir = std::env::temp_dir().join(format!("advhd-pna-text-idle-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "advhd-pna-text-idle-{}-{transformed}",
+        std::process::id()
+    ));
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("AdvHD.cmv"), bytes).unwrap();
+    if transformed {
+        let mut calls = fs::read(&files.calls).unwrap();
+        let archive = WillV2Archive::parse(&calls).unwrap();
+        let entry = archive
+            .entries()
+            .iter()
+            .find(|e| e.name().eq_ignore_ascii_case("ANA039A.ws2"))
+            .unwrap();
+        let offset = entry.payload_offset();
+        let envelope = Footer8Envelope::split_raw(entry.raw_payload()).unwrap();
+        let mut body: Vec<_> = envelope
+            .encoded_body
+            .iter()
+            .map(|b| b.rotate_right(2))
+            .collect();
+        let mut decoder = Decoder::new(&body, Profile::AdvHd19910Candidate);
+        let mut patches = Vec::new();
+        while let Some(i) = decoder.next_instruction().unwrap() {
+            if i.opcode == 0x51 && body[i.next_pc - 7..i.next_pc - 5] == 3i16.to_le_bytes() {
+                patches.push(i.next_pc - 7);
+            }
+        }
+        assert_eq!(patches.len(), 1);
+        body[patches[0]..patches[0] + 2].copy_from_slice(&2i16.to_le_bytes());
+        for (out, value) in calls[offset..offset + body.len()].iter_mut().zip(body) {
+            *out = value.rotate_left(2);
+        }
+        fs::write(dir.join("Rio.arc"), calls).unwrap();
+        files.calls = dir.join("Rio.arc");
+    }
     let fixture = Fixture(dir);
     files.opening = fixture.0.join("AdvHD.cmv");
     let held = Cell::new(false);
@@ -183,5 +255,9 @@ fn constructed_mode0_pna_animates_and_finishes_during_an_ordinary_text_wait() {
     assert_eq!(next.get(), Some(0x913));
     assert!(frames.borrow().len() >= 3);
     assert_eq!(finals.get(), 1);
-    println!("Constructed original PNA mode0 crossed to unchanged text PC2278, advanced {} distinct native frames, emitted exactly one forced final frame, kept input pending for 128 ticks and clicked once to PC2323. final_hash={}",frames.borrow().len(),final_hash.get().unwrap());
+    assert_eq!(
+        final_hash.get(),
+        Some(if transformed { 639440356 } else { 697668925 })
+    );
+    println!("Constructed original PNA mode0 transformed={transformed} crossed to unchanged text PC2278, advanced {} distinct native frames, emitted exactly one forced final frame, kept input pending for 128 ticks and clicked once to PC2323. final_hash={}",frames.borrow().len(),final_hash.get().unwrap());
 }

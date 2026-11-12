@@ -1,5 +1,5 @@
 //! CPU still-frame reference for the development probe. No platform APIs.
-//! Positive scale and planar rotation with nearest-neighbour CPU sampling.
+//! Signed scale and planar rotation with nearest-neighbour CPU sampling.
 
 #[derive(Clone)]
 pub struct Frame {
@@ -947,7 +947,7 @@ impl Frame {
         effects: &[advhd_vm::LayerEffect],
         mask: Mask<'_>,
     ) {
-        self.draw_layer::<true>((size, rgba), transform, paint, effects, mask, None);
+        self.draw_layer::<true, true>((size, rgba), transform, paint, effects, mask, None);
     }
 
     pub(crate) fn standard_cached(
@@ -959,7 +959,7 @@ impl Frame {
         mask: Mask<'_>,
         cache: &mut LayerFilterCache,
     ) {
-        self.draw_layer::<true>(
+        self.draw_layer::<true, true>(
             ([image.width(), image.height()], image.rgba()),
             transform,
             paint,
@@ -969,7 +969,7 @@ impl Frame {
         );
     }
 
-    fn draw_layer<const CLIP_BOUNDS: bool>(
+    fn draw_layer<const CLIP_BOUNDS: bool, const FAST_TRANSLATION: bool>(
         &mut self,
         (size, rgba): ([u32; 2], &[u8]),
         transform: LayerTransform,
@@ -999,10 +999,31 @@ impl Frame {
             return;
         }
         assert!(color.iter().all(|value| value.is_finite()));
+        assert!(z_degrees.is_finite());
+        // Integral translation at unit scale maps complete source rows directly.
+        // Keep the generic inverse sampler available as the pixel reference.
+        // Within this range all half-pixel coordinates in that sampler are exact.
+        if FAST_TRANSLATION
+            && scale == [1.0; 2]
+            && z_degrees == 0.0
+            && position
+                .iter()
+                .all(|v| v.fract() == 0.0 && v.abs() <= 1_048_576.0)
+            && [w, h, self.width, self.height]
+                .into_iter()
+                .all(|v| v <= 1_048_576)
+            && color == [1.0; 4]
+            && !additive
+            && source_rect.is_none()
+            && effects.is_empty()
+            && mask.is_none()
+        {
+            self.draw_translated(size, rgba, position.map(|v| v as i64));
+            return;
+        }
         let left = position[0] + w as f32 * 0.5 * (1.0 - scale[0]);
         let top = position[1] + h as f32 * 0.5 * (1.0 - scale[1]);
         let centre = [w as f32 * 0.5, h as f32 * 0.5];
-        assert!(z_degrees.is_finite());
         // Native 48B647 multiplies degrees by this f32 radians coefficient.
         let (sin, cos) = (z_degrees * f32::from_bits(0x3c8efa35)).sin_cos();
         let corners = [
@@ -1207,6 +1228,36 @@ impl Frame {
         }
     }
 
+    fn draw_translated(&mut self, [w, h]: [u32; 2], rgba: &[u8], [dx, dy]: [i64; 2]) {
+        let x0 = dx.max(0);
+        let x1 = (dx + i64::from(w)).min(i64::from(self.width));
+        if x0 >= x1 {
+            return;
+        }
+        let count = (x1 - x0) as usize;
+        for y in dy.max(0)..(dy + i64::from(h)).min(i64::from(self.height)) {
+            let source = (((y - dy) * i64::from(w) + x0 - dx) * 4) as usize;
+            let destination = (y * i64::from(self.width) + x0) as usize;
+            let src = &rgba[source..source + count * 4];
+            let dst = &mut self.argb[destination..destination + count];
+            for (sample, pixel) in src.as_chunks::<4>().0.iter().zip(dst) {
+                let a = u32::from(sample[3]);
+                if a == 255 {
+                    *pixel = i32::from_be_bytes([255, sample[0], sample[1], sample[2]]);
+                } else if a == 0 {
+                    *pixel |= 0xff000000u32.cast_signed();
+                } else {
+                    let old = *pixel as u32;
+                    let mix = |channel: usize, shift: u32| {
+                        (u32::from(sample[channel]) * a + ((old >> shift) & 255) * (255 - a) + 127)
+                            / 255
+                    };
+                    *pixel = (0xff000000 | mix(0, 16) << 16 | mix(1, 8) << 8 | mix(2, 0)) as i32;
+                }
+            }
+        }
+    }
+
     fn composite_effects(
         &mut self,
         source: Vec<u8>,
@@ -1337,18 +1388,6 @@ fn unpack_rgb(pixel: i32) -> [f32; 3] {
     [red, green, blue].map(f32::from)
 }
 
-pub(crate) fn child_offset(
-    canvas: [u32; 2],
-    part: [u32; 2],
-    origin: [f32; 2],
-    scale: [f32; 2],
-) -> [f32; 2] {
-    std::array::from_fn(|axis| {
-        origin[axis] * scale[axis]
-            + (canvas[axis] as f32 - part[axis] as f32) * 0.5 * (1.0 - scale[axis])
-    })
-}
-
 fn pack_rgb(rgb: [f32; 3]) -> i32 {
     let [red, green, blue] = rgb.map(|v| v.round() as u8);
     i32::from_be_bytes([255, red, green, blue])
@@ -1376,6 +1415,116 @@ fn sample_mask_red(mask: &advhd_image::DecodedImage, u: f32, v: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integral_translation_matches_generic_pixels_for_every_alpha() {
+        let size = [256, 3];
+        let rgba: Vec<u8> = (0..768u32)
+            .flat_map(|i| [(i * 73) as u8, (i * 151) as u8, (i * 43) as u8, i as u8])
+            .collect();
+        for position in [
+            [0.0, 0.0],
+            [-123.0, -1.0],
+            [127.0, 3.0],
+            [0.0, -3.0],
+            [-256.0, 0.0],
+            [273.0, 0.0],
+            [1_048_576.0, 0.0],
+            [-1_048_576.0, 0.0],
+        ] {
+            let transform = LayerTransform {
+                position,
+                scale: [1.0; 2],
+                z_degrees: 0.0,
+            };
+            let paint = LayerPaint {
+                color: [1.0; 4],
+                additive: false,
+                source_rect: None,
+            };
+            let mut fast = Frame::black(273, 5);
+            for (i, pixel) in fast.argb.iter_mut().enumerate() {
+                *pixel = (i as u32).wrapping_mul(0x71935743) as i32;
+            }
+            let mut reference = fast.clone();
+            fast.draw_layer::<true, true>((size, &rgba), transform, paint, &[], None, None);
+            reference.draw_layer::<true, false>((size, &rgba), transform, paint, &[], None, None);
+            assert_eq!(fast.argb, reference.argb, "position={position:?}");
+        }
+    }
+
+    /// Run with cargo test -p advhd-probe --release benchmark_integral_translation -- --ignored --nocapture
+    #[test]
+    #[ignore = "release-only software composition benchmark"]
+    fn benchmark_integral_translation() {
+        use std::{hint::black_box, time::Instant};
+        fn measure<const FAST: bool>(size: [u32; 2], rgba: &[u8], position: [f32; 2]) -> f64 {
+            let mut frame = Frame::black(1280, 720);
+            let mut samples = Vec::new();
+            for _ in 0..11 {
+                let start = Instant::now();
+                for _ in 0..16 {
+                    frame.draw_layer::<true, FAST>(
+                        (size, black_box(rgba)),
+                        LayerTransform {
+                            position,
+                            scale: [1.0; 2],
+                            z_degrees: 0.0,
+                        },
+                        LayerPaint {
+                            color: [1.0; 4],
+                            additive: false,
+                            source_rect: None,
+                        },
+                        &[],
+                        None,
+                        None,
+                    );
+                    black_box(&frame.argb);
+                }
+                samples.push(start.elapsed().as_secs_f64() * 1000.0 / 16.0);
+            }
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        }
+        for (name, size, position, opaque) in [
+            ("opaque_background", [1280, 720], [0.0, 0.0], true),
+            ("alpha_character", [640, 720], [320.0, 0.0], false),
+            ("alpha_icon", [128, 128], [800.0, 80.0], false),
+        ] {
+            let rgba: Vec<u8> = (0..size[0] * size[1])
+                .flat_map(|i| {
+                    [
+                        (i * 73) as u8,
+                        (i * 151) as u8,
+                        (i * 43) as u8,
+                        if opaque { 255 } else { i as u8 },
+                    ]
+                })
+                .collect();
+            let transform = LayerTransform {
+                position,
+                scale: [1.0; 2],
+                z_degrees: 0.0,
+            };
+            let paint = LayerPaint {
+                color: [1.0; 4],
+                additive: false,
+                source_rect: None,
+            };
+            let mut reference = Frame::black(1280, 720);
+            let mut fast = reference.clone();
+            reference.draw_layer::<true, false>((size, &rgba), transform, paint, &[], None, None);
+            fast.draw_layer::<true, true>((size, &rgba), transform, paint, &[], None, None);
+            assert_eq!(fast.argb, reference.argb);
+            let generic = measure::<false>(size, &rgba, position);
+            let optimized = measure::<true>(size, &rgba, position);
+            println!(
+                "{name}: generic={generic:.3} ms optimized={optimized:.3} ms speedup={:.2}x",
+                generic / optimized
+            );
+        }
+    }
 
     #[test]
     fn signed_quad_bounds_match_full_canvas_inverse_sampling() {
@@ -1418,7 +1567,7 @@ mod tests {
                             };
                             let mut clipped = Frame::black(8, 7);
                             let mut reference = clipped.clone();
-                            clipped.draw_layer::<true>(
+                            clipped.draw_layer::<true, true>(
                                 ([4, 3], &pixels),
                                 transform,
                                 paint,
@@ -1426,7 +1575,7 @@ mod tests {
                                 mask,
                                 None,
                             );
-                            reference.draw_layer::<false>(
+                            reference.draw_layer::<false, false>(
                                 ([4, 3], &pixels),
                                 transform,
                                 paint,
@@ -1457,7 +1606,7 @@ mod tests {
         let canvas = [1280, 720];
         let scale = [1.05; 2];
         let top_left = |part: [u32; 2], origin| {
-            let offset = child_offset(canvas, part, origin, scale);
+            let offset = crate::pna_transform::child_offset(canvas, part, origin, scale, 0.0);
             std::array::from_fn::<_, 2, _>(|axis| {
                 offset[axis] + part[axis] as f32 * 0.5 * (1.0 - scale[axis])
             })

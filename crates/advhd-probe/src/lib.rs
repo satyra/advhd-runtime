@@ -6,6 +6,7 @@ mod frame;
 mod lua_menu;
 mod menu;
 pub mod menu_layers;
+mod pna_transform;
 use advhd_archive::WillV2Archive;
 use advhd_script::{Decoder, Footer8Envelope, Profile};
 pub use frame::{CapturedTransition, Frame, MaskedTransition};
@@ -668,18 +669,14 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     if selected.origin != [0, 0] || (size[0], size[1]) != *canvas {
                         // Native 489A7E reads signed offsets from the image record,
                         // and 489AA4/489AD7 write them to the child position.
-                        assert_eq!(
-                            [g.vectors[2][0], g.vectors[2][1], g.vectors[1][2]],
-                            [1.0, 1.0, 0.0],
-                            "transformed cropped PNA frame at PC {pc}"
-                        );
                         // 4D36DF builds the parent canvas transform, then
                         // 4D3766 supplies it to the child's drawing path.
-                        offset = crate::frame::child_offset(
+                        offset = crate::pna_transform::child_offset(
                             [canvas.0, canvas.1],
                             size,
                             offset,
-                            [camera_x, camera_y],
+                            [g.vectors[2][0] * camera_x, g.vectors[2][1] * camera_y],
+                            g.vectors[1][2],
                         );
                     }
                     (size, image.rgba(), offset)

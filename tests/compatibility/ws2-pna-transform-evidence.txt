@@ -1,0 +1,11 @@
+# Native 48AA10 + D3DX9 matrix stack; EXE sha256 f3826cfc878aec4fee75b624fd8b04245e5bd26b915f6ca78836dfa8ae9c59b1
+# Columns: canvasW canvasH partW partH originX originY combinedScaleX combinedScaleY roll transformedChildCenterX transformedChildCenterY
+# Parent position is zero; yaw/pitch zero; combinedScale already includes camera scale.
+# Child center=(origin+part/2); origin100,40 part400x300 => center300,190.
+# Machine-code oracle: D:/codex/analysis/round91-pna-transform-oracle.py; this stores numeric observations only.
+1280 720 400 300 100 40 1.00000000 1.00000000 0 300.000004470 189.999969732
+1280 720 400 300 100 40 1.20000000 0.80000000 0 231.999983788 224.000010118
+1280 720 400 300 100 40 1.00000000 1.00000000 30 260.551381335 382.775569987
+1280 720 400 300 100 40 1.20000000 0.80000000 30 184.661656618 378.220504588
+1280 720 400 300 100 40 -1.26000000 0.72000000 -30 903.905207068 131.598461252
+1280 720 400 300 100 40 0.00000000 0.80000000 90 640.000000000 631.999972127

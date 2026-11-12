@@ -42,9 +42,27 @@ final class IdleAnimationScenario {
             require(!field("parallelTextDisplayed").getBoolean(current),"Ordinary animated text was classified as script parallel");
             Object[] inputWait=new Object[1];test.runOnMainSync(()->inputWait[0]=get(current,"waitId"));Object wait=inputWait[0];
             Thread.sleep(2000); // Let initial text/scene events drain before measuring wall time.
+            Bitmap[] captures=new Bitmap[2];int[][] capturePixels=new int[1][];
+            if(args.containsKey("capture_isolation"))test.runOnMainSync(()->{
+                captures[0]=(Bitmap)get(current,"capturedFrame");
+                Bitmap source=((BitmapDrawable)((android.widget.ImageView)get(current,"background")).getDrawable()).getBitmap();
+                int[] raw=new int[source.getWidth()*source.getHeight()+2];raw[0]=source.getWidth();raw[1]=source.getHeight();
+                source.getPixels(raw,2,source.getWidth(),0,0,source.getWidth(),source.getHeight());
+                captures[1]=(Bitmap)invoke(current,"nativeBitmap",new Class<?>[]{int[].class},(Object)raw);
+                try{field("capturedFrame").set(current,captures[1]);}catch(ReflectiveOperationException e){throw new RuntimeException(e);}
+                require(captures[1]!=source,"Transition capture aliases the live scene bitmap");
+                capturePixels[0]=Arrays.copyOfRange(raw,2,raw.length);
+            });
             android.util.Log.i("AdvHDQA","idle benchmark begin");
             Set<Integer> moving=frames(test,current,80,100);
             android.util.Log.i("AdvHDQA","idle benchmark end");
+            if(args.containsKey("capture_isolation"))test.runOnMainSync(()->{
+                Bitmap capture=captures[1];int[] after=new int[capturePixels[0].length];
+                capture.getPixels(after,0,capture.getWidth(),0,0,capture.getWidth(),capture.getHeight());
+                require(Arrays.equals(capturePixels[0],after),"Live scene updates overwrote the transition capture");
+                try{field("capturedFrame").set(current,captures[0]);}catch(ReflectiveOperationException e){throw new RuntimeException(e);}
+                android.util.Log.i("AdvHDQA","Constructed independent C-path transition capture remained unchanged across animated scene updates");
+            });
             require(moving.size()>1,"Original MANPU_IKARI_S remained frozen during the text wait");
             captureSceneFrames(test,current,restore?"cold":"live");
             for(int index=0;index<2;index++) {

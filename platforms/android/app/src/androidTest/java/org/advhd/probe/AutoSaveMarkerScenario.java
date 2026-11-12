@@ -20,6 +20,7 @@ final class AutoSaveMarkerScenario {
         Bundle result = new Bundle();
         boolean prepareOnly = arguments.containsKey("marker_prepare_only");
         boolean pnaIdle = arguments.containsKey("pna_idle_archive");
+        boolean pnaCalls = pnaIdle && arguments.containsKey("pna_calls_archive");
         SharedPreferences saves = test.getTargetContext().getSharedPreferences("opening_checkpoint_v1", 0);
         SharedPreferences settings = test.getTargetContext().getSharedPreferences("player_settings", 0);
         Map<String, ?> originalSaves = new HashMap<>(saves.getAll());
@@ -33,14 +34,14 @@ final class AutoSaveMarkerScenario {
             File original = (File) root.get(activity);
             Files.createDirectories(fixture.toPath());
             for (File resource : original.listFiles()) {
-                if (resource.isFile() && !resource.getName().equals("AdvHD.cmv") && (pnaIdle || !resource.getName().equals("Rio.arc"))) {
+                if (resource.isFile() && !resource.getName().equals("AdvHD.cmv") && ((pnaIdle && !pnaCalls) || !resource.getName().equals("Rio.arc"))) {
                     Files.createSymbolicLink(new File(fixture, resource.getName()).toPath(), resource.toPath());
                 }
             }
             Files.copy(new File(arguments.getString(pnaIdle ? "pna_idle_archive" : "marker_archive")).toPath(),
                     new File(fixture, "AdvHD.cmv").toPath(), StandardCopyOption.COPY_ATTRIBUTES);
-            if (!pnaIdle) {
-                Files.copy(new File(arguments.getString("marker_calls_archive")).toPath(),
+            if (!pnaIdle || pnaCalls) {
+                Files.copy(new File(arguments.getString(pnaCalls ? "pna_calls_archive" : "marker_calls_archive")).toPath(),
                         new File(fixture, "Rio.arc").toPath(), StandardCopyOption.COPY_ATTRIBUTES);
             }
             root.set(activity, fixture);
