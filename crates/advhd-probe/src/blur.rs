@@ -84,12 +84,12 @@ pub(crate) fn bloom_square_rgba8(source: &[u8], output: &mut [u8], size: [u32; 2
     }
 }
 
-fn filter_pass_rgba8(
+fn filter_pass_rgba8<const N: usize>(
     source: &[u8],
     output: &mut [u8],
     size: [u32; 2],
     direction: BlurDirection,
-    taps: &[(isize, f32)],
+    taps: &[(isize, f32); N],
     gain: f32,
 ) {
     let [width, height] = size.map(|n| n as usize);
@@ -98,24 +98,41 @@ fn filter_pass_rgba8(
     assert_eq!(source.len(), bytes);
     assert_eq!(output.len(), bytes);
 
-    let (inner_len, outer_len, inner_stride, outer_stride) = match direction {
-        BlurDirection::Horizontal => (width, height, 4, width * 4),
-        BlurDirection::Vertical => (height, width, width * 4, 4),
+    let source = source.as_chunks::<4>().0;
+    let output = output.as_chunks_mut::<4>().0;
+    let weights = taps.map(|(_, weight)| weight);
+    let sample_indices = |length: usize, stride: usize| {
+        (0..length)
+            .map(|index| {
+                taps.map(|(offset, _)| index.saturating_add_signed(offset).min(length - 1) * stride)
+            })
+            .collect::<Vec<_>>()
     };
-    for outer in 0..outer_len {
-        let start = outer * outer_stride;
-        for inner in 0..inner_len {
-            let mut sums = [0.0f32; 4];
-            for &(offset, weight) in taps {
-                let sample = inner.saturating_add_signed(offset).min(inner_len - 1);
-                let index = start + sample * inner_stride;
-                for (sum, channel) in sums.iter_mut().zip(&source[index..index + 4]) {
-                    *sum += f32::from(*channel) * weight;
+    let pixel = |base: usize, indices: &[usize; N]| {
+        let mut sums = [0.0f32; 4];
+        for (&index, weight) in indices.iter().zip(weights) {
+            let sample = source[base + index];
+            for channel in 0..4 {
+                sums[channel] += f32::from(sample[channel]) * weight;
+            }
+        }
+        sums.map(|sum| (sum * gain).round() as u8)
+    };
+    match direction {
+        BlurDirection::Horizontal => {
+            let columns = sample_indices(width, 1);
+            for (row, destination) in output.chunks_exact_mut(width).enumerate() {
+                for (out, indices) in destination.iter_mut().zip(&columns) {
+                    *out = pixel(row * width, indices);
                 }
             }
-            let index = start + inner * inner_stride;
-            for (channel, sum) in output[index..index + 4].iter_mut().zip(sums) {
-                *channel = (sum * gain).round() as u8;
+        }
+        BlurDirection::Vertical => {
+            let rows = sample_indices(height, width);
+            for (destination, indices) in output.chunks_exact_mut(width).zip(&rows) {
+                for (column, out) in destination.iter_mut().enumerate() {
+                    *out = pixel(column, indices);
+                }
             }
         }
     }

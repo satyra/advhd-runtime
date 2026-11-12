@@ -1,5 +1,7 @@
 package org.advhd.probe
 
+import android.view.KeyEvent
+
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
@@ -19,6 +21,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.widget.ImageView
 import android.widget.FrameLayout
 import android.view.Gravity
+import android.view.Choreographer
 import android.view.animation.LinearInterpolator
 import android.widget.Button
 import android.widget.ArrayAdapter
@@ -36,7 +39,7 @@ import kotlin.math.roundToInt
  */
 class MainActivity : Activity() {
     companion object { init { System.loadLibrary("advhd_android_probe") } }
-    private external fun nativeStart(root: String, script: String, restoreTo: Int, choices: String, foreground: Boolean)
+    private external fun nativeStart(root: String, script: String, restoreTo: Int, restoreMarker: Int, choices: String, foreground: Boolean)
     private external fun nativeChoose(pc: Int, id: Int)
     private external fun nativeForeground(foreground: Boolean)
     private external fun nativePoll(): String
@@ -45,7 +48,32 @@ class MainActivity : Activity() {
     private external fun nativeStop()
     private external fun nativeMovieResult(pixels: IntArray?, error: String?)
     private external fun nativeSystemSound(root: String, cue: String): String
+    private external fun nativeTitleEntrance(root: String, effect: Int): String
+    private external fun nativeSettingsButtons(root: String, page: Int, effect: Int, skipAll: Boolean, readColor: Boolean, releaseOptions: Int, clickVoice: Boolean, drawSkipIcon: Boolean, secondaryButton: Int, aspect: Int, cursor: Int, character: Int, dataPage: Int, gestureDisabled: Boolean, fullscreen: Boolean, editMask: Int, playInBackground: Boolean, enablePan: Boolean, confirmMask: Int, mouseAutoMove: Boolean): IntArray
+    private external fun nativeGestureArtwork(root: String): IntArray
+    private external fun nativeGestureAssign(root: String, current: IntArray, before: Int, target: Int, action: Int): IntArray
+    private external fun nativeShortcutArtwork(root: String): IntArray
+    private external fun nativeDataPageArtwork(root: String, tab: Int): IntArray
+    private external fun nativeDeleteAction(root: String, tab: Int, page: Int, action: Int, editing: Boolean, marked: IntArray): IntArray
+    private external fun nativeDataPageAction(root: String, tab: Int, page: Int, action: Int, exists: Boolean): IntArray
+    private external fun nativeSkipIndicator(root: String, skipAll: Boolean, releaseAtChoice: Boolean): IntArray
+    private external fun nativeSettingsPageOne(root: String, hasResume: Boolean): IntArray
+    private external fun nativeVolumeScreen(root: String, character: Int): IntArray
+    private external fun nativeVolumeAction(root: String, action: Int, percent: Int, character: Int): Int
+    private external fun nativeVoiceCharacter(slot: String): Int
+    private external fun nativeAudioSample(root: String, action: Int, character: Int): String
+    private external fun nativeEffectSpeed(mode: Int)
+    private external fun nativeClickVoice(enabled: Boolean)
+    private external fun nativeEffectDuration(duration: Long): Long
+    private external fun nativeSettingsDefaults(root: String): String
+    private external fun nativeSettingsAction(root: String, action: Int, checked: Boolean): Int
+    private external fun nativeOpacityScreen(root: String): IntArray
+    private external fun nativeOpacityCallback(root: String, percent: Int): IntArray
+    private external fun nativeTextSpeed(root: String, action: Int, percent: Int): Int
+    private external fun nativeAutoWait(percent: Int, units: Int): Long
+    private external fun nativeGlyphDelay(percent: Int): Int
     private external fun nativeSystemArtwork(root: String, title: Boolean): IntArray
+    private external fun nativeMenu(root: String, title: Boolean): IntArray
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var status: TextView
     private lateinit var subtitle: TextView
@@ -53,14 +81,28 @@ class MainActivity : Activity() {
     private lateinit var background: ImageView
     private var movie: MoviePlayback? = null
     private var titleBackground: Bitmap? = null
+    private var titleEntrance: ValueAnimator? = null
     private lateinit var transitionOverlay: ImageView
     private lateinit var messageBackground: ImageView
+    private lateinit var sceneView: FrameLayout
+    private lateinit var virtualMouse: AppMouseCursor
+    private val hidePointer = Runnable {
+        virtualMouse.hide()
+        android.util.Log.d("AdvHDMenu", "Original cursor hidden")
+    }
+    private lateinit var skipIndicator: ImageView
+    private val skipBitmaps = mutableMapOf<Pair<Boolean, Boolean>, Bitmap>()
+    private lateinit var titleMenu: OriginalMenu
+    private lateinit var messageMenu: OriginalMenu
+    private var messageMenuReady = false
+    private var lastVoiceEvent: String? = null
     private var originalMessageBackground = false
     private var messageScale = 1f
     private var capturedFrame: Bitmap? = null
     private var crossfade: ValueAnimator? = null
     private lateinit var saveButton: Button
     private lateinit var loadButton: Button
+    private lateinit var hostMenuButton: Button
     private var waitId: Long? = null
     private var currentPc: Int? = null
     private var currentScript = "CO_01"
@@ -72,6 +114,7 @@ class MainActivity : Activity() {
     private var parallelTextDisplayed = false
     private var gesturesDisabled = false
     private var restorePc: Int? = null
+    private var restoreMarker = 0
     private val dialogueHistory = mutableListOf<String>()
     private var currentSpeaker = ""
     private val restoredSounds = mutableMapOf<String, String>()
@@ -90,8 +133,16 @@ class MainActivity : Activity() {
             "${file.length()}@${file.lastModified()}"
         }
 
-    private enum class Playback { Manual, Automatic, ReadOnly }
+    private enum class Playback { Manual, Automatic, ReadOnly, SkipAll }
     private var playback = Playback.Manual
+    private var settingsOpen = false
+    private var gestureStartX = 0f
+    private var gestureStartY = 0f
+    private var gestureStartedAt = 0L
+    private fun gestureAssignments(): IntArray =
+        intArrayOf(6, 0, 5, 2).mapIndexed { index, value -> settings.getInt("gesture_${index + 1}", value) }.toIntArray()
+    private var textReveal: ValueAnimator? = null
+    private var revealingText = ""
     private var displayedWasSeen = false
     private var seenIdentity = ""
     private var seenPages = mutableSetOf<String>()
@@ -108,19 +159,497 @@ class MainActivity : Activity() {
     }
 
     private fun mayAdvanceAutomatically(): Boolean =
-        playback != Playback.Manual && foreground && hasWindowFocus() &&
+        playback != Playback.Manual && foreground && !settingsOpen &&
+            (hasWindowFocus() || !activityResumed && playInBackground()) && textReveal == null &&
             waitId != null && subtitle.visibility == android.view.View.VISIBLE &&
             (playback != Playback.ReadOnly || displayedWasSeen)
 
     private fun scheduleAutomaticAdvance() {
+        refreshSkipIndicator()
         handler.removeCallbacks(automaticAdvance)
         if (mayAdvanceAutomatically()) {
-            val delay = if (playback == Playback.ReadOnly) 250 else settings.getInt("auto_seconds", 3) * 1000
-            handler.postDelayed(automaticAdvance, delay.toLong())
+            val delay = when {
+                playback != Playback.Automatic -> 250L
+                !originalMessageBackground -> settings.getInt("auto_seconds", 3) * 1000L
+                else -> nativeAutoWait(settings.getInt("auto_speed", 80), subtitle.text.length)
+            }
+            handler.postDelayed(automaticAdvance, delay)
         }
     }
 
-    private fun showSettings() {
+    private fun refreshSkipIndicator() {
+        if (!::skipIndicator.isInitialized) return
+        val skipping = playback == Playback.SkipAll || playback == Playback.ReadOnly
+        if (!skipping || !settings.getBoolean("draw_skip_icon", true) ||
+            !running || dialogueHidden || !originalMessageBackground) {
+            skipIndicator.visibility = android.view.View.GONE
+            return
+        }
+        val state = (playback == Playback.SkipAll) to settings.getBoolean("release_skip_at_choice", false)
+        val bitmap = skipBitmaps.getOrPut(state) {
+            val data = nativeSkipIndicator(gameRoot.absolutePath, state.first, state.second)
+            val overlay = Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(overlay)
+            var offset = 0
+            while (offset < data.size) {
+                val x = data[offset++]
+                val y = data[offset++]
+                val width = data[offset++]
+                val height = data[offset++]
+                val sprite = Bitmap.createBitmap(data, offset, width, width, height, Bitmap.Config.ARGB_8888)
+                canvas.drawBitmap(sprite, x.toFloat(), y.toFloat(), null)
+                offset += width * height
+            }
+            overlay
+        }
+        skipIndicator.setImageBitmap(bitmap)
+        skipIndicator.visibility = android.view.View.VISIBLE
+    }
+
+    private fun finishTextReveal(): Boolean {
+        val animation = textReveal ?: return false
+        textReveal = null
+        animation.cancel()
+        subtitle.text = revealingText
+        return true
+    }
+
+    private fun showDialogueText(text: String, immediate: Boolean) {
+        finishTextReveal()
+        val delay = nativeGlyphDelay(settings.getInt("message_speed", 95))
+        val count = text.codePointCount(0, text.length)
+        if (immediate || delay == 0 || count <= 1 || playback == Playback.SkipAll || playback == Playback.ReadOnly) {
+            subtitle.text = text
+            return
+        }
+        revealingText = text
+        subtitle.text = text.substring(0, text.offsetByCodePoints(0, 1))
+        val animation = ValueAnimator.ofInt(1, count).apply {
+            duration = (count - 1).toLong() * delay
+            interpolator = LinearInterpolator()
+            addUpdateListener {
+                subtitle.text = text.substring(0, text.offsetByCodePoints(0, it.animatedValue as Int))
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(ended: Animator) {
+                    if (textReveal !== ended) return
+                    textReveal = null
+                    subtitle.text = text
+                    scheduleAutomaticAdvance()
+                }
+            })
+        }
+        textReveal = animation
+        animation.start()
+    }
+
+    private fun persistOriginalDefaults() {
+        val values = nativeSettingsDefaults(gameRoot.absolutePath).lineSequence().associate { line ->
+            val fields = line.split('\t')
+            fields[0] to fields[1].toInt()
+        }
+        val edit = settings.edit()
+        for ((source, target) in listOf(
+            "g_autospeed" to "auto_speed", "g_msgspeed" to "message_speed",
+            "g_effectSpeed" to "effect_speed", "g_zoomMode" to "aspect_mode",
+            "g_MouseRButton" to "secondary_button", "g_messageWindowType" to "message_window_type",
+            "g_sysVoiceChar" to "system_voice_character")) edit.putInt(target, values.getValue(source))
+        for ((source, target) in listOf(
+            "g_allskip" to "skip_all", "g_selectReleaseSkip" to "release_skip_at_choice",
+            "g_selectReleaseAuto" to "release_auto_at_choice", "g_drawSkipIcon" to "draw_skip_icon",
+            "g_mouseAutoMove" to "mouse_auto_move", "g_skipConfirm" to "skip_confirmation",
+            "g_deactiveMode" to "play_in_background", "g_ReadColorChange" to "read_color",
+            "g_clickVoice" to "click_voice", "g_enablePan" to "enable_pan",
+            "g_bgvVoiceMute" to "bgv_voice_mute", "g_gestureDisable" to "gesture_disabled")) {
+            edit.putBoolean(target, values.getValue(source) != 0)
+        }
+        edit.putInt("cursor_mode", if (values.getValue("g_hideCursorOn") == 0) 2 else values.getValue("g_hideCursor"))
+        edit.putInt("dialogue_alpha", values.getValue("g_messagealpha") * 255 / 100)
+        edit.putInt("volume_318", values.getValue("g_bgmCutPer") * 10)
+        for ((channel, action) in listOf("bgm" to 310, "se" to 312, "systemse" to 324,
+            "movie" to 314, "systemVoice" to 326, "bgv" to 322, "char" to 316)) {
+            edit.putInt("volume_$action", values.getValue("volume.$channel"))
+        }
+        for ((index, channel) in listOf("charHIN", "charANN", "charIYO", "charCRE", "charRIR",
+            "charMUT", "charMIM", "charNIN", "charMUN").withIndex()) {
+            edit.putInt("voice_character_${index + 1}", values.getValue("volume.$channel"))
+        }
+        for (index in 1..4) edit.putInt("gesture_$index", values.getValue("gesture.$index"))
+        for (index in 0..8) edit.putBoolean("skip_confirm_$index", values.getValue("confirm.$index") != 0)
+        check(edit.commit()) { "写入原版默认设置失败" }
+        android.util.Log.d("AdvHDMenu", "Original default settings applied values=${values.size}")
+    }
+
+    private fun showSettings(startPage: Int = 1) {
+        if (settingsOpen) return
+        nativeEffectSpeed(settings.getInt("effect_speed", 0))
+        val root = gameRoot.absolutePath
+        val dialog = android.app.Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen)
+        val content = FrameLayout(this)
+        var closing = false
+        fun closeSettings(cancel: Boolean) {
+            if (closing) return
+            closing = true
+            if (cancel) playSystemCue("cancel")
+            val duration = nativeEffectDuration(500)
+            android.util.Log.d("AdvHDMenu", "Settings erase durationMs=$duration")
+            content.animate().alpha(0f).setDuration(duration)
+                .setInterpolator(LinearInterpolator()).withEndAction { dialog.dismiss() }.start()
+        }
+        var page = startPage
+        var dataPage = 1
+        var dataEditing = false
+        var marked = intArrayOf()
+        var character = 1
+        fun showPage() {
+            val body = if (page == 1) {
+                ImageView(this).apply {
+                    setImageBitmap(nativeBitmap(nativeSettingsPageOne(root, (1..90).any { checkpointPc(it) != null })))
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    contentDescription = "原版设置 · 系统"
+                }
+            } else if (page == 3) {
+                OriginalVolumeView(this, nativeVolumeScreen(root, character), {
+                    if (it == 320) characterVolume(character) / 10 else volumeSetting(it) / 10
+                }) { action, percent ->
+                    try {
+                        val volume = nativeVolumeAction(root, action, percent, character)
+                        val edit = settings.edit()
+                        if (action == 320) edit.putInt("voice_character_$character", volume)
+                        else edit.putInt("volume_$action", volume)
+                        if (action == 316) for (key in settings.all.keys) {
+                            if (key.startsWith("voice_character_")) edit.remove(key)
+                        }
+                        edit.apply()
+                        audioVoices.filter { it.ready }.forEach(::applyVolume)
+                        movie?.volume = movieVolume()
+                        android.util.Log.d("AdvHDMenu", "Original P3 volume action=$action value=$volume")
+                        volume / 10
+                    } catch (error: IllegalStateException) {
+                        android.util.Log.e("AdvHDMenu", "Volume callback failed: $action", error)
+                        if (action == 320) characterVolume(character) / 10 else volumeSetting(action) / 10
+                    }
+                }
+            } else if (page == 6) {
+                ImageView(this).apply {
+                    setImageBitmap(nativeBitmap(nativeShortcutArtwork(root)))
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    contentDescription = "原版快捷键说明"
+                }
+            } else if (page == 7) {
+                OriginalGestureView(this, nativeGestureArtwork(root), gestureAssignments(),
+                    !settings.getBoolean("gesture_disabled", false)) { before, target, action ->
+                    val current = gestureAssignments()
+                    try {
+                        val assignments = nativeGestureAssign(root, current, before, target, action)
+                        val edit = settings.edit()
+                        assignments.forEachIndexed { index, value -> edit.putInt("gesture_${index + 1}", value) }
+                        edit.apply()
+                        android.util.Log.d("AdvHDMenu", "Original gesture assignment=${assignments.joinToString(",")}")
+                        assignments
+                    } catch (error: IllegalStateException) {
+                        android.util.Log.e("AdvHDMenu", "Original gesture assignment failed", error)
+                        current
+                    }
+                }
+            } else if (page == 4 || page == 5) {
+                ImageView(this).apply {
+                    setImageBitmap(nativeBitmap(nativeDataPageArtwork(root, page)))
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    contentDescription = if (page == 4) "原版存档页" else "原版读档页"
+                }
+            } else {
+                val savedPercent = (settings.getInt("dialogue_alpha", 204) * 100f / 255f).roundToInt()
+                OriginalOpacityView(this, nativeOpacityScreen(root), nativeOpacityCallback(root, savedPercent),
+                    { action -> if (action == 207) settings.getInt("message_speed", 95) else settings.getInt("auto_speed", 80) },
+                    { action, percent ->
+                        val value = nativeTextSpeed(root, action, percent)
+                        if (action == 207) {
+                            settings.edit().putInt("message_speed", value).apply()
+                            android.util.Log.d("AdvHDMenu", "Original text speed=$value delayMs=${nativeGlyphDelay(value)}")
+                        } else {
+                            settings.edit().putInt("auto_speed", value).apply()
+                            android.util.Log.d("AdvHDMenu", "Original auto speed=$value")
+                        }
+                        value
+                    }) { percent ->
+                    val values = nativeOpacityCallback(root, percent)
+                    settings.edit().putInt("dialogue_alpha", values[0]).apply()
+                    applyDialogueSettings()
+                    android.util.Log.d("AdvHDMenu", "Original P2 opacity percent=$percent alpha=${values[0]}")
+                    values
+                }
+            }
+            val buttons = OriginalMenu(this, { action ->
+                if (action == 10) {
+                    page != 4 && page != 5 && page != 6
+                } else if (action in 450..459) {
+                    checkpointPc((dataPage - 1) * 10 + action - 449) != null
+                } else if (action == 495) {
+                    !dataActionsDisabled && dataPage != 10
+                } else if (action == 496) {
+                    marked.isNotEmpty() && dataPage != 10
+                } else if (action == 410 && dataEditing) {
+                    false
+                } else if (action in 431..440) {
+                    val slot = dataSlotAt(dataPage, action - 431)
+                    if (page == 4) waitId != null && !parallelTextDisplayed && !dataActionsDisabled
+                    else !dataActionsDisabled && slot != null && checkpointPc(slot) != null
+                } else true
+            }) { action ->
+                if (closing) return@OriginalMenu
+                if (action == 11) {
+                    closeSettings(false)
+                    return@OriginalMenu
+                }
+                try {
+                    if (action == 10 || action == 12 || action == 13) {
+                        when (nativeSettingsAction(root, action, false)) {
+                            10 -> AlertDialog.Builder(this).setMessage("恢复默认设置？")
+                                .setPositiveButton("恢复") { _, _ ->
+                                    persistOriginalDefaults()
+                                    character = 1
+                                    audioSlots["ConfTestVoice"]?.let(::releaseVoice)
+                                    audioSlots["ConfTestSE"]?.let(::releaseVoice)
+                                    nativeEffectSpeed(settings.getInt("effect_speed", 0))
+                                    nativeClickVoice(settings.getBoolean("click_voice", false))
+                                    applyDialogueSettings()
+                                    applyAspectMode()
+                                    showPointer()
+                                    audioVoices.filter { it.ready }.forEach(::applyVolume)
+                                    movie?.volume = movieVolume()
+                                    showPage()
+                                }.setNegativeButton("取消") { _, _ -> playSystemCue("cancel") }.showWithMouse(true)
+                            12 -> confirmAction(1, "返回标题？", "返回") {
+                                dialog.dismiss()
+                                clearOpening()
+                                showTitle()
+                            }
+                            13 -> confirmAction(0, "退出游戏？", "退出", ::finish)
+                        }
+                        return@OriginalMenu
+                    }
+                    if (action in 450..459 || action in 470..479 || action in 495..497) {
+                        val result = nativeDeleteAction(root, page, dataPage, action, dataEditing, marked)
+                        dataEditing = result[0] != 0
+                        marked = result.copyOfRange(2, result.size)
+                        android.util.Log.d("AdvHDMenu", "Original delete action=$action marked=${marked.joinToString()}")
+                        if (result[1] != 0) {
+                            confirmAction(8, "删除选中的 ${marked.size} 个存档？", "删除") {
+                                val deleted = nativeDeleteAction(root, page, dataPage, 498, dataEditing, marked)
+                                val edit = saves.edit()
+                                for (index in deleted) {
+                                    for (field in listOf("pc", "script", "choices", "sample", "date", "preview", "thumbnail", "marker")) {
+                                        edit.remove(checkpointKey(index, field))
+                                    }
+                                }
+                                if (edit.commit()) {
+                                    marked = intArrayOf()
+                                    dataEditing = false
+                                    showPage()
+                                } else {
+                                    status.text = "删除存档失败"
+                                    playSystemCue("error")
+                                }
+                            }
+                        } else showPage()
+                        return@OriginalMenu
+                    }
+                    if (action in 401..410 || action in 431..440) {
+                        val slot = dataSlotAt(dataPage, action - 431)
+                        val (operation, number) = nativeDataPageAction(root, page, dataPage, action,
+                            action >= 431 && slot != null && checkpointPc(slot) != null)
+                        android.util.Log.d("AdvHDMenu", "Original data action=$action operation=$operation number=$number")
+                        when (operation) {
+                            0 -> { dataPage = number; showPage() }
+                            1 -> { saveCheckpoint(number); showPage() }
+                            2, 3 -> {
+                                val save = operation == 2
+                                confirmAction(if (save) 5 else if (dataPage == 10 && action >= 436) 7 else 6, when {
+                                    save -> "覆盖存档 $number？"
+                                    dataPage == 10 && action <= 435 -> "读取自动存档 ${action - 430}？"
+                                    dataPage == 10 -> "读取快速存档 ${action - 435}？"
+                                    else -> "读取存档 $number？"
+                                }, if (save) "覆盖" else "读档") {
+                                    if (save) {
+                                        saveCheckpoint(number)
+                                        showPage()
+                                    } else {
+                                        dialog.dismiss()
+                                        handler.post { loadCheckpoint(number) }
+                                    }
+                                }
+                            }
+                        }
+                        return@OriginalMenu
+                    }
+                    if (action in 350..352) {
+                        playAudio(nativeAudioSample(root, action, character),
+                            previewCharacter = if (action == 352) character else 0)
+                        return@OriginalMenu
+                    }
+                    val option = when (action) {
+                        in 150..158 -> "skip_confirm_${action - 150}"
+                        101, 102 -> "fullscreen"
+                        203 -> "release_skip_at_choice"
+                        205 -> "release_auto_at_choice"
+                        else -> null
+                    }
+                    val value = nativeSettingsAction(root, action, option != null && settings.getBoolean(option, false))
+                    if (option != null) settings.edit().putBoolean(option, value != 0).apply()
+                    when (action) {
+                        in 1..7 -> {
+                            if (page != value) {
+                                marked = intArrayOf()
+                                dataEditing = false
+                            }
+                            page = value
+                            if (page == 4 && dataPage == 10) dataPage = 9
+                        }
+                        101, 102 -> applyFullscreen()
+                        770, 771 -> settings.edit().putBoolean("gesture_disabled", value != 0).apply()
+                        in 109..111 -> {
+                            settings.edit().putInt("effect_speed", value).apply()
+                            nativeEffectSpeed(value)
+                        }
+                        117, 118 -> settings.edit().putBoolean("draw_skip_icon", value != 0).apply()
+                        112, 113 -> settings.edit().putBoolean("mouse_auto_move", value != 0).apply()
+                        121, 122 -> settings.edit().putBoolean("play_in_background", value != 0).apply()
+                        in 123..126 -> settings.edit().putInt("secondary_button", value).apply()
+                        in 103..106 -> {
+                            settings.edit().putInt("aspect_mode", value).apply()
+                            applyAspectMode()
+                        }
+                        116, 127, 128 -> {
+                            settings.edit().putInt("cursor_mode", value).apply()
+                            showPointer()
+                        }
+                        201, 202 -> settings.edit().putBoolean("skip_all", value != 0).apply()
+                        213, 214 -> {
+                            settings.edit().putBoolean("read_color", value != 0).apply()
+                            applyDialogueSettings()
+                        }
+                        301, 302 -> {
+                            settings.edit().putBoolean("click_voice", value != 0).apply()
+                            nativeClickVoice(value != 0)
+                        }
+                        303, 304 -> {
+                            settings.edit().putBoolean("enable_pan", value != 0).apply()
+                            audioVoices.filter { it.ready }.forEach(::applyVolume)
+                        }
+                        in 330..338 -> {
+                            character = value
+                            audioSlots["ConfTestVoice"]?.let(::releaseVoice)
+                        }
+                    }
+                    android.util.Log.d("AdvHDMenu", "Original settings action=$action value=$value")
+                    showPage()
+                } catch (error: IllegalStateException) {
+                    android.util.Log.e("AdvHDMenu", "Original settings action failed: $action", error)
+                    android.widget.Toast.makeText(this, "设置更新失败", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }.apply {
+                setArtwork(nativeSettingsButtons(root, page, settings.getInt("effect_speed", 0),
+                    settings.getBoolean("skip_all", false), settings.getBoolean("read_color", true),
+                    (if (settings.getBoolean("release_skip_at_choice", false)) 1 else 0) +
+                        (if (settings.getBoolean("release_auto_at_choice", false)) 2 else 0),
+                    settings.getBoolean("click_voice", false), settings.getBoolean("draw_skip_icon", true),
+                    settings.getInt("secondary_button", 0), settings.getInt("aspect_mode", 0),
+                    settings.getInt("cursor_mode", 0), character, dataPage,
+                    settings.getBoolean("gesture_disabled", false), settings.getBoolean("fullscreen", false),
+                    if (dataEditing) (0..9).fold(0) { mask, index ->
+                        if ((dataPage - 1) * 10 + index + 1 in marked) mask or (1 shl index) else mask
+                    } else -1, playInBackground(), settings.getBoolean("enable_pan", true),
+                    (0..8).fold(0) { mask, index -> if (settings.getBoolean("skip_confirm_$index", false)) mask or (1 shl index) else mask }, settings.getBoolean("mouse_auto_move", true)))
+                contentDescription = "原版设置页签"
+            }
+            content.removeAllViews()
+            content.addView(body, FrameLayout.LayoutParams(-1, -1))
+            content.addView(buttons, FrameLayout.LayoutParams(-1, -1))
+            if (page == 4 || page == 5) content.addView(dataSlotDetails(dataPage), FrameLayout.LayoutParams(-1, -1))
+            content.addView(Button(this).apply {
+                text = "关闭"
+                setOnClickListener { closeSettings(false) }
+            }, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.LEFT))
+        }
+        try {
+            showPage()
+        } catch (error: IllegalStateException) {
+            android.util.Log.w("AdvHDMenu", "Original settings unavailable", error)
+            if (startPage == 4 || startPage == 5) chooseCheckpoint(startPage == 4) else showHostSettings()
+            return
+        }
+        dialog.setContentView(content)
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dialog.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        // The original in-game settings lifecycle requests GAME_PAUSED(0)
+        // on entry and GAME_UNPAUSED(0) after the closing transition.
+        settingsOpen = true
+        if (waitId != null) {
+            nativeForeground(false)
+            android.util.Log.d("AdvHDMenu", "Settings suspended gameplay pc=$currentPc")
+        }
+        scheduleAutomaticAdvance()
+        dialog.setOnKeyListener { _, key, event ->
+            if (key != KeyEvent.KEYCODE_BACK) false
+            else {
+                if (event.action == KeyEvent.ACTION_UP) closeSettings(true)
+                true
+            }
+        }
+        dialog.setOnDismissListener {
+            content.removeAllViews()
+            audioSlots["ConfTestSE"]?.let(::releaseVoice)
+            audioSlots["ConfTestVoice"]?.let(::releaseVoice)
+            settingsOpen = false
+            nativeForeground(foreground)
+            refreshBgmCut()
+            if (waitId != null) {
+                android.util.Log.d("AdvHDMenu", "Settings released gameplay pc=$currentPc")
+            }
+            scheduleAutomaticAdvance()
+        }
+        dialog.show()
+        virtualMouse.attach(requireNotNull(dialog.window))
+    }
+
+    private fun dataSlotDetails(dataPage: Int): android.view.View {
+        val rows = (1..10).map { index ->
+            val slot = dataSlotAt(dataPage, index - 1)
+            val jpeg = slot?.let { saves.getString(checkpointKey(it, "thumbnail"), null) }
+                ?.let { Base64.decode(it, Base64.NO_WRAP) }
+            val image = jpeg?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+            val pc = slot?.let(::checkpointPc)
+            val label = when {
+                dataPage != 10 -> "存档 $slot"
+                index <= 5 -> "自动存档 $index"
+                else -> "快速存档 ${index - 5}"
+            }
+            (if (pc == null) label else "$label · PC $pc") to image
+        }
+        return object : android.view.View(this) {
+            private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+            override fun onDraw(canvas: android.graphics.Canvas) {
+                val scale = minOf(width / 1280f, height / 720f)
+                canvas.save()
+                canvas.translate((width - 1280 * scale) / 2, (height - 720 * scale) / 2)
+                canvas.scale(scale, scale)
+                rows.forEachIndexed { index, (label, image) ->
+                    val x = 74f + (index % 5) * 228
+                    val y = 99f + (index / 5) * 228
+                    if (image != null) {
+                        canvas.drawBitmap(image, null, android.graphics.RectF(x + 15, y + 31, x + 205, y + 137), paint)
+                    }
+                    paint.color = Color.WHITE
+                    paint.textSize = 17f
+                    canvas.drawText(label, x + 12, y + 184, paint)
+                }
+                canvas.restore()
+            }
+        }
+    }
+
+    private fun showHostSettings() {
         val choices = arrayOf("字幕大小", "对话框不透明度", "自动播放间隔")
         AlertDialog.Builder(this)
             .setTitle("设置")
@@ -136,19 +665,58 @@ class MainActivity : Activity() {
                         settings.edit().putInt(key, values[choice]).apply()
                         applyDialogueSettings()
                         dialog.dismiss()
-                    }.setNegativeButton("取消", null).show()
-            }.setNegativeButton("关闭", null).show()
+                    }.setNegativeButton("取消", null).showWithMouse()
+            }.setNegativeButton("关闭", null).showWithMouse()
+    }
+
+    private fun applyAspectMode() {
+        val width = sceneView.width / 1280f
+        val height = sceneView.height / 720f
+        val fit = minOf(width, height)
+        if (fit <= 0f) return
+        val (x, y) = when (settings.getInt("aspect_mode", 0)) {
+            1 -> (width / fit) to (height / fit)
+            2 -> (maxOf(width, height) / fit).let { it to it }
+            3 -> (1f / fit).let { it to it }
+            else -> 1f to 1f
+        }
+        for (view in listOf(background, transitionOverlay)) {
+            view.scaleX = x
+            view.scaleY = y
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyFullscreen() {
+        val enabled = settings.getBoolean("fullscreen", false)
+        window.decorView.systemUiVisibility = if (enabled) {
+            android.view.View.SYSTEM_UI_FLAG_FULLSCREEN or
+                android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        } else 0
+    }
+
+    private fun showPointer() {
+        handler.removeCallbacks(hidePointer)
+        virtualMouse.show()
+        val delay = when (settings.getInt("cursor_mode", 0)) {
+            0 -> 5000L
+            1 -> 30000L
+            else -> return
+        }
+        handler.postDelayed(hidePointer, delay)
     }
 
     private fun applyDialogueSettings() {
         val size = settings.getInt("text_size", 24).toFloat()
         if (originalMessageBackground) {
             subtitle.setTextSize(TypedValue.COMPLEX_UNIT_PX, size * messageScale)
-            subtitle.setShadowLayer(2 * messageScale, 0f, 0f, Color.BLACK)
+            val readColor = settings.getBoolean("read_color", true) && displayedWasSeen
+            subtitle.setTextColor(if (readColor) Color.rgb(0x53, 0x44, 0x7d) else Color.rgb(0x3f, 0x35, 0x48))
+            subtitle.setShadowLayer(2 * messageScale, 0f, 0f, Color.WHITE)
         } else {
             subtitle.textSize = size
         }
-        val alpha = settings.getInt("dialogue_alpha", 190)
+        val alpha = settings.getInt("dialogue_alpha", 204)
         subtitle.setBackgroundColor(if (originalMessageBackground) Color.TRANSPARENT else Color.argb(alpha, 22, 26, 35))
         if (originalMessageBackground) messageBackground.alpha = alpha / 255f
     }
@@ -158,6 +726,75 @@ class MainActivity : Activity() {
             android.view.View.VISIBLE
         } else {
             android.view.View.INVISIBLE
+        }
+        messageMenu.visibility = if (messageMenuReady && visible) android.view.View.VISIBLE else android.view.View.GONE
+        refreshSkipIndicator()
+    }
+
+    private fun startGame() {
+        try {
+            startOpening()
+        } catch (e: IllegalStateException) {
+            status.text = "开始失败：${e.message}"
+        }
+    }
+
+    private fun AlertDialog.Builder.showWithMouse(focusPositive: Boolean = false): AlertDialog {
+        val dialog = show()
+        val dialogWindow = requireNotNull(dialog.window)
+        virtualMouse.attach(dialogWindow)
+        if (focusPositive) virtualMouse.focusDefault(dialogWindow, dialog.getButton(AlertDialog.BUTTON_POSITIVE))
+        return dialog
+    }
+
+    private fun confirmAction(kind: Int, message: String, label: String, confirmed: () -> Unit) {
+        if (settings.getBoolean("skip_confirm_$kind", false)) {
+            confirmed()
+            return
+        }
+        AlertDialog.Builder(this).setMessage(message)
+            .setPositiveButton(label) { _, _ -> confirmed() }
+            .setNegativeButton("取消") { _, _ -> playSystemCue("cancel") }
+            .showWithMouse(true)
+    }
+
+    private fun titleAction(action: Int) {
+        when (action) {
+            100 -> startGame()
+            110 -> (1..90).filter { checkpointPc(it) != null }
+                .maxByOrNull { saves.getLong(checkpointKey(it, "date"), 0L) }?.let(::loadCheckpoint)
+            101 -> showSettings(5)
+            102 -> showSettings()
+            104 -> confirmAction(0, "退出游戏？", "退出", ::finish)
+        }
+    }
+
+    private fun messageAction(action: Int) {
+        when (action) {
+            1 -> showSettings()
+            2, 3 -> {
+                val requested = when {
+                    action != 2 -> Playback.Automatic
+                    settings.getBoolean("skip_all", false) -> Playback.SkipAll
+                    else -> Playback.ReadOnly
+                }
+                playback = if (playback == requested) Playback.Manual else requested
+                scheduleAutomaticAdvance()
+            }
+            4 -> lastVoiceEvent?.let { playAudio(it) }
+            5 -> AlertDialog.Builder(this).setTitle("剧情回看")
+                .setMessage(dialogueHistory.joinToString("\n\n"))
+                .setPositiveButton("关闭", null).showWithMouse()
+            6 -> {
+                dialogueHidden = true
+                subtitle.visibility = android.view.View.INVISIBLE
+                speaker.visibility = android.view.View.GONE
+                showMessageBackground(false)
+            }
+            7 -> saveCheckpoint(0)
+            8 -> confirmAction(7, "读取快速存档？", "读档") { loadCheckpoint(0) }
+            9 -> showSettings(4)
+            10 -> showSettings(5)
         }
     }
 
@@ -187,9 +824,23 @@ class MainActivity : Activity() {
     private fun checkpointPc(slot: Int): Int? =
         saves.getInt(checkpointKey(slot, "pc"), -1).takeIf { it >= 0 }
 
+    private fun dataSlotAt(page: Int, index: Int): Int? = when {
+        page != 10 -> (page - 1) * 10 + index + 1
+        index < 5 -> 201 + index
+        index == 5 -> 0
+        else -> 95 + index
+    }
+
     private fun saveCheckpoint(slot: Int) {
         if (dataActionsDisabled || parallelTextDisplayed) return
         val pc = currentPc ?: return
+        val name = speaker.text.toString()
+        val text = if (textReveal != null) revealingText else subtitle.text.toString()
+        val preview = if (name.isEmpty()) text else "$name　$text"
+        writeCheckpoint(slot, pc, currentScript, preview, automatic = false)
+    }
+
+    private fun writeCheckpoint(slot: Int, pc: Int, script: String, preview: String, automatic: Boolean, marker: Int = 0) {
         val frame = (background.drawable as BitmapDrawable).bitmap
         val thumbnail = Bitmap.createScaledBitmap(frame, 160, 90, true)
         val jpeg = ByteArrayOutputStream()
@@ -198,20 +849,39 @@ class MainActivity : Activity() {
             playSystemCue("error")
             return
         }
-        val name = speaker.text.toString()
-        val preview = if (name.isEmpty()) subtitle.text.toString() else "$name　${subtitle.text}"
-        val saved = saves.edit()
+        val edit = saves.edit()
+        val history = when (slot) {
+            0 -> listOf(0, 101, 102, 103, 104)
+            201 -> (201..205).toList()
+            else -> emptyList()
+        }
+        for (index in history.lastIndex downTo 1) {
+            val source = history[index - 1]
+            val destination = history[index]
+            val previousPc = checkpointPc(source) ?: continue
+            edit.putInt(checkpointKey(destination, "pc"), previousPc)
+            edit.putLong(checkpointKey(destination, "date"), saves.getLong(checkpointKey(source, "date"), 0L))
+            edit.putInt(checkpointKey(destination, "marker"), saves.getInt(checkpointKey(source, "marker"), 0))
+            for (field in listOf("script", "choices", "sample", "preview", "thumbnail")) {
+                edit.putString(checkpointKey(destination, field), saves.getString(checkpointKey(source, field), null))
+            }
+        }
+        val saved = edit
             .putInt(checkpointKey(slot, "pc"), pc)
-            .putString(checkpointKey(slot, "script"), currentScript)
+            .putInt(checkpointKey(slot, "marker"), marker)
+            .putString(checkpointKey(slot, "script"), script)
             .putString(checkpointKey(slot, "choices"), choiceHistory)
-            .putString(checkpointKey(slot, "sample"), sampleIdentity(pc, currentScript))
+            .putString(checkpointKey(slot, "sample"), sampleIdentity(pc, script))
             .putLong(checkpointKey(slot, "date"), System.currentTimeMillis())
             .putString(checkpointKey(slot, "preview"), preview)
             .putString(checkpointKey(slot, "thumbnail"), Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP))
             .commit()
         loadButton.isEnabled = checkpointPc(1) != null
-        status.text = if (saved) "已存档 · PC $pc" else "写入存档失败"
-        playSystemCue(if (saved) "qsave" else "error")
+        if (!saved || !automatic) {
+            status.text = if (saved) "已存档 · PC $pc" else "写入存档失败"
+            playSystemCue(if (saved) "qsave" else "error")
+        }
+        if (automatic) android.util.Log.d("AdvHDSave", "Automatic save slot=$slot script=$script pc=$pc saved=$saved")
     }
 
     private fun loadCheckpoint(slot: Int) {
@@ -227,7 +897,7 @@ class MainActivity : Activity() {
         }
         try {
             val choices = saves.getString(checkpointKey(slot, "choices"), "").orEmpty()
-            startOpening(pc, script, choices)
+            startOpening(pc, script, choices, saves.getInt(checkpointKey(slot, "marker"), 0))
             playSystemCue("qload")
         } catch (e: IllegalStateException) {
             status.text = "读档失败：${e.message}"
@@ -236,7 +906,7 @@ class MainActivity : Activity() {
 
     private fun chooseCheckpoint(save: Boolean) {
         if (dataActionsDisabled || (save && parallelTextDisplayed)) return
-        val slots = (1..8).filter { save || checkpointPc(it) != null }
+        val slots = (1..90).filter { save || checkpointPc(it) != null }
         if (slots.isEmpty()) {
             status.text = "没有可读取的存档"
             return
@@ -283,11 +953,7 @@ class MainActivity : Activity() {
             .setAdapter(adapter) { _, index ->
                 val slot = slots[index]
                 if (save && checkpointPc(slot) != null) {
-                    AlertDialog.Builder(this@MainActivity)
-                        .setMessage("覆盖存档 $slot？")
-                        .setPositiveButton("覆盖") { _, _ -> saveCheckpoint(slot) }
-                        .setNegativeButton("取消") { _, _ -> playSystemCue("cancel") }
-                        .show()
+                    confirmAction(5, "覆盖存档 $slot？", "覆盖") { saveCheckpoint(slot) }
                 } else if (save) {
                     saveCheckpoint(slot)
                 } else {
@@ -295,11 +961,17 @@ class MainActivity : Activity() {
                 }
             }
             .setNegativeButton("取消", null)
-            .show()
+            .showWithMouse()
     }
 
     private fun clearOpening() {
-        handler.removeCallbacks(poll)
+        finishTextReveal()
+        titleEntrance?.cancel()
+        titleEntrance = null
+        background.alpha = 1f
+        titleMenu.alpha = 1f
+        titleMenu.inputEnabled = true
+        cancelPoll()
         handler.removeCallbacks(automaticAdvance)
         choiceDialog?.dismiss()
         choiceDialog = null
@@ -316,11 +988,14 @@ class MainActivity : Activity() {
         parallelTextDisplayed = false
         gesturesDisabled = false
         restorePc = null
+        restoreMarker = 0
         dialogueHistory.clear()
         restoredSounds.clear()
+        lastVoiceEvent = null
         subtitle.isClickable = false
         saveButton.isEnabled = false
         background.setImageDrawable(null)
+        titleMenu.visibility = android.view.View.GONE
         clearCrossfade()
         capturedFrame = null
         subtitle.text = ""
@@ -331,10 +1006,11 @@ class MainActivity : Activity() {
         speaker.visibility = android.view.View.GONE
     }
 
-    private fun startOpening(target: Int? = null, script: String = "CO_01", choices: String = "") {
+    private fun startOpening(target: Int? = null, script: String = "CO_01", choices: String = "", marker: Int = 0) {
         clearOpening()
         background.contentDescription = "Rust 虚拟机当前场景"
         restorePc = target
+        restoreMarker = marker
         restoreScript = script
         currentScript = "CO_01"
         choiceHistory = choices
@@ -344,14 +1020,19 @@ class MainActivity : Activity() {
         } else {
             mutableSetOf()
         }
-        nativeStart(gameRoot.absolutePath, script, target ?: 0, choices, foreground)
+        nativeEffectSpeed(settings.getInt("effect_speed", 0))
+        nativeClickVoice(settings.getBoolean("click_voice", false))
+        nativeStart(gameRoot.absolutePath, script, target ?: 0, marker, choices, foreground)
         running = true
         status.text = if (target == null) "正在开始游戏…" else "正在恢复存档…"
         handler.post(poll)
     }
     private var running = false
     private lateinit var gameRoot: File
-    private class AudioVoice(val player: MediaPlayer, val spoken: Boolean) {
+    private class AudioVoice(val player: MediaPlayer, val spoken: Boolean, val channel: Int, val character: Int) {
+        var pan = 0
+        var sourceChannels = 2
+        var associatedPan = false
         var ready = false
         var started = false
         var gain = 1f
@@ -361,6 +1042,65 @@ class MainActivity : Activity() {
     private val audioSlots = mutableMapOf<String, AudioVoice>()
     private val audioVoices = mutableSetOf<AudioVoice>()
     private var foreground = false
+    private var activityResumed = false
+    private fun playInBackground() = settings.getBoolean("play_in_background", true)
+
+    private fun defaultVolume(action: Int): Int = when (action) {
+        310, 314 -> 500
+        312, 316, 318, 324, 326 -> 800
+        else -> 1000
+    }
+
+    private fun volumeSetting(action: Int): Int =
+        settings.getInt("volume_$action", defaultVolume(action))
+
+    private fun characterVolume(character: Int): Int =
+        settings.getInt("voice_character_$character", volumeSetting(316))
+
+    private fun applyVolume(voice: AudioVoice) {
+        val duck = if (voice.channel == 310 && audioVoices.any { it.spoken && it.started }) {
+            volumeSetting(318) / 1000f
+        } else 1f
+        val channelBase = when (voice.channel) {
+            316, 326 -> 1000
+            else -> defaultVolume(voice.channel)
+        }
+        val channelVolume = if (voice.character == 0) volumeSetting(voice.channel)
+            else characterVolume(voice.character)
+        val gain = (voice.gain * (volumeSetting(308) / 1000f) *
+            (channelVolume.toFloat() / channelBase) * duck).coerceIn(0f, 1f)
+        val pan = if (!voice.associatedPan || settings.getBoolean("enable_pan", true)) voice.pan.coerceIn(-1000, 1000) / 1000f else 0f
+        if (voice.sourceChannels == 1) {
+            voice.player.setVolume(gain * 0.5f * (1f - pan), gain * 0.5f * (1f + pan))
+        } else voice.player.setVolume(gain, gain)
+    }
+
+    private fun updateAudioPan(event: String) {
+        val fields = event.split('\t')
+        val slot = fields[1]
+        val associated = fields[3] == "1"
+        fun appliedPan(wasAssociated: Boolean): Int =
+            if (wasAssociated && !associated && !settings.getBoolean("enable_pan", true)) 0 else fields[2].toInt()
+        audioSlots[slot]?.let { voice ->
+            voice.pan = appliedPan(voice.associatedPan)
+            voice.associatedPan = associated
+            if (voice.ready) applyVolume(voice)
+        }
+        fun updateSaved(saved: String): String {
+            val old = saved.split('\t').toMutableList()
+            old[9] = appliedPan(old[11] == "1").toString()
+            old[11] = fields[3]
+            return old.joinToString("\t")
+        }
+        restoredSounds[slot]?.let { restoredSounds[slot] = updateSaved(it) }
+        lastVoiceEvent?.let { if (it.split('\t')[1] == slot) lastVoiceEvent = updateSaved(it) }
+    }
+
+    private fun refreshBgmCut() {
+        audioVoices.filter { it.channel == 310 && it.ready }.forEach(::applyVolume)
+    }
+
+    private fun movieVolume(): Float = (volumeSetting(308) / 1000f) * (volumeSetting(314) / 1000f)
 
     private fun releaseVoice(voice: AudioVoice) {
         val fade = voice.fade
@@ -369,13 +1109,14 @@ class MainActivity : Activity() {
         audioSlots.values.remove(voice)
         audioVoices.remove(voice)
         voice.player.release()
+        if (voice.spoken && voice.started) refreshBgmCut()
     }
 
     private fun releaseAudio() {
         audioVoices.toList().forEach(::releaseVoice)
     }
 
-    private fun playAudio(event: String, systemCue: Boolean = false) {
+    private fun playAudio(event: String, systemCue: Boolean = false, previewCharacter: Int = 0) {
         val fields = event.split('\t')
         val slot = fields[1]
         val archive = fields[2]
@@ -387,9 +1128,25 @@ class MainActivity : Activity() {
             }
             return
         }
+        if (archive == "Voice.arc" && slot != "ConfTestVoice") {
+            lastVoiceEvent = event
+            messageMenu.invalidate()
+        }
         audioSlots[slot]?.let(::releaseVoice)
         val player = MediaPlayer()
-        val voice = AudioVoice(player, archive == "Voice.arc")
+        val channel = when {
+            music -> 310
+            systemCue || slot == "systemse" -> 324
+            archive == "Voice.arc" -> 316
+            archive == "SysVoice.arc" -> 326
+            archive == "Se.arc" -> 312
+            else -> 0
+        }
+        val voice = AudioVoice(player, archive == "Voice.arc", channel,
+            if (previewCharacter != 0) previewCharacter else if (channel == 316) nativeVoiceCharacter(slot) else 0)
+        voice.pan = fields[9].toInt()
+        voice.sourceChannels = fields[10].toInt()
+        voice.associatedPan = fields[11] == "1"
         audioSlots[slot] = voice
         audioVoices.add(voice)
         player.setAudioAttributes(AudioAttributes.Builder()
@@ -406,10 +1163,11 @@ class MainActivity : Activity() {
             val fadeTicks = fields[7].toLong()
             val delayTicks = fields[8].toLong()
             voice.gain = if (fadeTicks == 0L) base / 1000f else 0f
-            it.setVolume(voice.gain, voice.gain)
+            applyVolume(voice)
             if (fadeTicks == 0L && delayTicks == 0L) {
                 voice.started = true
                 if (foreground) it.start()
+                if (voice.spoken) refreshBgmCut()
             } else {
                 val fade = ValueAnimator.ofInt(0, base).apply {
                     startDelay = delayTicks
@@ -419,11 +1177,12 @@ class MainActivity : Activity() {
                         override fun onAnimationStart(animation: Animator) {
                             voice.started = true
                             if (foreground) player.start()
+                            if (voice.spoken) refreshBgmCut()
                         }
                     })
                     addUpdateListener { animation ->
                         voice.gain = (animation.animatedValue as Int) / 1000f
-                        player.setVolume(voice.gain, voice.gain)
+                        applyVolume(voice)
                     }
                 }
                 voice.fade = fade
@@ -466,7 +1225,7 @@ class MainActivity : Activity() {
             addUpdateListener {
                 val gain = it.animatedValue as Float
                 voice.gain = gain
-                voice.player.setVolume(gain, gain)
+                applyVolume(voice)
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
@@ -525,7 +1284,16 @@ class MainActivity : Activity() {
         val fields = event.split('\t')
         val script = fields[1]
         val pc = fields[2].toInt()
-        val options = fields.drop(3).chunked(2)
+        val autosave = fields[3].toBooleanStrict()
+        val options = fields.drop(4).chunked(2)
+        applyNativeFrame()
+        if (restoreMarker == 0 && restorePc == pc && restoreScript == script) {
+            restorePc = null
+            val sounds = restoredSounds.values.toList()
+            restoredSounds.clear()
+            sounds.forEach { playAudio(it) }
+        }
+        if (autosave) writeCheckpoint(201, pc, script, options.joinToString(" / ") { it[1] }, automatic = true)
         waitId = null
         currentPc = null
         subtitle.isClickable = false
@@ -533,6 +1301,12 @@ class MainActivity : Activity() {
         choiceDialog = AlertDialog.Builder(this)
             .setTitle("选择剧情路线")
             .setItems(options.map { it[1] }.toTypedArray()) { _, index ->
+                val release = when (playback) {
+                    Playback.Automatic -> settings.getBoolean("release_auto_at_choice", false)
+                    Playback.ReadOnly, Playback.SkipAll -> settings.getBoolean("release_skip_at_choice", false)
+                    Playback.Manual -> false
+                }
+                if (release) playback = Playback.Manual
                 val id = options[index][0].toInt()
                 val choice = "$script:$pc:$id"
                 choiceHistory = choiceHistory.trimEnd().let { if (it.isEmpty()) choice else "$it\n$choice" }
@@ -540,7 +1314,18 @@ class MainActivity : Activity() {
                 choiceDialog = null
             }
             .setCancelable(false)
-            .show()
+            .showWithMouse()
+    }
+
+    private fun returnToPreviousChoice() {
+        if (dataActionsDisabled) return
+        val history = choiceHistory.trimEnd().lines()
+        val choice = history.last().split(':')
+        val pc = choice.getOrNull(1)?.toIntOrNull() ?: return
+        val script = choice[0]
+        confirmAction(3, "返回上一个剧情选项？", "返回") {
+            startOpening(pc, script, history.dropLast(1).joinToString("\n"))
+        }
     }
 
     private val poll = object : Runnable {
@@ -553,6 +1338,7 @@ class MainActivity : Activity() {
                 if (hadEvent) {
                     when (event.substringBefore('\t')) {
                         "A" -> playAudio(event)
+                        "P" -> updateAudioPan(event)
                         "N" -> {
                             currentSpeaker = event.substringAfter('\t')
                             if (restorePc == null) {
@@ -567,14 +1353,42 @@ class MainActivity : Activity() {
                             dialogueHistory.clear()
                             currentSpeaker = ""
                         }
-                        "J" -> subtitle.text = ""
+                        "J" -> {
+                            finishTextReveal()
+                            subtitle.text = ""
+                        }
+                        "B" -> {
+                            val fields = event.split('\t')
+                            val script = fields[1]
+                            val pc = fields[2].toInt()
+                            clearCrossfade()
+                            applyNativeFrame()
+                            if (restoreMarker == fields[4].toInt() && restorePc == pc && restoreScript == script) {
+                                restorePc = null
+                                restoreMarker = 0
+                                val sounds = restoredSounds.values.toList()
+                                restoredSounds.clear()
+                                sounds.forEach { playAudio(it) }
+                            }
+                            if (fields[3].toBooleanStrict()) {
+                                writeCheckpoint(201, pc, script, "自动存档 · $script PC$pc", automatic = true, marker = fields[4].toInt())
+                            }
+                            android.util.Log.d("AdvHDSave", "Automatic marker script=$script pc=$pc save=${fields[3]}")
+                        }
                         "K" -> showStoryChoices(event)
                         "C" -> capturedFrame = nativeBitmap(nativeTakeFrame())
                         "M" -> {
-                            val pc = event.substringAfter('\t')
+                            val fields = event.split('\t')
+                            val pc = fields[1]
+                            val started = android.os.SystemClock.elapsedRealtimeNanos()
                             val pixels = applyNativeFrame()
                             android.util.Log.d("AdvHDFrame", "motion pc=$pc pixels=$pixels")
-                            if (waitId == null) status.text = "演出 · PC $pc"
+                            if (fields.size == 3) {
+                                val applyUs = (android.os.SystemClock.elapsedRealtimeNanos() - started) / 1000
+                                android.util.Log.d("AdvHDPerf", "pc=$pc render_us=${fields[2]} apply_us=$applyUs")
+                            }
+                            val label = "演出 · PC $pc"
+                            if (waitId == null && status.text != label) status.text = label
                         }
                         "V" -> {
                             val fields = event.split('\t')
@@ -582,8 +1396,9 @@ class MainActivity : Activity() {
                             val pixels = applyNativeFrame()
                             android.util.Log.d("AdvHDFrame", "picture pc=${fields[1]} pixels=$pixels")
                             val duration = fields[2].toLong()
-                            if (duration != 0L) startCrossfade(duration, fields[3].toLong())
+                            if (duration != 0L) startCrossfade(nativeEffectDuration(duration), nativeEffectDuration(fields[3].toLong()))
                             if (!parallelTextDisplayed || waitId == null) {
+                                finishTextReveal()
                                 subtitle.text = ""
                                 subtitle.visibility = android.view.View.INVISIBLE
                                 showMessageBackground(false)
@@ -597,7 +1412,7 @@ class MainActivity : Activity() {
                             dialogueHistory.add(if (currentSpeaker.isEmpty()) fields[6] else "$currentSpeaker\n${fields[6]}")
                             val script = fields[4]
                             val target = restorePc
-                            if (target != null && (pc != target || script != restoreScript)) {
+                            if (target != null && (restoreMarker != 0 || pc != target || script != restoreScript)) {
                                 check(fields[3].toBooleanStrict()) { "存档位置与当前脚本不匹配" }
                                 nativeAdvance(fields[1].toLong())
                                 handler.post(this)
@@ -611,10 +1426,11 @@ class MainActivity : Activity() {
                             currentPc = pc
                             currentScript = script
                             noteDisplayedPage(pc)
+                            applyDialogueSettings()
                             clearCrossfade()
                             val pixelHash = applyNativeFrame()
                             android.util.Log.d("AdvHDFrame", "pc=$pc pixels=$pixelHash script=$script")
-                            subtitle.text = fields[6]
+                            showDialogueText(fields[6], target != null)
                             subtitle.visibility = if (dialogueHidden) android.view.View.INVISIBLE else android.view.View.VISIBLE
                             showMessageBackground(!dialogueHidden)
                             speaker.visibility = if (dialogueHidden || speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
@@ -625,6 +1441,7 @@ class MainActivity : Activity() {
                             subtitle.isClickable = waitId != null
                             parallelTextDisplayed = fields[5].toBooleanStrict()
                             saveButton.isEnabled = !dataActionsDisabled && !parallelTextDisplayed
+                            messageMenu.invalidate()
                             scheduleAutomaticAdvance()
                         }
                         "G" -> {
@@ -633,12 +1450,14 @@ class MainActivity : Activity() {
                             dataActionsDisabled = fields[2].toBooleanStrict()
                             saveButton.isEnabled = !dataActionsDisabled && waitId != null
                             loadButton.isEnabled = !dataActionsDisabled
+                            messageMenu.invalidate()
                         }
                         "Q" -> {
                             try {
                                 val player = MoviePlayback(handler)
                                 player.foreground = foreground
                                 player.prepare(File(gameRoot, event.substringAfter('\t')))
+                                player.volume = movieVolume()
                                 movie = player
                                 nativeMovieResult(null, null)
                             } catch (error: Exception) {
@@ -698,9 +1517,22 @@ class MainActivity : Activity() {
             }
             if (running) {
                 if (restorePc != null && hadEvent) handler.post(this)
-                else handler.postDelayed(this, if (restorePc != null) 10 else 50)
+                else schedulePoll()
             }
         }
+    }
+
+    private val pollFrame = Choreographer.FrameCallback { poll.run() }
+
+    private fun schedulePoll() {
+        if (!running) return
+        if (restorePc == null && foreground) Choreographer.getInstance().postFrameCallback(pollFrame)
+        else handler.postDelayed(poll, if (restorePc != null) 10 else 50)
+    }
+
+    private fun cancelPoll() {
+        handler.removeCallbacks(poll)
+        Choreographer.getInstance().removeFrameCallback(pollFrame)
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -715,6 +1547,8 @@ class MainActivity : Activity() {
             textSize = 16f
         }
         gameRoot = File(requireNotNull(getExternalFilesDir(null)), "game")
+        if (settings.all.isEmpty() && File(gameRoot, "Script.arc").isFile) persistOriginalDefaults()
+        virtualMouse = AppMouseCursor(this, { settings.getBoolean("mouse_auto_move", true) }, ::showPointer)
         val start = Button(this).apply { text = "开始游戏" }
         val next = Button(this).apply {
             text = "继续剧情"
@@ -769,7 +1603,7 @@ class MainActivity : Activity() {
                         "剧情回看" -> AlertDialog.Builder(this@MainActivity)
                             .setTitle("剧情回看")
                             .setMessage(dialogueHistory.joinToString("\n\n"))
-                            .setPositiveButton("关闭", null).show()
+                            .setPositiveButton("关闭", null).showWithMouse()
                         "隐藏对话" -> {
                             dialogueHidden = true
                             subtitle.visibility = android.view.View.INVISIBLE
@@ -782,18 +1616,16 @@ class MainActivity : Activity() {
                             showMessageBackground(true)
                             speaker.visibility = if (speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
                         }
-                        "返回开始画面" -> AlertDialog.Builder(this@MainActivity)
-                            .setMessage("返回开始画面？")
-                            .setPositiveButton("返回") { _, _ ->
+                        "返回开始画面" -> confirmAction(1, "返回开始画面？", "返回") {
                                 clearOpening()
                                 showTitle()
                                 status.text = "AdvHD · 开场"
                             }
-                            .setNegativeButton("取消", null).show()
                     }
-                }.show()
+                }.showWithMouse()
             }
         }
+        hostMenuButton = slots
         subtitle = TextView(this).apply {
             textSize = 24f
             setTextColor(Color.WHITE)
@@ -802,8 +1634,15 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.argb(190, 22, 26, 35))
             contentDescription = "游戏字幕，完整显示后点击继续"
             setOnClickListener {
+                if (settingsOpen) return@setOnClickListener
+                if (finishTextReveal()) {
+                    scheduleAutomaticAdvance()
+                    return@setOnClickListener
+                }
                 val id = waitId ?: return@setOnClickListener
                 waitId = null
+                lastVoiceEvent = null
+                messageMenu.invalidate()
                 handler.removeCallbacks(automaticAdvance)
                 isClickable = false
                 saveButton.isEnabled = false
@@ -818,13 +1657,7 @@ class MainActivity : Activity() {
             }
             isClickable = false
         }
-        start.setOnClickListener {
-            try {
-                startOpening()
-            } catch (e: IllegalStateException) {
-                status.text = "开始失败：${e.message}"
-            }
-        }
+        start.setOnClickListener { startGame() }
         layout.addView(status, LinearLayout.LayoutParams(-1, -2))
         val menu = LinearLayout(this).apply {
             for (button in listOf(start, next, saveButton, loadButton, slots)) {
@@ -840,6 +1673,8 @@ class MainActivity : Activity() {
         }
         layout.addView(speaker, LinearLayout.LayoutParams(-1, -2))
         val scene = FrameLayout(this)
+        sceneView = scene
+        scene.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyAspectMode() }
         background = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             contentDescription = "Rust 虚拟机当前场景"
@@ -857,6 +1692,49 @@ class MainActivity : Activity() {
         }
         scene.addView(messageBackground, FrameLayout.LayoutParams(-1, -1))
         scene.addView(subtitle, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        messageMenu = OriginalMenu(this, { action ->
+            when (action) {
+                1, 5, 6 -> waitId != null && !gesturesDisabled
+                2 -> waitId != null && !gesturesDisabled && (displayedWasSeen || settings.getBoolean("skip_all", false))
+                3 -> waitId != null && !gesturesDisabled
+                4 -> waitId != null && lastVoiceEvent != null
+                7, 9 -> waitId != null && !dataActionsDisabled && !parallelTextDisplayed
+                8 -> waitId != null && !dataActionsDisabled && checkpointPc(0) != null
+                10 -> waitId != null && !dataActionsDisabled && (1..90).any { checkpointPc(it) != null }
+                else -> false
+            }
+        }, ::messageAction).apply {
+            contentDescription = "原版游戏内菜单"
+            visibility = android.view.View.GONE
+        }
+        scene.addView(messageMenu, FrameLayout.LayoutParams(-1, -1))
+        skipIndicator = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "原版跳过提示"
+            visibility = android.view.View.GONE
+        }
+        scene.addView(skipIndicator, FrameLayout.LayoutParams(-1, -1))
+        titleMenu = OriginalMenu(this, { action ->
+            when (action) {
+                100, 102, 104 -> true
+                101 -> checkpointPc(0) != null || (1..90).any { checkpointPc(it) != null }
+                110 -> (1..90).any { checkpointPc(it) != null }
+                else -> false
+            }
+        }, ::titleAction).apply {
+            contentDescription = "原版标题按钮"
+            visibility = android.view.View.GONE
+        }
+        scene.addView(titleMenu, FrameLayout.LayoutParams(-1, -1))
+        scene.setOnClickListener {
+            if (dialogueHidden) {
+                dialogueHidden = false
+                subtitle.visibility = android.view.View.VISIBLE
+                showMessageBackground(true)
+                speaker.visibility = if (speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+            }
+        }
+        scene.isSoundEffectsEnabled = false
         if (File(gameRoot, "SysGraphic.arc").isFile) {
             try {
                 messageBackground.setImageBitmap(nativeBitmap(nativeSystemArtwork(gameRoot.absolutePath, title = false)))
@@ -888,6 +1766,10 @@ class MainActivity : Activity() {
             }
             try {
                 titleBackground = nativeBitmap(nativeSystemArtwork(gameRoot.absolutePath, title = true))
+                titleMenu.setArtwork(nativeMenu(gameRoot.absolutePath, title = true))
+                messageMenu.setArtwork(nativeMenu(gameRoot.absolutePath, title = false))
+                messageMenuReady = true
+                menu.visibility = android.view.View.GONE
                 showTitle()
                 if (saves.getBoolean(annaCompletionKey(), false)) status.text = "安娜线已通关"
             } catch (e: IllegalStateException) {
@@ -897,20 +1779,156 @@ class MainActivity : Activity() {
         applyDialogueSettings()
         layout.addView(scene, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(layout)
+        virtualMouse.attach(window)
     }
 
     private fun showTitle() {
         val title = titleBackground ?: return
         background.setImageBitmap(title)
         background.contentDescription = "原版标题画面"
+        titleMenu.visibility = android.view.View.VISIBLE
+        val entrance = try {
+            nativeTitleEntrance(gameRoot.absolutePath, settings.getInt("effect_speed", 0)).split('\n', limit = 2)
+        } catch (e: IllegalStateException) {
+            android.util.Log.w("AdvHDMenu", "Title entrance unavailable", e)
+            return
+        }
+        val durationMs = entrance[0].toLong()
+        background.alpha = 0f
+        titleMenu.alpha = 0f
+        titleMenu.inputEnabled = false
+        val animation = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
+            interpolator = LinearInterpolator()
+            addUpdateListener {
+                val opacity = it.animatedValue as Float
+                background.alpha = opacity
+                titleMenu.alpha = opacity
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animator: Animator) {
+                    titleEntrance = null
+                    titleMenu.inputEnabled = true
+                    titleMenu.invalidate()
+                    android.util.Log.d("AdvHDMenu", "Title entrance ended")
+                }
+            })
+        }
+        titleEntrance = animation
+        val observer = background.viewTreeObserver
+        observer.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                background.viewTreeObserver.removeOnPreDrawListener(this)
+                // Submit the initial frame before spending the transition's time budget.
+                background.postOnAnimation {
+                    if (titleEntrance !== animation) return@postOnAnimation
+                    try {
+                        playAudio(entrance[1], systemCue = true)
+                    } catch (e: java.io.IOException) {
+                        android.util.Log.w("AdvHDMenu", "Title music could not be opened", e)
+                    }
+                    animation.start()
+                    if (!foreground) animation.pause()
+                    android.util.Log.d("AdvHDMenu", "Title entrance started durationMs=$durationMs")
+                }
+                return true
+            }
+        })
+    }
+
+    @Deprecated("Back opens the runtime menu while a game is active")
+    override fun onBackPressed() {
+        if (running && currentPc != null && messageMenuReady) hostMenuButton.performClick()
+        else super.onBackPressed()
+    }
+
+    override fun dispatchGenericMotionEvent(event: android.view.MotionEvent): Boolean {
+        if (event.actionMasked != android.view.MotionEvent.ACTION_BUTTON_PRESS ||
+            event.actionButton != android.view.MotionEvent.BUTTON_SECONDARY ||
+            !running || waitId == null || settingsOpen || gesturesDisabled) {
+            return super.dispatchGenericMotionEvent(event)
+        }
+        when (settings.getInt("secondary_button", 0)) {
+            0 -> if (dialogueHidden) {
+                dialogueHidden = false
+                subtitle.visibility = android.view.View.VISIBLE
+                showMessageBackground(true)
+                speaker.visibility = if (speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+            } else messageAction(6)
+            1 -> if (!dialogueHidden) messageAction(1)
+            2 -> if (!dialogueHidden && !dataActionsDisabled && !parallelTextDisplayed) messageAction(9)
+            3 -> if (!dialogueHidden && !dataActionsDisabled && (1..90).any { checkpointPc(it) != null }) messageAction(10)
+        }
+        return true
+    }
+
+    override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+            gestureStartX = event.x
+            gestureStartY = event.y
+            gestureStartedAt = android.os.SystemClock.uptimeMillis()
+        }
+        if (event.actionMasked != android.view.MotionEvent.ACTION_UP) {
+            return super.dispatchTouchEvent(event)
+        }
+        val dx = event.x - gestureStartX
+        val dy = event.y - gestureStartY
+        val threshold = android.view.ViewConfiguration.get(this).scaledTouchSlop * 4
+        if (maxOf(kotlin.math.abs(dx), kotlin.math.abs(dy)) < threshold) return super.dispatchTouchEvent(event)
+        if (android.os.SystemClock.uptimeMillis() - gestureStartedAt < 300 || waitId == null ||
+            gesturesDisabled || settingsOpen || settings.getBoolean("gesture_disabled", false)) {
+            android.util.Log.d("AdvHDMenu", "Gesture blocked pc=$currentPc wait=$waitId scriptDisabled=$gesturesDisabled settingsOpen=$settingsOpen")
+            return super.dispatchTouchEvent(event)
+        }
+        val direction = if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+            if (dx > 0) 1 else 3
+        } else if (dy > 0) 2 else 0
+        val cancelled = android.view.MotionEvent.obtain(event)
+        cancelled.action = android.view.MotionEvent.ACTION_CANCEL
+        super.dispatchTouchEvent(cancelled)
+        cancelled.recycle()
+        val action = gestureAssignments()[direction]
+        android.util.Log.d("AdvHDMenu", "Gesture direction=${direction + 1} action=$action")
+        when (action) {
+            0 -> messageAction(2)
+            1 -> {
+                playback = if (playback == Playback.SkipAll) Playback.Manual else Playback.SkipAll
+                scheduleAutomaticAdvance()
+            }
+            2 -> messageAction(3)
+            3 -> messageAction(5)
+            4 -> messageAction(1)
+            5 -> messageAction(7)
+            6 -> if (checkpointPc(0) != null) messageAction(8)
+            7 -> messageAction(9)
+            8 -> messageAction(10)
+            9 -> confirmAction(1, "返回标题？", "返回") { clearOpening(); showTitle() }
+            10 -> moveTaskToBack(true)
+            12 -> if (dialogueHidden) {
+                dialogueHidden = false
+                subtitle.visibility = android.view.View.VISIBLE
+                showMessageBackground(true)
+                speaker.visibility = if (speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+            } else messageAction(6)
+            11 -> {
+                settings.edit().putBoolean("fullscreen", !settings.getBoolean("fullscreen", false)).apply()
+                applyFullscreen()
+            }
+            13 -> returnToPreviousChoice()
+        }
+        return true
     }
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         foreground = true
-        nativeForeground(true)
+        cancelPoll()
+        schedulePoll()
+        nativeForeground(!settingsOpen)
         movie?.foreground = true
         crossfade?.resume()
+        titleEntrance?.resume()
         for (voice in audioVoices.toList()) {
             if (voice.ready && voice.started) voice.player.start()
             voice.fade?.resume()
@@ -919,14 +1937,24 @@ class MainActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyFullscreen()
         if (::subtitle.isInitialized) scheduleAutomaticAdvance()
     }
 
     override fun onPause() {
+        activityResumed = false
+        if (playInBackground() && !settingsOpen) {
+            scheduleAutomaticAdvance()
+            super.onPause()
+            return
+        }
         foreground = false
+        cancelPoll()
+        schedulePoll()
         nativeForeground(false)
         movie?.foreground = false
         crossfade?.pause()
+        titleEntrance?.pause()
         handler.removeCallbacks(automaticAdvance)
         for (voice in audioVoices) {
             voice.fade?.pause()
@@ -936,10 +1964,15 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        handler.removeCallbacks(hidePointer)
+        if (::virtualMouse.isInitialized) virtualMouse.close()
+        finishTextReveal()
+        titleEntrance?.cancel()
+        titleEntrance = null
         movie?.stop()
         releaseAudio()
         running = false
-        handler.removeCallbacks(poll)
+        cancelPoll()
         nativeStop()
         handler.removeCallbacks(automaticAdvance)
         clearCrossfade()

@@ -11,6 +11,7 @@ fn independently_encoded_synthetic_clip_and_container_failures() {
     let bytes = include_bytes!("../../../tests/fixtures/audio/synthetic-stereo.ogg");
     let reference = include_bytes!("../../../tests/fixtures/audio/synthetic-stereo.pcm");
     let pcm = PcmClip::decode_vorbis(bytes, 1024).unwrap();
+    assert_eq!(advhd_audio::vorbis_channels(bytes).unwrap(), pcm.channels());
     assert_eq!(
         (pcm.frames(), pcm.sample_rate(), pcm.channels()),
         (1024, 44100, 2)
@@ -42,6 +43,36 @@ fn independently_encoded_synthetic_clip_and_container_failures() {
         PcmClip::decode_vorbis(bytes, 1023),
         Err(DecodeError::FrameLimit { .. })
     ));
+}
+
+#[test]
+fn device_header_requires_a_vorbis_identification_packet_and_supported_channels() {
+    fn container(packet: Vec<u8>) -> Vec<u8> {
+        let mut result = Vec::new();
+        ogg::writing::PacketWriter::new(&mut result)
+            .write_packet(
+                packet.into_boxed_slice(),
+                1,
+                ogg::writing::PacketWriteEndInfo::EndStream,
+                0,
+            )
+            .unwrap();
+        result
+    }
+    for channels in [1, 2, 6] {
+        let mut packet = vec![0; 30];
+        packet[..7].copy_from_slice(b"\x01vorbis");
+        packet[11] = channels;
+        let result = advhd_audio::vorbis_channels(&container(packet));
+        if channels == 6 {
+            assert!(matches!(result, Err(DecodeError::UnsupportedChannels(6))));
+        } else {
+            assert_eq!(result.unwrap(), channels);
+        }
+    }
+    assert!(advhd_audio::vorbis_channels(&container(b"\x01vorbis".to_vec())).is_err());
+    assert!(advhd_audio::vorbis_channels(&container(vec![0; 30])).is_err());
+    assert!(advhd_audio::vorbis_channels(b"OggS").is_err());
 }
 
 #[test]

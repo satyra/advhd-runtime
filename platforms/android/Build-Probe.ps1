@@ -14,6 +14,8 @@ foreach ($required in @((Join-Path $JdkHome 'bin/java.exe'), $AndroidSdk, $linke
 $env:JAVA_HOME = $JdkHome
 $env:ANDROID_HOME = $AndroidSdk
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $linker
+$env:CC_aarch64_linux_android = $linker
+$env:AR_aarch64_linux_android = Join-Path (Split-Path $linker) 'llvm-ar.exe'
 Push-Location $workspace
 try {
     cargo build --locked -p advhd-android-probe --target aarch64-linux-android --release

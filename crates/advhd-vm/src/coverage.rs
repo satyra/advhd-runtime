@@ -8,6 +8,7 @@ pub enum RuntimeRequirement {
     ReturnFrame,
     MessageWindowHost,
     SceneCaptureHost,
+    AutoSaveHost,
     TransitionHost,
     TransitionMaskHost,
     UnassociatedLiteralClearScene,
@@ -59,6 +60,7 @@ impl NativeProgram<'_> {
                 0x04 | 0x07 => ScriptResolver,
                 0x05 => ReturnFrame,
                 0x16 => MessageWindowHost,
+                0x19 => AutoSaveHost,
                 0x1e => BgmHost,
                 0x6e | 0x71 => NamedStringState,
                 0x28 => {

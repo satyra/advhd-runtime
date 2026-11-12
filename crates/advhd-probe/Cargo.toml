@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[features]
+lua-menu = ["dep:mlua", "dep:sha2"]
+
 [dependencies]
 advhd-archive = { path = "../advhd-archive" }
 advhd-script = { path = "../advhd-script" }
@@ -11,3 +14,5 @@ advhd-vm = { path = "../advhd-vm" }
 advhd-image = { path = "../advhd-image" }
 advhd-audio = { path = "../advhd-audio" }
 encoding_rs = "0.8.35"
+mlua = { version = "0.10.5", optional = true, default-features = false, features = ["lua53", "vendored"] }
+sha2 = { version = "0.10.9", optional = true }

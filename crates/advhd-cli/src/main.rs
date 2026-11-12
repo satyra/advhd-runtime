@@ -43,6 +43,7 @@ fn main() -> ExitCode {
         (Some("audit-archive-runtime"), Some(path), None) => (coverage::inspect, path),
         (Some("inspect-pna"), Some(path), None) => (inspect_pna, path),
         (Some("inspect-game"), Some(path), None) => (inspect_game, path),
+        (Some("normalize-lua53-win32"), Some(path), None) => (normalize_lua53_win32, path),
         (Some("inspect-ws2-19-decoded"), Some(path), None) => (inspect_ws2_19_decoded, path),
         (Some("inspect-ws2-19910-raw"), Some(path), None) => (inspect_ws2_19910_raw, path),
         (Some("inspect-ws2-19910-flow-raw"), Some(path), None) => {
@@ -82,17 +83,24 @@ fn report<E: std::fmt::Display>(result: Result<(), E>, path: Option<&Path>) -> E
 fn usage(output: &mut dyn Write) -> io::Result<()> {
     writeln!(
         output,
-        "Usage: advhd-cli <inspect-arc|inspect-pna|inspect-game|inspect-ws2-19-decoded|inspect-ws2-19910-raw|inspect-ws2-19910-flow-raw> <path>\n\
+        "Usage: advhd-cli <inspect-arc|inspect-pna|inspect-game|inspect-ws2-19-decoded|inspect-ws2-19910-raw|inspect-ws2-19910-flow-raw|normalize-lua53-win32> <path>\n\
          trace-archive-script <archive> <entry-index> <flag-count> <number-count> <steps>  Explicit single-script diagnostic trace; zero-initialized variables\n\
          inspect-arc   WillV2 ARC index and raw payload ranges\n\
          audit-archive-runtime  Static runtime requirements for every WS2 record in one explicit archive; does not execute\n\
          inspect-pna   PNAP records and raw payload ranges\n\
          inspect-game  Resource extension candidates in the immediate directory\n\
+         normalize-lua53-win32  Write the converted 64-bit Lua 5.3 binary chunk to stdout\n\
          inspect-ws2-19-decoded  Structural scan of already restored WS2 bytes (DarthFly 1.9 candidate)\n\
          inspect-ws2-19910-raw  Split raw footer and restore body (observed EXE candidate)\n\
          inspect-ws2-19910-flow-raw  Audit native candidate direct transfer targets without execution (max {MAX_FLOW_INSTRUCTIONS} instructions)\n\
          File size limit: {MAX_INPUT_BYTES} bytes. Directory entry limit: {MAX_DIRECTORY_ENTRIES}."
     )
+}
+
+fn normalize_lua53_win32(path: &Path, output: &mut dyn Write) -> Result<(), Box<dyn Error>> {
+    let chunk = advhd_script::lua53::normalize_win32_chunk(&read_input(path)?)?;
+    output.write_all(&chunk)?;
+    Ok(())
 }
 
 fn inspect_ws2_19_decoded(path: &Path, output: &mut dyn Write) -> Result<(), Box<dyn Error>> {

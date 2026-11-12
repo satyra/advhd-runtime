@@ -5,6 +5,7 @@ use std::{error::Error, fmt};
 
 mod envelope;
 mod flow;
+pub mod lua53;
 pub mod native_animation;
 pub mod native_audio;
 pub mod native_choice;
@@ -105,6 +106,7 @@ const ADVHD_19910_CANDIDATE: &[(u8, &[Field])] = &[
     (0x15, &[Field::NulTerminated, Field::Fixed(1)]),
     (0x16, &[Field::Fixed(2)]),
     (0x17, &[]),
+    (0x19, &[]),
     (0x1A, &[Field::NulTerminated]),
     (0x1B, &[Field::Fixed(1)]),
     (

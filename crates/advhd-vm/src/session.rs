@@ -141,6 +141,14 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             return Ok(ScriptStepOutcome::Control(StepOutcome::AtEndOfBody));
         };
         match instruction.opcode {
+            0x19 => {
+                self.control.pc = instruction.next_pc;
+                Ok(ScriptStepOutcome::AutoSaveRequested {
+                    from: pc,
+                    to: instruction.next_pc,
+                    enabled: !self.shortcuts.data_disabled,
+                })
+            }
             0x00 if self.control.program.origin.as_deref() == Some("TITLE") => {
                 self.control.pc = instruction.next_pc;
                 Ok(ScriptStepOutcome::TitlePreloadRequested)
@@ -266,6 +274,11 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptStepOutcome {
+    AutoSaveRequested {
+        from: usize,
+        to: usize,
+        enabled: bool,
+    },
     TitlePreloadRequested,
     TitleMessageWindowReset,
     TitleMenuRequested,
@@ -379,6 +392,57 @@ impl std::error::Error for SessionError {
 #[cfg(test)]
 mod lua_callback_tests {
     use super::*;
+
+    #[test]
+    fn autosave_marker_advances_without_operands_and_obeys_data_disable() {
+        let program = NativeProgram::decode(&[0x19, 0x71], 2).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+        assert_eq!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::AutoSaveRequested {
+                from: 0,
+                to: 1,
+                enabled: true
+            }
+        );
+        assert_eq!(vm.location().pc, 1);
+        let saved = vm.clone();
+        vm.step(|_| None).unwrap();
+        assert_eq!(vm.location().pc, 2);
+        assert_eq!(saved.location().pc, 1);
+        let mut disabled =
+            NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+        disabled.shortcuts.data_disabled = true;
+        assert_eq!(
+            disabled.step(|_| None).unwrap(),
+            ScriptStepOutcome::AutoSaveRequested {
+                from: 0,
+                to: 1,
+                enabled: false
+            }
+        );
+    }
+
+    #[test]
+    fn autosave_in_nested_call_retains_the_return_frame() {
+        let root = NativeProgram::decode(b"\x04sub\0\x71", 2).unwrap();
+        let sub = NativeProgram::decode(&[0x19, 0x05], 2).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&root, vec![], 0).unwrap(), 2);
+        vm.step(|name| (name == b"sub").then_some(&sub)).unwrap();
+        assert_eq!(vm.depth(), 1);
+        assert_eq!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::AutoSaveRequested {
+                from: 0,
+                to: 1,
+                enabled: true
+            }
+        );
+        let saved = vm.clone();
+        vm.step(|_| None).unwrap();
+        assert_eq!((vm.depth(), vm.location().pc), (0, 5));
+        assert_eq!((saved.depth(), saved.location().pc), (1, 1));
+    }
 
     #[test]
     fn title_callbacks_are_limited_to_the_verified_root_and_arguments() {

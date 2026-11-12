@@ -8,6 +8,7 @@ use std::{
     cell::{Cell, RefCell},
     path::Path,
     sync::{
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
         Mutex, OnceLock,
     },
@@ -26,6 +27,8 @@ struct Session {
     events: Receiver<(String, Option<advhd_probe::Frame>)>,
     frame: Option<advhd_probe::Frame>,
 }
+static EFFECT_SPEED: AtomicU8 = AtomicU8::new(0);
+static CLICK_VOICE: AtomicBool = AtomicBool::new(false);
 static SESSION: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
 fn session() -> &'static Mutex<Option<Session>> {
     SESSION.get_or_init(|| Mutex::new(None))
@@ -35,9 +38,13 @@ fn start(
     root: String,
     restore_script: String,
     restore_to: jint,
+    restore_marker: jint,
     choices: String,
     initially_foreground: bool,
 ) -> Result<(), String> {
+    if restore_to < 0 || restore_marker < 0 {
+        return Err("Negative checkpoint PC or marker ordinal".into());
+    }
     let replay_choices = parse_replay_choices(&choices)?;
     let mut current = session().lock().map_err(|e| e.to_string())?;
     if current.is_some() {
@@ -69,6 +76,7 @@ fn start(
         let has_movie = Path::new(&root).join("OP.cmv").is_file();
         let scope = advhd_probe::ProbeScope {
             retain_history_checkpoints: false,
+            delegate_audio_playback: true,
             transferred_text_limit: has_movie.then_some(8344),
             extended_stop: if has_movie { 0x35b36 } else { 0x359d1 },
             ..advhd_probe::ProbeScope::through_composited_transitions()
@@ -79,6 +87,14 @@ fn start(
         let replay_choices = RefCell::new(replay_choices);
         let deferred_advance = Cell::new(None);
         let parallel_text_id = Cell::new(None);
+        let render_credit = Cell::new(Duration::ZERO);
+        let send_motion = |pc, frame, started: Instant| {
+            let elapsed = started.elapsed();
+            render_credit.set(elapsed);
+            events
+                .send((format!("M\t{pc}\t{}", elapsed.as_micros()), Some(frame)))
+                .is_ok()
+        };
         let mut captured = None;
         let mut masked_transition = None;
         let mut captured_transition = None;
@@ -89,7 +105,10 @@ fn start(
                 |text, wait, can_continue, render| {
                     let script =
                         String::from_utf16(&text.script).expect("validated script identity");
-                    if wait.next_pc == restore_to as usize && script == restore_script {
+                    if restore_marker == 0
+                        && wait.next_pc == restore_to as usize
+                        && script == restore_script
+                    {
                         assert!(replay_choices.borrow().is_empty(), "unused saved choices");
                         replaying.set(false);
                     }
@@ -125,9 +144,12 @@ fn start(
                     if parallel_text {
                         return true;
                     }
+                    render_credit.set(Duration::ZERO);
                     loop {
                         match input.recv() {
-                            Ok(Input::Advance(id)) if id == wait.id => return true,
+                            Ok(Input::Advance(id)) if foreground.get() && id == wait.id => {
+                                return true
+                            }
                             Ok(Input::Advance(_) | Input::Choice(..) | Input::Movie(_)) => continue,
                             Ok(Input::Foreground(value)) => foreground.set(value),
                             Ok(Input::Cancel) | Err(_) => return false,
@@ -142,6 +164,11 @@ fn start(
                         }
                         advhd_probe::AudioEvent::ArchivedText { text } => format!("H\t{text}"),
                         advhd_probe::AudioEvent::Speaker { name } => format!("N\t{name}"),
+                        advhd_probe::AudioEvent::Pan {
+                            slot,
+                            value,
+                            associated,
+                        } => format!("P\t{slot}\t{value}\t{}", u8::from(associated)),
                     };
                     let _ = events.send((event, None));
                 },
@@ -152,6 +179,7 @@ fn start(
                             advhd_probe::SceneUpdate::MoviePrepare { .. }
                                 | advhd_probe::SceneUpdate::MoviePlay { .. }
                                 | advhd_probe::SceneUpdate::Choice { .. }
+                                | advhd_probe::SceneUpdate::AutoSave { .. }
                                 | advhd_probe::SceneUpdate::ShortcutRestrictions { .. }
                                 | advhd_probe::SceneUpdate::ParallelTextVisible { .. }
                                 | advhd_probe::SceneUpdate::PollParallelText { .. }
@@ -161,6 +189,10 @@ fn start(
                         return true;
                     }
                     match update {
+                        advhd_probe::SceneUpdate::ClickVoice(value) => {
+                            *value = CLICK_VOICE.load(Ordering::Relaxed);
+                            true
+                        }
                         advhd_probe::SceneUpdate::Capture { render } => {
                             let frame = render();
                             captured = Some(frame.clone());
@@ -175,7 +207,9 @@ fn start(
                                 .is_ok()
                         }
                         advhd_probe::SceneUpdate::Motion { pc, render } => {
-                            events.send((format!("M\t{pc}"), Some(render()))).is_ok()
+                            let started = Instant::now();
+                            let frame = render();
+                            send_motion(pc, frame, started)
                         }
                         advhd_probe::SceneUpdate::MaskedStart {
                             pc,
@@ -208,6 +242,7 @@ fn start(
                             complete,
                             target,
                         } => {
+                            let started = Instant::now();
                             if let Some(render) = target {
                                 masked_transition
                                     .as_mut()
@@ -225,7 +260,7 @@ fn start(
                                     .expect("masked transition started");
                                 previous.compose_masked_transition(next, mask, *effect, progress)
                             };
-                            events.send((format!("M\t{pc}"), Some(frame))).is_ok()
+                            send_motion(pc, frame, started)
                         }
                         advhd_probe::SceneUpdate::CapturedTransitionStart {
                             pc,
@@ -246,6 +281,7 @@ fn start(
                             complete,
                             target,
                         } => {
+                            let started = Instant::now();
                             if let Some(render) = target {
                                 captured_transition
                                     .as_mut()
@@ -263,7 +299,7 @@ fn start(
                                     .expect("captured transition started");
                                 previous.compose_transition(next, *effect, progress)
                             };
-                            events.send((format!("M\t{pc}"), Some(frame))).is_ok()
+                            send_motion(pc, frame, started)
                         }
                         advhd_probe::SceneUpdate::ParallelTextVisible { id } => {
                             parallel_text_id.set(Some(id));
@@ -293,13 +329,59 @@ fn start(
                         } => events
                             .send((format!("G\t{gestures_disabled}\t{data_disabled}"), None))
                             .is_ok(),
+                        advhd_probe::SceneUpdate::AutoSave {
+                            script,
+                            pc,
+                            ordinal,
+                            enabled,
+                            render,
+                        } => {
+                            let restored = replaying.get()
+                                && restore_marker > 0
+                                && ordinal == restore_marker as u32;
+                            if restored {
+                                assert_eq!(
+                                    (script, pc),
+                                    (restore_script.as_str(), restore_to as usize),
+                                    "autosave marker identity changed"
+                                );
+                                assert!(
+                                    replay_choices.borrow().is_empty(),
+                                    "unused choices before autosave marker"
+                                );
+                            }
+                            if replaying.get() && !restored {
+                                return true;
+                            }
+                            if restored {
+                                replaying.set(false);
+                            }
+                            events
+                                .send((
+                                    format!(
+                                        "B\t{script}\t{pc}\t{}\t{ordinal}",
+                                        enabled && !restored
+                                    ),
+                                    Some(render()),
+                                ))
+                                .is_ok()
+                        }
                         advhd_probe::SceneUpdate::Choice {
                             script,
                             pc,
                             options,
+                            autosave,
                             selection,
+                            render,
                         } => {
-                            if replaying.get() {
+                            let restore_choice = replaying.get()
+                                && restore_marker == 0
+                                && script == restore_script
+                                && pc == restore_to as usize
+                                && replay_choices.borrow().is_empty();
+                            if restore_choice {
+                                replaying.set(false);
+                            } else if replaying.get() {
                                 let (saved_script, saved_pc, id) = replay_choices
                                     .borrow_mut()
                                     .pop_front()
@@ -309,12 +391,13 @@ fn start(
                                 return true;
                             }
                             use std::fmt::Write;
-                            let mut message = format!("K\t{script}\t{pc}");
+                            let mut message =
+                                format!("K\t{script}\t{pc}\t{}", autosave && !restore_choice);
                             for (id, label) in options {
                                 assert!(!label.contains('\t'), "unverified choice label");
                                 write!(&mut message, "\t{id}\t{label}").unwrap();
                             }
-                            if events.send((message, None)).is_err() {
+                            if events.send((message, Some(render()))).is_err() {
                                 return false;
                             }
                             loop {
@@ -372,8 +455,26 @@ fn start(
                         } => events
                             .send((format!("R\t{completed_anna}"), Some(frame)))
                             .is_ok(),
-                        advhd_probe::SceneUpdate::Tick(delta) => {
-                            wait_scene_tick(&input, &foreground, &deferred_advance, delta)
+                        advhd_probe::SceneUpdate::Tick(delta)
+                        | advhd_probe::SceneUpdate::EffectTick(delta) => {
+                            // Rendering runs on this worker and already occupies part of
+                            // the wall-clock budget. The VM still advances by the full tick.
+                            let interval =
+                                if matches!(update, advhd_probe::SceneUpdate::EffectTick(_)) {
+                                    Duration::from_secs_f64(
+                                        f64::from(delta) * current_effect_rate() / 1000.0,
+                                    )
+                                } else {
+                                    Duration::from_millis(u64::from(delta))
+                                };
+                            let credit = render_credit.get();
+                            render_credit.set(credit.saturating_sub(interval));
+                            wait_scene_tick(
+                                &input,
+                                &foreground,
+                                &deferred_advance,
+                                interval.saturating_sub(credit),
+                            )
                         }
                     }
                 },
@@ -406,9 +507,8 @@ fn wait_scene_tick(
     input: &Receiver<Input>,
     foreground: &Cell<bool>,
     deferred_advance: &Cell<Option<u64>>,
-    ticks: u32,
+    mut remaining: Duration,
 ) -> bool {
-    let mut remaining = Duration::from_millis(u64::from(ticks));
     loop {
         let message = if foreground.get() {
             let started = Instant::now();
@@ -498,9 +598,34 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeForeground(
     }
 }
 
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeAudioSample(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    action: jint,
+    character: jint,
+) -> jstring {
+    let result = (|| {
+        let root: String = env.get_string(&root).map_err(|e| e.to_string())?.into();
+        let track =
+            advhd_probe::settings_audio_sample(Path::new(&root), action as u32, character as u8)?;
+        env.new_string(audio_play_event(track))
+            .map(|s| s.into_raw())
+            .map_err(|e| e.to_string())
+    })();
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 fn audio_play_event(track: advhd_probe::AudioPlayback) -> String {
     format!(
-        "A\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "A\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         track.slot,
         track.archive,
         track.offset,
@@ -508,8 +633,56 @@ fn audio_play_event(track: advhd_probe::AudioPlayback) -> String {
         track.repeats,
         track.base_volume,
         track.fade_in_ticks,
-        track.delay_ticks
+        track.delay_ticks,
+        track.pan,
+        track.source_channels,
+        u8::from(track.associated_pan)
     )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeVoiceCharacter(
+    mut env: JNIEnv,
+    _: JObject,
+    slot: JString,
+) -> jint {
+    match env.get_string(&slot) {
+        Ok(value) => {
+            let slot: String = value.into();
+            advhd_probe::settings_voice_character(&slot) as jint
+        }
+        Err(error) => {
+            throw(&mut env, error.to_string());
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeTitleEntrance(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    effect: jint,
+) -> jstring {
+    let result = (|| -> Result<jstring, String> {
+        let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
+        let entrance = advhd_probe::opening_title_entrance(Path::new(&root), effect as u8)?;
+        env.new_string(format!(
+            "{}\n{}",
+            entrance.duration_ms,
+            audio_play_event(entrance.music)
+        ))
+        .map(|s| s.into_raw())
+        .map_err(|e| e.to_string())
+    })();
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
 }
 
 #[no_mangle]
@@ -548,6 +721,7 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
     root: JString,
     restore_script: JString,
     restore_to: jint,
+    restore_marker: jint,
     choices: JString,
     foreground: jboolean,
 ) {
@@ -555,7 +729,14 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
         let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
         let script = String::from(env.get_string(&restore_script).map_err(|e| e.to_string())?);
         let choices = String::from(env.get_string(&choices).map_err(|e| e.to_string())?);
-        start(root, script, restore_to, choices, foreground != 0)
+        start(
+            root,
+            script,
+            restore_to,
+            restore_marker,
+            choices,
+            foreground != 0,
+        )
     })();
     if let Err(e) = result {
         throw(&mut env, e);
@@ -620,6 +801,123 @@ fn frame_array(env: &mut JNIEnv, frame: advhd_probe::Frame) -> Result<jintArray,
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeOpacityScreen(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+) -> jintArray {
+    let result = (|| -> Result<jintArray, String> {
+        let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
+        let screen = advhd_probe::opening_opacity_screen(Path::new(&root))?;
+        let mut data = Vec::new();
+        data.extend(screen.hit);
+        data.extend(screen.travel);
+        for (rect, frame) in [
+            ([0, 0, 1280, 720], screen.background),
+            screen.preview,
+            screen.knob,
+            screen.fill,
+        ] {
+            data.extend(rect);
+            data.extend(frame.argb);
+        }
+        for speed in screen.speeds {
+            data.push(speed.action as jint);
+            data.extend(speed.hit);
+            data.extend(speed.travel);
+            data.extend(speed.knob.0);
+            data.extend(speed.knob.1.argb);
+        }
+        let array = env
+            .new_int_array(data.len() as jint)
+            .map_err(|e| e.to_string())?;
+        env.set_int_array_region(&array, 0, &data)
+            .map_err(|e| e.to_string())?;
+        Ok(array.into_raw())
+    })();
+    match result {
+        Ok(array) => array,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeTextSpeed(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    action: jint,
+    percent: jint,
+) -> jint {
+    let result = (|| -> Result<u8, String> {
+        let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
+        let percent = u8::try_from(percent).map_err(|e| e.to_string())?;
+        advhd_probe::settings_text_speed(Path::new(&root), action as u32, percent)
+    })();
+    match result {
+        Ok(value) => i32::from(value),
+        Err(error) => {
+            throw(&mut env, error);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeAutoWait(
+    _: JNIEnv,
+    _: JObject,
+    percent: jint,
+    units: jint,
+) -> jlong {
+    advhd_probe::auto_text_wait(percent as u8, units as u32) as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGlyphDelay(
+    _: JNIEnv,
+    _: JObject,
+    percent: jint,
+) -> jint {
+    advhd_probe::message_glyph_delay(percent as u8) as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeOpacityCallback(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    percent: jint,
+) -> jintArray {
+    let result = (|| -> Result<jintArray, String> {
+        let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
+        let percent = u8::try_from(percent).map_err(|e| e.to_string())?;
+        let update = advhd_probe::opening_opacity_callback(Path::new(&root), percent)?;
+        let array = env.new_int_array(2).map_err(|e| e.to_string())?;
+        env.set_int_array_region(
+            &array,
+            0,
+            &[
+                (update.alpha * 255.0).round() as jint,
+                update.fill_width.round() as jint,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(array.into_raw())
+    })();
+    match result {
+        Ok(values) => values,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeSystemArtwork(
     mut env: JNIEnv,
     _: JObject,
@@ -634,6 +932,27 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeSystemArtwork(
             advhd_probe::opening_title_background(Path::new(&root))
         }?;
         frame_array(&mut env, frame)
+    })();
+    match result {
+        Ok(array) => array,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeMenu(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    title: jboolean,
+) -> jintArray {
+    let result = (|| {
+        let root: String = env.get_string(&root).map_err(|e| e.to_string())?.into();
+        let buttons = advhd_probe::opening_menu(Path::new(&root), title != 0)?;
+        menu_array(&mut env, buttons)
     })();
     match result {
         Ok(array) => array,
@@ -697,5 +1016,488 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStop(mut env: JNI
             }
         }
         Err(e) => throw(&mut env, e.to_string()),
+    }
+}
+
+fn menu_array(
+    env: &mut JNIEnv,
+    buttons: Vec<advhd_probe::MenuButton>,
+) -> Result<jintArray, String> {
+    let mut data = vec![buttons.len() as i32];
+    for button in buttons {
+        data.push(button.action);
+        data.extend(button.bounds);
+        for sprite in [Some(button.normal), Some(button.focused), button.disabled] {
+            if let Some(sprite) = sprite {
+                data.extend([
+                    sprite.frame.width as i32,
+                    sprite.frame.height as i32,
+                    sprite.x,
+                    sprite.y,
+                ]);
+                data.extend(sprite.frame.argb);
+            } else {
+                data.push(0);
+            }
+        }
+    }
+    let array = env
+        .new_int_array(data.len() as i32)
+        .map_err(|e| e.to_string())?;
+    env.set_int_array_region(&array, 0, &data)
+        .map_err(|e| e.to_string())?;
+    Ok(array.into_raw())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeSettingsButtons(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    page: jint,
+    effect: jint,
+    skip_all: jboolean,
+    read_color: jboolean,
+    release_options: jint,
+    click_voice: jboolean,
+    draw_skip_icon: jboolean,
+    secondary_button: jint,
+    aspect: jint,
+    cursor: jint,
+    character: jint,
+    data_page: jint,
+    gesture_disabled: jboolean,
+    fullscreen: jboolean,
+    edit_mask: jint,
+    play_in_background: jboolean,
+    enable_pan: jboolean,
+    confirm_mask: jint,
+    mouse_auto_move: jboolean,
+) -> jintArray {
+    let result = (|| -> Result<jintArray, String> {
+        let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
+        let buttons = advhd_probe::settings_buttons(
+            Path::new(&root),
+            advhd_probe::SettingsButtonState {
+                page: page as u8,
+                effect: effect as u8,
+                skip_all: skip_all != 0,
+                read_color: read_color != 0,
+                release_options: release_options as u8,
+                click_voice: click_voice != 0,
+                draw_skip_icon: draw_skip_icon != 0,
+                secondary_button: secondary_button as u8,
+                aspect: aspect as u8,
+                cursor: cursor as u8,
+                character: character as u8,
+                data_page: data_page as u8,
+                gesture_disabled: gesture_disabled != 0,
+                fullscreen: fullscreen != 0,
+                edit_mask,
+                play_in_background: play_in_background != 0,
+                enable_pan: enable_pan != 0,
+                confirm_mask: confirm_mask as u16,
+                mouse_auto_move: mouse_auto_move != 0,
+            },
+        )?;
+        menu_array(&mut env, buttons)
+    })();
+    match result {
+        Ok(data) => data,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeShortcutArtwork(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+) -> jintArray {
+    let result = (|| -> Result<jintArray, String> {
+        let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
+        frame_array(
+            &mut env,
+            advhd_probe::settings_shortcut_art(Path::new(&root))?,
+        )
+    })();
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeDataPageArtwork(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    tab: jint,
+) -> jintArray {
+    let result = (|| {
+        let root: String = env.get_string(&root).map_err(|e| e.to_string())?.into();
+        let frame = advhd_probe::settings_data_art(Path::new(&root), tab as u8)?;
+        frame_array(&mut env, frame)
+    })();
+    match result {
+        Ok(data) => data,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeDeleteAction(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    tab: jint,
+    page: jint,
+    action: jint,
+    editing: jboolean,
+    marked: jni::objects::JIntArray,
+) -> jintArray {
+    let result = (|| {
+        let root: String = env.get_string(&root).map_err(|e| e.to_string())?.into();
+        let mut indices =
+            vec![0; env.get_array_length(&marked).map_err(|e| e.to_string())? as usize];
+        env.get_int_array_region(&marked, 0, &mut indices)
+            .map_err(|e| e.to_string())?;
+        let indices: Vec<_> = indices.into_iter().map(|index| index as u32).collect();
+        let result = advhd_probe::settings_delete_action(
+            Path::new(&root),
+            tab as u8,
+            page as u8,
+            action as u32,
+            editing != 0,
+            &indices,
+        )?;
+        let result: Vec<_> = result.into_iter().map(|value| value as jint).collect();
+        let array = env
+            .new_int_array(result.len() as jint)
+            .map_err(|e| e.to_string())?;
+        env.set_int_array_region(&array, 0, &result)
+            .map_err(|e| e.to_string())?;
+        Ok(array.into_raw())
+    })();
+    match result {
+        Ok(data) => data,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeDataPageAction(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    tab: jint,
+    page: jint,
+    action: jint,
+    exists: jboolean,
+) -> jintArray {
+    let result = (|| {
+        let root: String = env.get_string(&root).map_err(|e| e.to_string())?.into();
+        let [operation, number] = advhd_probe::settings_data_action(
+            Path::new(&root),
+            tab as u8,
+            page as u8,
+            action as u32,
+            exists != 0,
+        )?;
+        let array = env.new_int_array(2).map_err(|e| e.to_string())?;
+        env.set_int_array_region(&array, 0, &[operation as jint, number as jint])
+            .map_err(|e| e.to_string())?;
+        Ok(array.into_raw())
+    })();
+    match result {
+        Ok(data) => data,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGestureArtwork(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+) -> jintArray {
+    let result = (|| {
+        let root: String = env.get_string(&root).map_err(|e| e.to_string())?.into();
+        let art = advhd_probe::settings_gesture_art(Path::new(&root))?;
+        let mut data = Vec::new();
+        data.extend(art.palette.into_iter().flatten());
+        data.extend(art.drops.into_iter().flatten());
+        data.extend(art.background.argb);
+        for icon in art.icons {
+            data.extend([icon.width as jint, icon.height as jint]);
+            data.extend(icon.argb);
+        }
+        let array = env
+            .new_int_array(data.len() as jint)
+            .map_err(|e| e.to_string())?;
+        env.set_int_array_region(&array, 0, &data)
+            .map_err(|e| e.to_string())?;
+        Ok(array.into_raw())
+    })();
+    match result {
+        Ok(data) => data,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGestureAssign(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    current: JIntArray,
+    before: jint,
+    target: jint,
+    action: jint,
+) -> jintArray {
+    let result = (|| {
+        let root: String = env.get_string(&root).map_err(|e| e.to_string())?.into();
+        let mut current_data = [0; 4];
+        env.get_int_array_region(&current, 0, &mut current_data)
+            .map_err(|e| e.to_string())?;
+        let result = advhd_probe::settings_gesture_assign(
+            Path::new(&root),
+            current_data.map(|value| value as u8),
+            before as i8,
+            target as u8,
+            action as u8,
+        )?;
+        let array = env.new_int_array(4).map_err(|e| e.to_string())?;
+        env.set_int_array_region(&array, 0, &result.map(i32::from))
+            .map_err(|e| e.to_string())?;
+        Ok(array.into_raw())
+    })();
+    match result {
+        Ok(data) => data,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeSettingsPageOne(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    has_resume: jboolean,
+) -> jintArray {
+    let result = (|| -> Result<jintArray, String> {
+        let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
+        let frame = advhd_probe::settings_page_artwork(Path::new(&root), has_resume != 0)?;
+        frame_array(&mut env, frame)
+    })();
+    match result {
+        Ok(data) => data,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeSettingsAction(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    action: jint,
+    checked: jboolean,
+) -> jint {
+    let result = (|| -> Result<u32, String> {
+        let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
+        advhd_probe::settings_action(Path::new(&root), action as u32, checked != 0)
+    })();
+    match result {
+        Ok(value) => value as jint,
+        Err(error) => {
+            throw(&mut env, error);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeSettingsDefaults(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+) -> jstring {
+    let result = (|| -> Result<jstring, String> {
+        let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
+        let values = advhd_probe::settings_defaults(Path::new(&root))?;
+        let data = values
+            .into_iter()
+            .map(|(key, value)| format!("{key}\t{value}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        env.new_string(data)
+            .map(|s| s.into_raw())
+            .map_err(|e| e.to_string())
+    })();
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeSkipIndicator(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    skip_all: jboolean,
+    release_at_choice: jboolean,
+) -> jintArray {
+    let result = (|| {
+        let root: String = env.get_string(&root).map_err(|e| e.to_string())?.into();
+        let mut data = Vec::new();
+        for sprite in advhd_probe::settings_skip_indicator(
+            Path::new(&root),
+            skip_all != 0,
+            release_at_choice != 0,
+        )? {
+            data.extend([
+                sprite.x,
+                sprite.y,
+                sprite.frame.width as i32,
+                sprite.frame.height as i32,
+            ]);
+            data.extend(sprite.frame.argb);
+        }
+        let array = env
+            .new_int_array(data.len() as jint)
+            .map_err(|e| e.to_string())?;
+        env.set_int_array_region(&array, 0, &data)
+            .map_err(|e| e.to_string())?;
+        Ok(array.into_raw())
+    })();
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+fn current_effect_rate() -> f64 {
+    advhd_probe::scene_effect_rate(EFFECT_SPEED.load(Ordering::Relaxed))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeClickVoice(
+    _: JNIEnv,
+    _: JObject,
+    enabled: jboolean,
+) {
+    CLICK_VOICE.store(enabled != 0, Ordering::Relaxed);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeEffectSpeed(
+    _: JNIEnv,
+    _: JObject,
+    mode: jint,
+) {
+    EFFECT_SPEED.store(mode as u8, Ordering::Relaxed);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeEffectDuration(
+    _: JNIEnv,
+    _: JObject,
+    duration: jlong,
+) -> jlong {
+    (duration as f64 * current_effect_rate()).round() as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeVolumeScreen(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    character: jint,
+) -> jintArray {
+    let result = (|| -> Result<jintArray, String> {
+        let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
+        let screen = advhd_probe::settings_volume_screen(Path::new(&root), character as u8)?;
+        let mut data = vec![screen.sliders.len() as jint];
+        data.extend(screen.background.argb);
+        for slider in screen.sliders {
+            data.push(slider.action as jint);
+            data.extend(slider.hit);
+            data.extend(slider.travel);
+            data.extend(slider.knob.0);
+            data.extend(slider.knob.1.argb);
+        }
+        let array = env
+            .new_int_array(data.len() as jint)
+            .map_err(|e| e.to_string())?;
+        env.set_int_array_region(&array, 0, &data)
+            .map_err(|e| e.to_string())?;
+        Ok(array.into_raw())
+    })();
+    match result {
+        Ok(data) => data,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeVolumeAction(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    action: jint,
+    percent: jint,
+    character: jint,
+) -> jint {
+    let result = (|| -> Result<u32, String> {
+        let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
+        let percent = u8::try_from(percent).map_err(|e| e.to_string())?;
+        advhd_probe::settings_volume_action(
+            Path::new(&root),
+            action as u32,
+            percent,
+            character as u8,
+        )
+    })();
+    match result {
+        Ok(value) => value as jint,
+        Err(error) => {
+            throw(&mut env, error);
+            -1
+        }
     }
 }

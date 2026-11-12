@@ -2,9 +2,23 @@
 //! The same CPU fixtures run in desktop tests and the Android subtitle probe.
 mod blur;
 mod frame;
+#[cfg(feature = "lua-menu")]
+mod lua_menu;
+mod menu;
+pub mod menu_layers;
 use advhd_archive::WillV2Archive;
 use advhd_script::{Decoder, Footer8Envelope, Profile};
 pub use frame::{CapturedTransition, Frame, MaskedTransition};
+#[cfg(feature = "lua-menu")]
+pub use lua_menu::{
+    auto_text_wait, message_glyph_delay, opening_opacity_callback, opening_opacity_screen,
+    opening_title_entrance, scene_effect_rate, settings_action, settings_audio_sample,
+    settings_buttons, settings_data_action, settings_data_art, settings_defaults,
+    settings_delete_action, settings_gesture_art, settings_gesture_assign, settings_page_artwork,
+    settings_shortcut_art, settings_skip_indicator, settings_text_speed, settings_voice_character,
+    settings_volume_action, settings_volume_screen, SettingsButtonState,
+};
+pub use menu::{opening_menu, MenuButton};
 use std::{
     collections::BTreeMap,
     env,
@@ -56,6 +70,8 @@ pub struct ProbeScope {
     pub include_pna_play: bool,
     pub extended_stop: usize,
     pub retain_history_checkpoints: bool,
+    /// The device host consumes AudioPlayback and owns decoding and playback.
+    pub delegate_audio_playback: bool,
     pub transferred_text_limit: Option<usize>,
 }
 impl ProbeScope {
@@ -267,6 +283,7 @@ impl ProbeScope {
             include_pna_play: true,
             extended_stop: 2323,
             retain_history_checkpoints: true,
+            delegate_audio_playback: false,
             transferred_text_limit: None,
         }
     }
@@ -292,7 +309,7 @@ pub fn run_opening_scene_probe(
     run_opening_scene_probe_with_audio(files, scope, present, |_| {})
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioPlayback {
     pub slot: String,
     pub archive: &'static str,
@@ -302,6 +319,9 @@ pub struct AudioPlayback {
     pub base_volume: u16,
     pub fade_in_ticks: u32,
     pub delay_ticks: u32,
+    pub pan: i16,
+    pub source_channels: u8,
+    pub associated_pan: bool,
 }
 
 /// Sample LegacyGame g_SysSEName and its systemse route.
@@ -323,6 +343,9 @@ pub fn opening_system_sound(root: &Path, cue: &str) -> Result<AudioPlayback, Str
         base_volume: 1000,
         fade_in_ticks: 0,
         delay_ticks: 0,
+        pan: 0,
+        source_channels: advhd_audio::vorbis_channels(&payload).map_err(|e| format!("{e:?}"))?,
+        associated_pan: false,
     })
 }
 
@@ -364,46 +387,37 @@ pub fn opening_message_background(root: &Path) -> Result<Frame, String> {
 
 /// Non-trial title artwork selected by LegacyGame.TitleMenuInit.
 pub fn opening_title_background(root: &Path) -> Result<Frame, String> {
-    let (bytes, _) = read_streamed_resource(&root.join("SysGraphic.arc"), "SYS_Title.pna")
-        .map_err(|error| error.to_string())?;
-    let pna = advhd_image::Pna::parse(&bytes).map_err(|error| format!("{error:?}"))?;
-    let (width, height) = pna.canvas_size();
+    let mut layer = menu_layers::MenuLayer::load(root, "SysGraphic.arc", "SYS_Title.pna")?;
+    let (width, height) = layer.canvas();
     if (width, height) != (1280, 720) {
         return Err("Unsupported SYS_Title canvas".into());
     }
-    let mut frame = Frame::black(width, height);
     for index in [87, 45, 0] {
-        let part = pna.records().get(index).ok_or("SYS_Title layer missing")?;
-        let record = part.raw_record();
-        if record[..4] != [0; 4]
-            || record[24..28] != [0; 4]
-            || record[28..36] != 1.0f64.to_le_bytes()
-        {
-            return Err(format!("Unsupported SYS_Title layer {index}"));
-        }
-        let image = advhd_image::decode_png_rgba8(part.payload(), Default::default())
-            .map_err(|error| format!("{error:?}"))?;
-        if (image.width(), image.height()) != (part.width(), part.height()) {
-            return Err(format!("SYS_Title layer {index} PNG size mismatch"));
-        }
-        frame.standard(
-            [part.width(), part.height()],
-            image.rgba(),
-            [part.x() as f32, part.y() as f32],
-            [1.0; 2],
-            [1.0; 4],
-            &[],
-        );
+        layer.initialize(index, true)?;
     }
+    let mut frame = Frame::black(width, height);
+    layer.draw(&mut frame);
     Ok(frame)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AudioEvent {
     Play(AudioPlayback),
-    Stop { slot: String, fade_ticks: u32 },
-    Speaker { name: String },
-    ArchivedText { text: String },
+    Stop {
+        slot: String,
+        fade_ticks: u32,
+    },
+    Speaker {
+        name: String,
+    },
+    ArchivedText {
+        text: String,
+    },
+    Pan {
+        slot: String,
+        value: i16,
+        associated: bool,
+    },
 }
 
 pub fn run_opening_scene_probe_with_audio(
@@ -460,11 +474,20 @@ pub enum SceneUpdate<'a> {
         id: u64,
         advance: &'a mut bool,
     },
+    AutoSave {
+        script: &'a str,
+        pc: usize,
+        ordinal: u32,
+        enabled: bool,
+        render: &'a dyn Fn() -> Frame,
+    },
     Choice {
         script: &'a str,
         pc: usize,
         options: &'a [(u16, String)],
+        autosave: bool,
         selection: &'a mut Option<u16>,
+        render: &'a dyn Fn() -> Frame,
     },
     ShortcutRestrictions {
         gestures_disabled: bool,
@@ -480,11 +503,13 @@ pub enum SceneUpdate<'a> {
     },
     ClearDialogue,
     ClearTextHistory,
+    ClickVoice(&'a mut bool),
     TitleMenu {
         completed_anna: bool,
         frame: Frame,
     },
     Tick(u32),
+    EffectTick(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -531,8 +556,13 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         include_pna_play,
         extended_stop,
         retain_history_checkpoints,
+        delegate_audio_playback,
         transferred_text_limit,
     } = scope;
+    assert!(
+        !delegate_audio_playback || !retain_history_checkpoints,
+        "device playback checkpoints retain metadata rather than CPU PCM"
+    );
     let include_layer_order = extended_stop != 0;
     use advhd_script::native_graphics::GraphicsLoadParameters;
     use advhd_vm::*;
@@ -582,7 +612,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     fn render_scene(
         scene: &SceneState<StandardGraphic<ImagePayload>, ()>,
         noise_effects: &noise::NamedEffects,
-        face: Option<&advhd_image::DecodedImage>,
+        host: &Host<'_>,
         pc: usize,
     ) -> Frame {
         // Logical canvas is this sample's verified game configuration, not
@@ -652,22 +682,28 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 };
                 (mask.as_ref(), g.secondary_mask_offset)
             });
-            frame.standard_transformed(
-                size,
-                rgba,
-                crate::frame::LayerTransform {
-                    position: [g.vectors[0][0] + origin[0], g.vectors[0][1] + origin[1]],
-                    scale: [g.vectors[2][0] * camera_x, g.vectors[2][1] * camera_y],
-                    z_degrees: g.vectors[1][2],
-                },
-                crate::frame::LayerPaint {
-                    color: g.color,
-                    source_rect: g.source_rect,
-                    additive: g.kind == GraphicKind::Standard && g.option == 6,
-                },
-                &g.effects,
-                mask,
-            );
+            let transform = crate::frame::LayerTransform {
+                position: [g.vectors[0][0] + origin[0], g.vectors[0][1] + origin[1]],
+                scale: [g.vectors[2][0] * camera_x, g.vectors[2][1] * camera_y],
+                z_degrees: g.vectors[1][2],
+            };
+            let paint = crate::frame::LayerPaint {
+                color: g.color,
+                source_rect: g.source_rect,
+                additive: g.kind == GraphicKind::Standard && g.option == 6,
+            };
+            if let ImagePayload::Standard(image) = &g.payload {
+                frame.standard_cached(
+                    image,
+                    transform,
+                    paint,
+                    &g.effects,
+                    mask,
+                    &mut host.filter_cache.borrow_mut(),
+                );
+            } else {
+                frame.standard_transformed(size, rgba, transform, paint, &g.effects, mask);
+            }
             for effect in noise_effects.effects().values() {
                 match effect {
                     noise::NamedEffect::Noise(effect) if &effect.first_layer == name => {
@@ -689,7 +725,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 frame.rain(rain);
             }
         }
-        if let Some(face) = face {
+        if let Some(face) = host.face.as_deref() {
             frame.standard(
                 [face.width(), face.height()],
                 face.rgba(),
@@ -718,6 +754,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         mask_archive: PathBuf,
         face_archive: PathBuf,
         face: Option<Rc<advhd_image::DecodedImage>>,
+        filter_cache: std::cell::RefCell<crate::frame::LayerFilterCache>,
         mask: Option<Rc<advhd_image::DecodedImage>>,
     }
     impl Host<'_> {
@@ -1147,7 +1184,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             if transition.ticks % 4 == 0 || complete {
                 let pc = transition.pc;
                 let progress = vm.transition_progress().unwrap_or(1.0);
-                let render = || render_scene(scene, noise, host.face.as_deref(), pc);
+                let render = || render_scene(scene, noise, host, pc);
                 let event = match transition.kind {
                     AsyncTransitionKind::Captured => SceneUpdate::CapturedTransitionProgress {
                         pc,
@@ -1358,6 +1395,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         mask_archive: graphics_path.with_file_name("Chip1.arc"),
         face_archive: graphics_path.with_file_name("Chip5.arc"),
         face: None,
+        filter_cache: Default::default(),
         background_archive: graphics_path.with_file_name("Chip3.arc"),
         character_archive: graphics_path.with_file_name("Chip4.arc"),
         mask: None,
@@ -1384,6 +1422,14 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         mute: false,
         associated_scene_objects: 0,
         stored_sound_associations: 0,
+        pan_table: if include_sound {
+            advhd_vm::PanTable::parse(&streamed_resource_payload(&files.calls, "Pan.dat").unwrap())
+                .unwrap()
+        } else {
+            Default::default()
+        },
+        pan_layers: Vec::new(),
+        decode_pcm: !delegate_audio_playback,
         retain_detached_pcm: retain_history_checkpoints,
         detached_sounds: Vec::new(),
         detached_bgm: Vec::new(),
@@ -1585,6 +1631,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 message: self.component,
                 calls: self.calls,
                 clear_page: true,
+                stop_voice: true,
             }
             .finish_unvoiced_page()?;
             self.component.read_color = was_read;
@@ -1621,21 +1668,21 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         message: &'a mut MessageComponent,
         calls: &'a mut Vec<&'static str>,
         clear_page: bool,
+        stop_voice: bool,
     }
     impl TextAdvanceHost for AdvanceHost<'_> {
         type Error = &'static str;
         fn finish_unvoiced_page(&mut self) -> Result<(), Self::Error> {
-            // Original Lua initializes getClickVoice=true, getVoiceAllKey="char".
-            // getVoiceAllKey is a literal regex search, not all sound slots.
-            // Unrelated SE must survive a click. Voice matches remain unsupported.
-            if self.audio.stored_sound_associations != 0 {
-                return Err("stored voice associations require additional evidence");
+            if self.stop_voice {
+                if self.audio.stored_sound_associations != 0 {
+                    return Err("stored voice associations require additional evidence");
+                }
+                let pattern = self.audio.voice_key.clone();
+                self.audio
+                    .stop_literal_matches(&pattern, AudioStop::Immediate)
+                    .map_err(|_| "voice stop failed")?;
+                self.calls.push("stop_click_voice");
             }
-            let pattern = self.audio.voice_key.clone();
-            self.audio
-                .stop_literal_matches(&pattern, AudioStop::Immediate)
-                .map_err(|_| "voice stop failed")?;
-            self.calls.push("stop_click_voice");
             if self.clear_page {
                 self.message.text.clear();
                 self.calls.push("clear_page");
@@ -1648,6 +1695,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let mut prepared_title = None;
     let mut queued_input = None;
     let mut executed = vec![];
+    let mut autosave_ordinal = 0u32;
     let mut noise_effects = noise::NamedEffects::default();
     let mut shake_draws = Vec::new();
     let mut shake_completions = 0;
@@ -1679,6 +1727,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             0
         };
     for _ in 0..execution_budget {
+        update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
         if let Some(wait) = parallel_text_wait {
             if !vm.parallel_active() || (parallel_boundary && parallel_ticks != 0) {
                 let mut advance = true;
@@ -1689,11 +1738,16 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     return false;
                 }
                 if advance {
+                    let mut stop_voice = true;
+                    if !update(SceneUpdate::ClickVoice(&mut stop_voice)) {
+                        return false;
+                    }
                     let mut advance_host = AdvanceHost {
                         audio: audio.as_mut().unwrap(),
                         message: &mut message,
                         calls: &mut message_calls,
                         clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
+                        stop_voice,
                     };
                     assert_eq!(
                         vm.advance_parallel_root_text(wait, &mut advance_host)
@@ -1712,6 +1766,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     let camera_moved = scene.camera_animation_running();
                     if camera_moved {
                         vm.advance_animations(&mut scene, 16, 16, -1);
+                        update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
                         vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                             .unwrap();
                     }
@@ -1723,9 +1778,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                             .scene_shake()
                             .is_some_and(|s| s.uses_frame_effect() && s.active())
                     {
-                        let render = || {
-                            render_scene(&scene, &noise_effects, host.face.as_deref(), wait.from)
-                        };
+                        let render = || render_scene(&scene, &noise_effects, &host, wait.from);
                         if !update(SceneUpdate::Motion {
                             pc: wait.from,
                             render: &render,
@@ -1744,12 +1797,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                                 next_shake_random(&mut shake_random_state)
                             });
                             let render = || {
-                                let frame = render_scene(
-                                    &scene,
-                                    &noise_effects,
-                                    host.face.as_deref(),
-                                    wait.from,
-                                );
+                                let frame = render_scene(&scene, &noise_effects, &host, wait.from);
                                 frame.shake(transform)
                             };
                             if !update(SceneUpdate::Motion {
@@ -1774,6 +1822,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 vm.consume_timer_events();
                 noise_effects.advance(16);
                 let finished = vm.advance_animations(&mut scene, 16, 16, -1);
+                update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
                 vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                     .unwrap();
                 if !advance_scene_transition(
@@ -1795,7 +1844,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                             })))
                 {
                     let pc = vm.location().pc;
-                    let render = || render_scene(&scene, &noise_effects, host.face.as_deref(), pc);
+                    let render = || render_scene(&scene, &noise_effects, &host, pc);
                     if !update(SceneUpdate::Motion {
                         pc,
                         render: &render,
@@ -1876,7 +1925,9 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     script: &script_identity,
                     pc: location.pc,
                     options: &labels,
+                    autosave: !vm.shortcut_restrictions().1,
                     selection: &mut selection,
+                    render: &|| render_scene(&scene, &noise_effects, &host, location.pc),
                 }) {
                     return false;
                 }
@@ -1921,11 +1972,16 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             );
             assert!(extended_stop >= 2323);
             assert!(message.active && !message.text.is_empty());
+            let mut stop_voice = true;
+            if !update(SceneUpdate::ClickVoice(&mut stop_voice)) {
+                return false;
+            }
             let mut input_host = AdvanceHost {
                 audio: audio.as_mut().unwrap(),
                 message: &mut message,
                 calls: &mut message_calls,
                 clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
+                stop_voice,
             };
             assert_eq!(
                 vm.advance_text(wait, &mut input_host).unwrap(),
@@ -1940,7 +1996,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         if location.opcode == Some(0x14) && vm.transition_active() {
             // Finish the transition before presenting the still dialogue frame.
             for _ in 0..1000 {
-                if async_scene_transition.is_some() && !update(SceneUpdate::Tick(16)) {
+                if async_scene_transition.is_some() && !update(SceneUpdate::EffectTick(16)) {
                     return false;
                 }
                 if !advance_scene_transition(
@@ -2030,7 +2086,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 })
             });
             let render = || {
-                let frame = render_scene(&scene, &noise_effects, host.face.as_deref(), wait.from);
+                let frame = render_scene(&scene, &noise_effects, &host, wait.from);
                 frame.shake(transform)
             };
             let advance = present(
@@ -2135,13 +2191,14 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 assert!(!vm.consume_scene_shake_completion());
                 let mut completed = false;
                 for tick in 0..1000 {
-                    if pacing_scene && !update(SceneUpdate::Tick(16)) {
+                    if pacing_scene && !update(SceneUpdate::EffectTick(16)) {
                         return false;
                     }
                     vm.advance_timers(16);
                     vm.consume_timer_events();
                     noise_effects.advance(16);
                     vm.advance_animations(&mut scene, 16, 16, -1);
+                    update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
                     vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                         .unwrap();
                     if !advance_scene_transition(
@@ -2161,12 +2218,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                                 next_shake_random(&mut shake_random_state)
                             });
                         let render = || {
-                            let frame = render_scene(
-                                &scene,
-                                &noise_effects,
-                                host.face.as_deref(),
-                                location.pc,
-                            );
+                            let frame = render_scene(&scene, &noise_effects, &host, location.pc);
                             frame.shake(transform)
                         };
                         if !update(SceneUpdate::Motion {
@@ -2365,9 +2417,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         });
                     selected.push(frame);
                     if pacing_scene {
-                        let render = || {
-                            render_scene(&scene, &noise_effects, host.face.as_deref(), location.pc)
-                        };
+                        let render = || render_scene(&scene, &noise_effects, &host, location.pc);
                         if !update(SceneUpdate::Motion {
                             pc: location.pc,
                             render: &render,
@@ -2376,7 +2426,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         }
                     }
                 }
-                if pacing_scene && !update(SceneUpdate::Tick(16)) {
+                if pacing_scene && !update(SceneUpdate::EffectTick(16)) {
                     return false;
                 }
                 assert_eq!(
@@ -2554,18 +2604,17 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 );
                 let mut completed = false;
                 for tick in 0..1000 {
-                    if pacing_scene && !update(SceneUpdate::Tick(16)) {
+                    if pacing_scene && !update(SceneUpdate::EffectTick(16)) {
                         return false;
                     }
                     noise_effects.advance(16);
                     let count = vm.advance_animations(&mut scene, 16, 16, -1);
+                    update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
                     if pacing_scene
                         && async_scene_transition.is_none()
                         && (tick % 4 == 3 || count != 0)
                     {
-                        let render = || {
-                            render_scene(&scene, &noise_effects, host.face.as_deref(), location.pc)
-                        };
+                        let render = || render_scene(&scene, &noise_effects, &host, location.pc);
                         if !update(SceneUpdate::Motion {
                             pc: location.pc,
                             render: &render,
@@ -2732,7 +2781,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         ScriptStepOutcome::WaitingForTransition
                     );
                     for _ in 0..1000 {
-                        if pacing_scene && !update(SceneUpdate::Tick(16)) {
+                        if pacing_scene && !update(SceneUpdate::EffectTick(16)) {
                             return false;
                         }
                         if !advance_scene_transition(
@@ -2774,8 +2823,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             };
             if pacing_scene {
                 let render = || {
-                    let frame =
-                        render_scene(&scene, &noise_effects, host.face.as_deref(), location.pc);
+                    let frame = render_scene(&scene, &noise_effects, &host, location.pc);
                     if zoom {
                         frame.zoomed(10.0)
                     } else {
@@ -2897,7 +2945,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             assert!(!vm.consume_transition_completion(&mut host, true));
             let mut completed = false;
             for tick_index in 0..1000 {
-                if pacing_scene && !update(SceneUpdate::Tick(16)) {
+                if pacing_scene && !update(SceneUpdate::EffectTick(16)) {
                     return false;
                 }
                 let tick = vm.advance_transition(16);
@@ -2925,10 +2973,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 }
                 if zoom && (tick_index % 4 == 3 || tick.completion_event) {
                     let scale = 1.0 + 9.0 * (1.0 - vm.transition_progress().unwrap_or(1.0));
-                    let render = || {
-                        render_scene(&scene, &noise_effects, host.face.as_deref(), location.pc)
-                            .zoomed(scale)
-                    };
+                    let render =
+                        || render_scene(&scene, &noise_effects, &host, location.pc).zoomed(scale);
                     if !update(SceneUpdate::Motion {
                         pc: location.pc,
                         render: &render,
@@ -3002,6 +3048,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         }
                         noise_effects.advance(16);
                         let finished = vm.advance_animations(&mut scene, 16, 16, -1);
+                        update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
                         vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                             .unwrap();
                         if !advance_scene_transition(
@@ -3032,14 +3079,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                                                 .is_running()
                                         }))))
                         {
-                            let render = || {
-                                render_scene(
-                                    &scene,
-                                    &noise_effects,
-                                    host.face.as_deref(),
-                                    location.pc,
-                                )
-                            };
+                            let render =
+                                || render_scene(&scene, &noise_effects, &host, location.pc);
                             if !update(SceneUpdate::Motion {
                                 pc: location.pc,
                                 render: &render,
@@ -3057,13 +3098,16 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     for _ in 0..31 {
                         noise_effects.advance(16);
                         vm.advance_animations(&mut scene, 16, 16, -1);
+                        update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
                     }
                     noise_effects.advance(3);
                     vm.advance_animations(&mut scene, 3, 16, -1);
+                    update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
                     assert_eq!(vm.advance_timers(499), 0);
                     assert_eq!(vm.consume_timer_events(), 0);
                     noise_effects.advance(1);
                     vm.advance_animations(&mut scene, 1, 16, -1);
+                    update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
                     assert_eq!(vm.advance_timers(1), 1);
                     assert_eq!(
                         vm.step(|_| None).unwrap(),
@@ -3091,6 +3135,19 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             },
         );
         match outcome {
+            Ok(ScriptStepOutcome::AutoSaveRequested { to, enabled, .. }) => {
+                autosave_ordinal += 1;
+                if !update(SceneUpdate::AutoSave {
+                    script: &script_identity,
+                    pc: to,
+                    ordinal: autosave_ordinal,
+                    enabled,
+                    render: &|| render_scene(&scene, &noise_effects, &host, to),
+                }) {
+                    return false;
+                }
+                executed.push(0x19);
+            }
             Ok(ScriptStepOutcome::TitlePreloadRequested) => {
                 prepared_title = Some(
                     opening_title_background(opening_path.parent().unwrap())
@@ -3143,8 +3200,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 if location.origin == Some(script_identity.as_str())
                     && (transferred || location.pc >= 10269)
                 {
-                    let render =
-                        || render_scene(&scene, &noise_effects, host.face.as_deref(), location.pc);
+                    let render = || render_scene(&scene, &noise_effects, &host, location.pc);
                     if !update(SceneUpdate::Capture { render: &render }) {
                         return false;
                     }
@@ -3427,6 +3483,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     if include_bgm {
         expected.extend([0x1e, 0x0b]);
         let (_, _, voice) = audio.as_mut().unwrap().voice.as_mut().unwrap();
+        let voice = voice.as_mut().expect("CPU regression PCM");
         assert_eq!(voice.clip().frames(), 4_874_210);
         assert_eq!(voice.position_frames(), 0);
         assert_eq!(voice.read_into(&mut [0; 2048]).unwrap(), 2048);
@@ -3480,22 +3537,20 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         } else {
             audio.sounds.values_mut().next().unwrap()
         };
-        let sound_frames = sound.voice.clip().frames();
+        let pcm = sound.voice.as_mut().expect("CPU regression PCM");
+        let sound_frames = pcm.clip().frames();
         assert_eq!(
             sound_frames,
             if extended_stop <= 791 { 10848 } else { 51467 }
         );
-        assert_eq!(sound.voice.position_frames(), 0);
+        assert_eq!(pcm.position_frames(), 0);
         let mut output = vec![0; sound_frames * 2 + 2];
-        assert_eq!(
-            sound.voice.read_into(&mut output).unwrap(),
-            sound_frames * 2
-        );
+        assert_eq!(pcm.read_into(&mut output).unwrap(), sound_frames * 2);
         assert!(output.iter().any(|&v| v != 0));
-        assert!(sound.voice.finished());
+        assert!(pcm.finished());
         assert!(sound.associated_name.is_empty());
         assert_eq!((sound.associated_context, sound.associated_value), (0, 0.0));
-        assert!(!audio.voice.as_ref().unwrap().2.finished());
+        assert!(!audio.voice.as_ref().unwrap().2.as_ref().unwrap().finished());
         println!("OPENING_SOUND resource=original pcm_frames={sound_frames} separate_bgm_retained=true offline_pull=true device_output=false completion_injected=false");
     }
     if include_pna {
@@ -3615,6 +3670,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     message: &mut message,
                     calls: &mut message_calls,
                     clear_page: true,
+                    stop_voice: true,
                 }
             )
             .unwrap(),
@@ -3698,8 +3754,16 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         );
         saved_scene.clear_all_layers();
         assert_eq!(scene.layer_order().len(), 1);
-        let original_voice = &audio.as_ref().unwrap().voice.as_ref().unwrap().2;
-        let saved_voice = &mut saved_audio.voice.as_mut().unwrap().2;
+        let original_voice = audio
+            .as_ref()
+            .unwrap()
+            .voice
+            .as_ref()
+            .unwrap()
+            .2
+            .as_ref()
+            .unwrap();
+        let saved_voice = saved_audio.voice.as_mut().unwrap().2.as_mut().unwrap();
         assert_eq!(
             saved_voice.position_frames(),
             original_voice.position_frames()
@@ -3928,7 +3992,7 @@ fn read_streamed_resource(path: &Path, name: &str) -> io::Result<(Vec<u8>, u64)>
 struct OpeningAudioFixture {
     playback: Vec<AudioEvent>,
     archive: PathBuf,
-    voice: Option<(Vec<u16>, Vec<u16>, advhd_audio::PcmVoice)>,
+    voice: Option<(Vec<u16>, Vec<u16>, Option<advhd_audio::PcmVoice>)>,
     se_archive: Option<PathBuf>,
     sounds: BTreeMap<Vec<u16>, FixtureSound>,
     voice_key: Vec<u16>,
@@ -3938,8 +4002,11 @@ struct OpeningAudioFixture {
     mute: bool,
     associated_scene_objects: usize,
     stored_sound_associations: usize,
+    pan_table: advhd_vm::PanTable,
+    pan_layers: Vec<PanSceneLayer>,
     // The host owns device playback and fades. Only the CPU history fixture
     // needs to retain a detached decoded clip for inspection.
+    decode_pcm: bool,
     retain_detached_pcm: bool,
     detached_sounds: Vec<(FixtureSound, Option<advhd_audio::FadeOut>)>,
     detached_bgm: Vec<(advhd_audio::PcmVoice, Option<advhd_audio::FadeOut>)>,
@@ -4021,10 +4088,15 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
         let resource_name = String::from_utf16(resource).map_err(|e| e.to_string())?;
         let (bytes, offset) =
             read_streamed_resource(&self.archive, &resource_name).map_err(|e| e.to_string())?;
-        let clip = advhd_audio::PcmClip::decode_vorbis(&bytes, 44_100 * 60 * 10)
-            .map_err(|e| format!("{e:?}"))?;
-        let voice =
-            advhd_audio::PcmVoice::new(clip, p.control_i16).map_err(|e| format!("{e:?}"))?;
+        let source_channels = advhd_audio::vorbis_channels(&bytes).map_err(|e| format!("{e:?}"))?;
+        let voice = self
+            .decode_pcm
+            .then(|| {
+                let clip = advhd_audio::PcmClip::decode_vorbis(&bytes, 44_100 * 60 * 10)
+                    .map_err(|e| format!("{e:?}"))?;
+                advhd_audio::PcmVoice::new(clip, p.control_i16).map_err(|e| format!("{e:?}"))
+            })
+            .transpose()?;
         self.voice = Some((slot.to_vec(), resource.to_vec(), voice));
         self.playback.push(AudioEvent::Play(AudioPlayback {
             slot: "bgm01".into(),
@@ -4035,6 +4107,9 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
             base_volume: 1000,
             fade_in_ticks: 0,
             delay_ticks: 0,
+            pan: 0,
+            source_channels,
+            associated_pan: false,
         }));
         Ok(())
     }
@@ -4043,13 +4118,324 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
 #[derive(Clone)]
 struct FixtureSound {
     base_volume: u16,
-    voice: advhd_audio::PcmVoice,
+    voice: Option<advhd_audio::PcmVoice>,
     associated_name: Vec<u16>,
     associated_context: i32,
     associated_value: f32,
+    pan: i16,
+    associated_identity: Option<PanLayerIdentity>,
+}
+
+type PanLayerIdentity = (advhd_vm::GraphicKind, advhd_vm::GraphicIdentity);
+
+#[derive(Clone)]
+struct PanSceneLayer {
+    key: Vec<u16>,
+    image_stem: Vec<u8>,
+    image_width: u32,
+    projected_x: f32,
+    centered: bool,
+    identity: PanLayerIdentity,
+}
+
+fn update_sound_scene<P>(
+    scene: &advhd_vm::SceneState<advhd_vm::StandardGraphic<P>, ()>,
+    audio: &mut Option<OpeningAudioFixture>,
+    on_audio: &mut impl FnMut(AudioEvent),
+    size: impl Fn(&P) -> (u32, u32),
+) {
+    let Some(audio) = audio else {
+        return;
+    };
+    let mut keys = scene.layer_order().to_vec();
+    keys.sort(); // Native visual manager is an ordered map, independent of draw order.
+    let layers = keys
+        .into_iter()
+        .map(|key| {
+            let layer = &scene.layer(&key).unwrap().payload;
+            let filename = String::from_utf16(&layer.identity.resource).unwrap();
+            assert!(filename.is_ascii(), "PAN2 image encoding: {filename}");
+            let stem = Path::new(&filename)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .as_bytes()
+                .to_vec();
+            assert_eq!(
+                layer.vectors[1][1], 0.0,
+                "PAN2 unsupported pitch for {filename}"
+            );
+            let (width, height) = size(&layer.payload);
+            PanSceneLayer {
+                key,
+                image_stem: stem,
+                image_width: width,
+                projected_x: advhd_vm::planar_pan_x(
+                    [width, height],
+                    [1280, 720],
+                    [layer.vectors[0][0], layer.vectors[0][1]],
+                    [layer.vectors[2][0], layer.vectors[2][1]],
+                    layer.vectors[1][2],
+                    scene.camera_scale(),
+                ),
+                centered: layer.kind == advhd_vm::GraphicKind::Movie,
+                identity: (layer.kind, layer.identity.clone()),
+            }
+        })
+        .collect();
+    audio.update_pan(layers);
+    for event in audio.playback.drain(..) {
+        on_audio(event);
+    }
+}
+impl OpeningAudioFixture {
+    fn associated_pan(&self, slot: &[u16]) -> (Vec<u16>, f32, i16, Option<PanLayerIdentity>) {
+        let slot = String::from_utf16(slot).unwrap();
+        assert!(slot.is_ascii(), "PAN2 slot encoding: {slot}");
+        for layer in &self.pan_layers {
+            if let Some(reference) = self.pan_table.reference(slot.as_bytes(), &layer.image_stem) {
+                return (
+                    layer.key.clone(),
+                    reference,
+                    if layer.centered {
+                        0
+                    } else {
+                        advhd_vm::associated_pan(
+                            layer.projected_x,
+                            reference,
+                            layer.image_width,
+                            1280,
+                        )
+                    },
+                    Some(layer.identity.clone()),
+                );
+            }
+        }
+        (Vec::new(), 0.0, 0, None)
+    }
+
+    fn update_pan(&mut self, layers: Vec<PanSceneLayer>) {
+        self.pan_layers = layers;
+        for (slot, sound) in &mut self.sounds {
+            if sound.associated_context == 0 {
+                continue;
+            }
+            let Some(layer) = self.pan_layers.iter().find(|layer| {
+                layer.key == sound.associated_name
+                    && Some(&layer.identity) == sound.associated_identity.as_ref()
+            }) else {
+                // 497704 clears the binding, preserving the last sound matrix.
+                sound.associated_context = 0;
+                sound.associated_name.clear();
+                sound.associated_value = 0.0;
+                sound.associated_identity = None;
+                self.playback.push(AudioEvent::Pan {
+                    slot: String::from_utf16(slot).unwrap(),
+                    value: sound.pan,
+                    associated: false,
+                });
+                continue;
+            };
+            let pan = if layer.centered {
+                0
+            } else {
+                advhd_vm::associated_pan(
+                    layer.projected_x,
+                    sound.associated_value,
+                    layer.image_width,
+                    1280,
+                )
+            };
+            if sound.pan != pan {
+                sound.pan = pan;
+                self.playback.push(AudioEvent::Pan {
+                    slot: String::from_utf16(slot).unwrap(),
+                    value: pan,
+                    associated: true,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sound_pan_tests {
+    use super::*;
+    #[test]
+    fn movement_updates_pan_and_removed_layer_cannot_rebind_an_old_voice() {
+        let key: Vec<u16> = "actor".encode_utf16().collect();
+        let slot: Vec<u16> = "charHIN".encode_utf16().collect();
+        let mut audio = OpeningAudioFixture {
+            playback: Vec::new(),
+            archive: PathBuf::new(),
+            voice: None,
+            se_archive: None,
+            sounds: BTreeMap::new(),
+            voice_key: Vec::new(),
+            other_voice_key: Vec::new(),
+            bgm_cut: 100,
+            skip: false,
+            mute: false,
+            associated_scene_objects: 0,
+            stored_sound_associations: 0,
+            pan_table: Default::default(),
+            pan_layers: Vec::new(),
+            decode_pcm: false,
+            retain_detached_pcm: false,
+            detached_sounds: Vec::new(),
+            detached_bgm: Vec::new(),
+        };
+        audio.sounds.insert(
+            slot.clone(),
+            FixtureSound {
+                base_volume: 800,
+                voice: None,
+                associated_name: key.clone(),
+                associated_context: 1,
+                associated_value: 308.0,
+                pan: 66,
+                associated_identity: Some((
+                    advhd_vm::GraphicKind::Standard,
+                    advhd_vm::GraphicIdentity {
+                        archive: Vec::new(),
+                        resource: "ST01C_L.PNA".encode_utf16().collect(),
+                    },
+                )),
+            },
+        );
+        fn scene(x: f32) -> advhd_vm::SceneState<advhd_vm::StandardGraphic<()>, ()> {
+            scene_resource(x, "ST01C_L.PNA")
+        }
+        fn scene_resource(
+            x: f32,
+            resource: &str,
+        ) -> advhd_vm::SceneState<advhd_vm::StandardGraphic<()>, ()> {
+            let mut scene = advhd_vm::SceneState::default();
+            let layer = advhd_vm::StandardGraphic {
+                kind: advhd_vm::GraphicKind::Standard,
+                pna: None,
+                identity: advhd_vm::GraphicIdentity {
+                    archive: Vec::new(),
+                    resource: resource.encode_utf16().collect(),
+                },
+                enabled: true,
+                option: 0,
+                association_mode: 0,
+                vectors: [[x, 0., 0.], [0.; 3], [1.; 3]],
+                color: [1.; 4],
+                source_rect: None,
+                effects: Vec::new(),
+                payload: (),
+                secondary_mask: None,
+                secondary_mask_offset: [0.; 2],
+                animations: Default::default(),
+            };
+            assert!(scene
+                .insert_layer(
+                    "actor".encode_utf16().collect(),
+                    advhd_vm::SceneLayer {
+                        associated_name: Vec::new(),
+                        payload: layer
+                    }
+                )
+                .is_ok());
+            scene
+        }
+        let mut audio = Some(audio);
+        let mut events = Vec::new();
+        update_sound_scene(
+            &scene(-100.),
+            &mut audio,
+            &mut |event| events.push(event),
+            |_| (616, 1080),
+        );
+        let pan = advhd_vm::associated_pan(-100.0, 308.0, 616, 1280);
+        assert_eq!(
+            events.pop(),
+            Some(AudioEvent::Pan {
+                slot: "charHIN".into(),
+                value: pan,
+                associated: true
+            })
+        );
+        update_sound_scene(
+            &scene(-100.),
+            &mut audio,
+            &mut |event| events.push(event),
+            |_| (616, 1080),
+        );
+        assert!(
+            events.is_empty(),
+            "Unchanged position emitted another pan command"
+        );
+        let identity = audio.as_ref().unwrap().sounds[&slot]
+            .associated_identity
+            .clone();
+        update_sound_scene(
+            &scene_resource(-100., "ST08A_L.PNA"),
+            &mut audio,
+            &mut |event| events.push(event),
+            |_| (616, 1080),
+        );
+        assert_eq!(
+            events.pop(),
+            Some(AudioEvent::Pan {
+                slot: "charHIN".into(),
+                value: pan,
+                associated: false
+            })
+        );
+        assert!(audio.as_ref().unwrap().sounds[&slot]
+            .associated_identity
+            .is_none());
+        update_sound_scene(
+            &scene(10000.),
+            &mut audio,
+            &mut |event| events.push(event),
+            |_| (616, 1080),
+        );
+        assert!(
+            events.is_empty(),
+            "A replacement layer rebound the old sound"
+        );
+        let sound = audio.as_mut().unwrap().sounds.get_mut(&slot).unwrap();
+        sound.associated_name = key;
+        sound.associated_context = 1;
+        sound.associated_value = 308.0;
+        sound.associated_identity = identity;
+        update_sound_scene(
+            &Default::default(),
+            &mut audio,
+            &mut |event| events.push(event),
+            |_: &()| (616, 1080),
+        );
+        assert_eq!(
+            events.pop(),
+            Some(AudioEvent::Pan {
+                slot: "charHIN".into(),
+                value: pan,
+                associated: false
+            })
+        );
+        let sound = &audio.as_ref().unwrap().sounds[&slot];
+        assert_eq!(
+            (sound.associated_context, sound.associated_value, sound.pan),
+            (0, 0.0, pan)
+        );
+        assert!(sound.associated_name.is_empty());
+        update_sound_scene(
+            &scene(10000.),
+            &mut audio,
+            &mut |event| events.push(event),
+            |_| (616, 1080),
+        );
+        assert!(events.is_empty());
+        assert_eq!(audio.as_ref().unwrap().sounds[&slot].pan, pan);
+    }
 }
 impl advhd_vm::SoundHost for OpeningAudioFixture {
-    fn prepare_unassociated_sound(&mut self, slot: &[u16], _: &[u16]) -> Result<(), String> {
+    fn prepare_sound(&mut self, slot: &[u16], _: &[u16]) -> Result<(), String> {
         let contains = |key: &[u16]| key.is_empty() || slot.windows(key.len()).any(|w| w == key);
         if self.skip
             || self.mute
@@ -4062,7 +4448,7 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
         }
         Ok(())
     }
-    fn start_unassociated_sound(
+    fn start_sound(
         &mut self,
         slot: &[u16],
         archive: &[u16],
@@ -4074,7 +4460,6 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
             || p.repeats < -1
             || p.first_ticks < 0
             || p.second_ticks < 0
-            || p.control_a != 0
             || p.control_b != 0
             || p.control_u8 > 1
             || p.control_u32 != 0
@@ -4102,9 +4487,15 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
         }
         let name = String::from_utf16(resource).map_err(|e| e.to_string())?;
         let (bytes, offset) = read_streamed_resource(&path, &name).map_err(|e| e.to_string())?;
-        let clip = advhd_audio::PcmClip::decode_vorbis(&bytes, 44_100 * 60 * 10)
-            .map_err(|e| format!("{e:?}"))?;
-        let voice = advhd_audio::PcmVoice::new(clip, p.repeats).map_err(|e| format!("{e:?}"))?;
+        let source_channels = advhd_audio::vorbis_channels(&bytes).map_err(|e| format!("{e:?}"))?;
+        let voice = self
+            .decode_pcm
+            .then(|| {
+                let clip = advhd_audio::PcmClip::decode_vorbis(&bytes, 44_100 * 60 * 10)
+                    .map_err(|e| format!("{e:?}"))?;
+                advhd_audio::PcmVoice::new(clip, p.repeats).map_err(|e| format!("{e:?}"))
+            })
+            .transpose()?;
         let envelope = advhd_audio::StartEnvelope::new(
             0,
             p.first_ticks,
@@ -4114,14 +4505,21 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
         )
         .map_err(|e| format!("{e:?}"))?;
         let slot_name = String::from_utf16(slot).map_err(|e| e.to_string())?;
+        let (associated_name, associated_value, pan, associated_identity) = if p.associated_pan {
+            self.associated_pan(slot)
+        } else {
+            (Vec::new(), 0.0, p.control_a, None)
+        };
         self.sounds.insert(
             slot.to_vec(),
             FixtureSound {
                 base_volume: envelope.base_volume(),
                 voice,
-                associated_name: vec![],
-                associated_context: 0,
-                associated_value: 0.0,
+                associated_name,
+                associated_context: i32::from(p.associated_pan),
+                associated_value,
+                pan,
+                associated_identity,
             },
         );
         self.playback.push(AudioEvent::Play(AudioPlayback {
@@ -4137,6 +4535,9 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
             base_volume: envelope.base_volume(),
             fade_in_ticks: p.first_ticks as u32,
             delay_ticks: p.second_ticks as u32,
+            pan,
+            source_channels,
+            associated_pan: p.associated_pan,
         }));
         Ok(())
     }
@@ -4153,7 +4554,8 @@ impl advhd_vm::AudioStopHost for OpeningAudioFixture {
         if self.voice.as_ref().is_some_and(|(name, _, _)| name == slot) {
             let (_, _, voice) = self.voice.take().unwrap();
             if self.retain_detached_pcm {
-                self.detached_bgm.push((voice, fade));
+                self.detached_bgm
+                    .push((voice.expect("CPU checkpoint PCM"), fade));
             }
             if ticks != 0 {
                 self.playback.push(AudioEvent::Stop {

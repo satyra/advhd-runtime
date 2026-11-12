@@ -11,7 +11,11 @@ mod choice;
 pub use animation_session::AnimationError;
 pub use bgm_session::{BgmError, BgmHost, BgmStart};
 pub use choice::ChoiceError;
+mod sound_pan;
 mod sound_session;
+pub use sound_pan::{
+    associated_pan, mono_pan_matrix, planar_pan_x, PanReference, PanSlot, PanTable,
+};
 pub use sound_session::{SoundError, SoundHost, SoundStart};
 mod named_strings;
 pub use named_strings::{

@@ -42,16 +42,34 @@ pub enum MaskedTransition {
     ZoomCapture,
 }
 
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct LayerTransform {
     pub position: [f32; 2],
     pub scale: [f32; 2],
     pub z_degrees: f32,
 }
 
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct LayerPaint {
     pub color: [f32; 4],
     pub additive: bool,
     pub source_rect: Option<[f32; 4]>,
+}
+
+type Image = advhd_image::DecodedImage;
+type Mask<'a> = Option<(&'a Image, [f32; 2])>;
+type FilteredMask<'a> = Option<(&'a Image, [f32; 2], [f32; 2])>;
+
+#[derive(Default)]
+// Keep one filtered layer across frames, before applying its secondary mask.
+pub(crate) struct LayerFilterCache(Option<(FilterKey, Vec<u8>)>);
+
+struct FilterKey {
+    image: std::rc::Weak<Image>,
+    viewport: [u32; 2],
+    transform: LayerTransform,
+    paint: LayerPaint,
+    effects: Vec<advhd_vm::LayerEffect>,
 }
 
 fn shatter_motion(
@@ -927,7 +945,38 @@ impl Frame {
         transform: LayerTransform,
         paint: LayerPaint,
         effects: &[advhd_vm::LayerEffect],
-        mask: Option<(&advhd_image::DecodedImage, [f32; 2])>,
+        mask: Mask<'_>,
+    ) {
+        self.draw_layer((size, rgba), transform, paint, effects, mask, None);
+    }
+
+    pub(crate) fn standard_cached(
+        &mut self,
+        image: &std::rc::Rc<Image>,
+        transform: LayerTransform,
+        paint: LayerPaint,
+        effects: &[advhd_vm::LayerEffect],
+        mask: Mask<'_>,
+        cache: &mut LayerFilterCache,
+    ) {
+        self.draw_layer(
+            ([image.width(), image.height()], image.rgba()),
+            transform,
+            paint,
+            effects,
+            mask,
+            Some((image, cache)),
+        );
+    }
+
+    fn draw_layer(
+        &mut self,
+        (size, rgba): ([u32; 2], &[u8]),
+        transform: LayerTransform,
+        paint: LayerPaint,
+        effects: &[advhd_vm::LayerEffect],
+        mask: Mask<'_>,
+        cache: Option<(&std::rc::Rc<Image>, &mut LayerFilterCache)>,
     ) {
         let LayerPaint {
             color,
@@ -980,11 +1029,38 @@ impl Frame {
             ];
             (image, scale, shift)
         });
+        let cache = cache.filter(|_| postprocess);
+        if let Some((image, (key, pixels))) = cache
+            .as_ref()
+            .and_then(|(image, cache)| cache.0.as_ref().map(|entry| (image, entry)))
+        {
+            if key.image.as_ptr() == std::rc::Rc::as_ptr(image)
+                && key.viewport == [self.width, self.height]
+                && key.transform == transform
+                && key.paint == paint
+                && key.effects == effects
+            {
+                self.blend_filtered(pixels, mask);
+                return;
+            }
+        }
         let mut target = if postprocess {
             vec![0; self.argb.len() * 4]
         } else {
             Vec::new()
         };
+        let unrotated_x: Vec<_> = if z_degrees == 0.0 {
+            (0..self.width)
+                .map(|x| ((x as f32 + 0.5 - left) / scale[0]).floor())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let tint = (!postprocess && color != [1.0; 4]).then(|| {
+            color.map(|gain| {
+                std::array::from_fn::<_, 256, _>(|value| (value as f32 * gain).round() as u8)
+            })
+        });
         for y in 0..self.height {
             let unrotated_y = ((y as f32 + 0.5 - top) / scale[1]).floor();
             if z_degrees == 0.0 && !(0.0..h as f32).contains(&unrotated_y) {
@@ -992,7 +1068,7 @@ impl Frame {
             }
             for x in 0..self.width {
                 let (sx, sy) = if z_degrees == 0.0 {
-                    (((x as f32 + 0.5 - left) / scale[0]).floor(), unrotated_y)
+                    (unrotated_x[x as usize], unrotated_y)
                 } else {
                     let dx = (x as f32 + 0.5 - position[0] - centre[0]) / scale[0];
                     let dy = (y as f32 + 0.5 - position[1] - centre[1]) / scale[1];
@@ -1024,9 +1100,9 @@ impl Frame {
                 }
                 let dst = &mut self.argb[y as usize * self.width as usize + x as usize];
                 let mut sample = [src[0], src[1], src[2], src[3]];
-                if color != [1.0; 4] {
-                    for (value, gain) in sample.iter_mut().zip(color) {
-                        *value = (f32::from(*value) * gain).round() as u8;
+                if let Some(tint) = &tint {
+                    for (value, channel) in sample.iter_mut().zip(tint) {
+                        *value = channel[usize::from(*value)];
                     }
                 }
                 for effect in effects {
@@ -1046,6 +1122,14 @@ impl Frame {
                     let v = (sy + 0.5) / h as f32 * scale[1] + shift[1];
                     a = (a as f32 * sample_mask_red(mask, u, v) / 255.0).round() as u32;
                 }
+                if a == 0 {
+                    *dst |= 0xff000000u32.cast_signed();
+                    continue;
+                }
+                if a == 255 && !additive {
+                    *dst = i32::from_be_bytes([255, sample[0], sample[1], sample[2]]);
+                    continue;
+                }
                 let old = *dst as u32;
                 let mut result = 0xff000000;
                 for (channel, shift) in [(0, 16), (1, 8), (2, 0)] {
@@ -1059,16 +1143,34 @@ impl Frame {
             }
         }
         if postprocess {
-            self.composite_effects(target, effects, mask);
+            let filtered = self.filter_layer(target, effects);
+            self.blend_filtered(&filtered, mask);
+            if let Some((image, cache)) = cache {
+                cache.0 = Some((
+                    FilterKey {
+                        image: std::rc::Rc::downgrade(image),
+                        viewport: [self.width, self.height],
+                        transform,
+                        paint,
+                        effects: effects.to_vec(),
+                    },
+                    filtered,
+                ));
+            }
         }
     }
 
     fn composite_effects(
         &mut self,
-        mut source: Vec<u8>,
+        source: Vec<u8>,
         effects: &[advhd_vm::LayerEffect],
-        mask: Option<(&advhd_image::DecodedImage, [f32; 2], [f32; 2])>,
+        mask: FilteredMask<'_>,
     ) {
+        let source = self.filter_layer(source, effects);
+        self.blend_filtered(&source, mask);
+    }
+
+    fn filter_layer(&self, mut source: Vec<u8>, effects: &[advhd_vm::LayerEffect]) -> Vec<u8> {
         use crate::blur::{bloom_pass_rgba8, blur_pass_rgba8, BlurDirection};
         use advhd_vm::LayerEffect;
         let mut destination = vec![0; source.len()];
@@ -1146,6 +1248,10 @@ impl Frame {
             );
             std::mem::swap(&mut source, &mut destination);
         }
+        source
+    }
+
+    fn blend_filtered(&mut self, source: &[u8], mask: FilteredMask<'_>) {
         // 4D9B31–4D9C60 passes the filtered target and mask to 4C4A80.
         let width = self.width as usize;
         for (index, (dst, sample)) in self
@@ -1397,6 +1503,40 @@ mod tests {
             Some((&mask, [0.0; 2])),
         );
         assert_eq!(filtered.argb, frame.argb);
+
+        let image = std::rc::Rc::new(mask);
+        let mut cache = LayerFilterCache::default();
+        let mut transform = LayerTransform {
+            position: [0.0; 2],
+            scale: [1.0; 2],
+            z_degrees: 0.0,
+        };
+        let paint = LayerPaint {
+            color: [1.0; 4],
+            additive: false,
+            source_rect: None,
+        };
+        let effects = [advhd_vm::LayerEffect::Inverse];
+        let mut rendered = Vec::new();
+        for (position, offset) in [(0.0, 0.0), (0.0, -2.0), (1.0, -2.0)] {
+            transform.position[0] = position;
+            let mask = Some((image.as_ref(), [offset, 0.0]));
+            let mut cached = Frame::black(4, 1);
+            cached.standard_cached(&image, transform, paint, &effects, mask, &mut cache);
+            let mut expected = Frame::black(4, 1);
+            expected.standard_transformed(
+                [image.width(), image.height()],
+                image.rgba(),
+                transform,
+                paint,
+                &effects,
+                mask,
+            );
+            assert_eq!(cached.argb, expected.argb);
+            rendered.push(cached.argb);
+        }
+        assert_ne!(rendered[0], rendered[1]);
+        assert_ne!(rendered[1], rendered[2]);
     }
 
     #[test]

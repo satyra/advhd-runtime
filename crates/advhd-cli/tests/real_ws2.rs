@@ -887,6 +887,7 @@ fn opening_state_trace(
             include_pna_play,
             extended_stop,
             retain_history_checkpoints: true,
+            delegate_audio_playback: false,
             transferred_text_limit: None,
         },
         |_, _, can_continue| can_continue
@@ -956,6 +957,41 @@ fn execute_real_opening_timer_pair() {
         ScriptStepOutcome::SceneCaptureRequested(_)
     ));
     println!("OPENING_TIMER_SEGMENT from_pc={start} resumed_pc=106 elapsed_ticks={duration} completion=queued_and_consumed next_wait=scene_capture entry_prefix_executed=false rendered=false text_wait_reached=false");
+}
+
+#[test]
+#[ignore = "requires legally supplied original game archives"]
+fn delegated_device_audio_preserves_original_playback_commands_and_pages() {
+    fn run(delegated: bool) -> (Vec<advhd_probe::AudioEvent>, Vec<(usize, Vec<u16>)>) {
+        let mut audio = Vec::new();
+        let mut pages = Vec::new();
+        assert!(advhd_probe::run_opening_scene_probe_with_lazy_frames(
+            &advhd_probe::OpeningFiles::from_env(),
+            advhd_probe::ProbeScope {
+                retain_history_checkpoints: false,
+                delegate_audio_playback: delegated,
+                ..advhd_probe::ProbeScope::first_twenty_one_pages()
+            },
+            |text, wait, can_continue, _| {
+                pages.push((wait.next_pc, text.markup.text.clone()));
+                can_continue
+            },
+            |event| audio.push(event),
+            |_| true,
+        ));
+        (audio, pages)
+    }
+    let cpu = run(false);
+    let device = run(true);
+    assert_eq!(cpu, device);
+    assert_eq!(device.1.len(), 21);
+    assert!(device.0.iter().any(
+        |event| matches!(event, advhd_probe::AudioEvent::Play(track) if track.archive == "Bgm.arc")
+    ));
+    assert!(device.0.iter().any(
+        |event| matches!(event, advhd_probe::AudioEvent::Play(track) if track.archive == "Se.arc")
+    ));
+    assert!(device.0.iter().any(|event| matches!(event, advhd_probe::AudioEvent::Play(track) if track.archive == "Voice.arc")));
 }
 
 #[test]
@@ -1251,7 +1287,7 @@ fn real_opening_first_parallel_title_releases_child() {
                         .any(|&pixel| pixel != 0xff000000_u32 as i32));
                     title_frames.push(pc);
                 }
-                SceneUpdate::Tick(delta) => ticks += delta,
+                SceneUpdate::Tick(delta) | SceneUpdate::EffectTick(delta) => ticks += delta,
                 _ => {}
             }
             true
@@ -1443,6 +1479,12 @@ fn real_opening_resolves_original_system_cues() {
         assert_eq!(track.slot, "systemse");
         assert_eq!(track.repeats, 0);
         assert!(expected.raw_payload().starts_with(b"OggS"));
+        if cue == "cursor" {
+            let pcm =
+                advhd_audio::PcmClip::decode_vorbis(expected.raw_payload(), 44100 * 10).unwrap();
+            assert_eq!(track.source_channels, pcm.channels());
+            assert_eq!(track.source_channels, 1);
+        }
     }
 }
 
@@ -1492,6 +1534,87 @@ fn real_opening_loads_original_system_artwork() {
     assert_eq!((title.width, title.height), (1280, 720));
     assert!(title.argb.iter().all(|&pixel| (pixel as u32 >> 24) == 255));
     assert!(title.argb.iter().any(|&pixel| pixel as u32 != 0xff000000));
+    let buttons = advhd_probe::opening_menu(root, true).unwrap();
+    assert_eq!(
+        buttons
+            .iter()
+            .map(|b| (b.action, b.bounds))
+            .collect::<Vec<_>>(),
+        [
+            (100, [196, 651, 136, 67]),
+            (110, [333, 651, 200, 67]),
+            (101, [534, 651, 130, 67]),
+            (102, [665, 651, 158, 67]),
+            (103, [824, 651, 144, 67]),
+            (104, [969, 651, 116, 67]),
+        ],
+    );
+    let buttons = advhd_probe::opening_menu(root, false).unwrap();
+    assert_eq!(
+        buttons
+            .iter()
+            .map(|b| (b.action, b.bounds))
+            .collect::<Vec<_>>(),
+        [
+            (7, [331, 692, 99, 28]),
+            (8, [432, 692, 104, 28]),
+            (9, [538, 692, 81, 28]),
+            (10, [621, 692, 86, 28]),
+            (4, [709, 692, 30, 28]),
+            (3, [745, 692, 30, 28]),
+            (2, [781, 692, 30, 28]),
+            (11, [817, 692, 30, 28]),
+            (5, [853, 692, 30, 28]),
+            (1, [889, 692, 30, 28]),
+            (6, [925, 692, 30, 28]),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "requires legally supplied AdvHD.cmv"]
+fn real_settings_menu_child_geometry_and_visibility() {
+    use advhd_probe::{menu_layers::MenuLayer, Frame};
+
+    let files = advhd_probe::OpeningFiles::from_env();
+    let root = files.opening.parent().unwrap();
+    let mut base = MenuLayer::load(root, "AdvHD.cmv", "Sys_Config_Base.pna").unwrap();
+    assert_eq!(base.canvas(), (1280, 720));
+    assert!(base.part(78).is_err());
+    base.initialize(78, false).unwrap();
+    assert_eq!(base.part(78).unwrap().rect, [837, 629, 94, 64]);
+    base.initialize(78, true).unwrap();
+    assert!(!base.part(78).unwrap().visible);
+    let mut frame = Frame::black(1280, 720);
+    base.draw(&mut frame);
+    assert!(frame
+        .argb
+        .iter()
+        .all(|&pixel| pixel == 0xff000000u32 as i32));
+
+    for index in [83, 84, 85, 86] {
+        base.initialize(index, true).unwrap();
+    }
+    assert_eq!(base.part(85).unwrap().rect, [5, 5, 1270, 710]);
+    assert_eq!(base.part(85).unwrap().color, [1.0, 1.0, 1.0, 43.0 / 255.0]);
+    base.draw(&mut frame);
+    assert!(frame
+        .argb
+        .iter()
+        .any(|&pixel| pixel != 0xff000000u32 as i32));
+
+    let mut page = MenuLayer::load(root, "AdvHD.cmv", "Sys_Config_P1.pna").unwrap();
+    page.initialize(51, true).unwrap();
+    assert_eq!(page.part(51).unwrap().rect, [107, 153, 160, 90]);
+    assert!(page.reference(48, true).is_err());
+    page.initialize(48, false).unwrap();
+    let source = page.part(48).unwrap();
+    let mut preview = page.reference(48, true).unwrap();
+    assert_eq!(preview.rect, [0, 0, source.rect[2], source.rect[3]]);
+    assert!(preview.visible);
+    preview.color[3] = 0.25;
+    assert!(!source.visible);
+    assert_eq!(source.color[3], 1.0);
 }
 
 #[test]

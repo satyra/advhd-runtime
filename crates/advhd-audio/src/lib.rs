@@ -8,6 +8,22 @@ pub use fade::{FadeError, FadeOut, FadeTick};
 pub use start_envelope::{StartEnvelope, StartEnvelopeError, StartEnvelopeTick};
 pub use voice::{PcmVoice, VoiceError};
 
+/// Read only the Vorbis identification packet when a device owns decoding.
+pub fn vorbis_channels(bytes: &[u8]) -> Result<u8, DecodeError> {
+    let mut packets = ogg::PacketReader::new(Cursor::new(bytes));
+    let packet = packets
+        .read_packet()
+        .map_err(DecodeError::Ogg)?
+        .ok_or(DecodeError::IncompleteStream)?;
+    if packet.data.len() < 30 || &packet.data[..7] != b"\x01vorbis" {
+        return Err(DecodeError::IncompleteStream);
+    }
+    match packet.data[11] {
+        n @ (1 | 2) => Ok(n),
+        n => Err(DecodeError::UnsupportedChannels(n)),
+    }
+}
+
 #[derive(Debug)]
 pub enum DecodeError {
     Vorbis(VorbisError),

@@ -8,6 +8,7 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "0.1-probe"
+        testInstrumentationRunner = "org.advhd.probe.SaveRotationInstrumentation"
         ndk { abiFilters += "arm64-v8a" }
     }
     if (providers.gradleProperty("advhdMovie").orNull == "true") {

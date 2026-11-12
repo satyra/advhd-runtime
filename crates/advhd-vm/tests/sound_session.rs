@@ -32,7 +32,7 @@ impl BgmHost for Host {
     }
 }
 impl SoundHost for Host {
-    fn prepare_unassociated_sound(&mut self, _: &[u16], _: &[u16]) -> Result<(), Self::Error> {
+    fn prepare_sound(&mut self, _: &[u16], _: &[u16]) -> Result<(), Self::Error> {
         self.calls.push("context");
         if self.reject_context {
             Err("context")
@@ -40,7 +40,7 @@ impl SoundHost for Host {
             Ok(())
         }
     }
-    fn start_unassociated_sound(
+    fn start_sound(
         &mut self,
         _: &[u16],
         _: &[u16],

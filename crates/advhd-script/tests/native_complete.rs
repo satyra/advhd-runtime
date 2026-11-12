@@ -1,7 +1,7 @@
 use advhd_script::{DecodeErrorKind, Decoder, Profile};
 const NATIVE: Profile = Profile::AdvHd19910Candidate;
 
-// Synthetic records covering every sample-backed layout; no game resource bytes.
+// Synthetic records cover the sample and verified native-handler layouts; no game resource bytes.
 const RECORDS: &[(u8, &[u8])] = &[
     (0x00, &[0x00]),
     (
@@ -40,6 +40,7 @@ const RECORDS: &[(u8, &[u8])] = &[
     (0x15, &[0x15, 0xFE, 0xFF, 0x00, 0xCC]),
     (0x16, &[0x16, 0xCC, 0xCC]),
     (0x17, &[0x17]),
+    (0x19, &[0x19]),
     (0x1A, &[0x1A, 0xFE, 0xFF, 0x00]),
     (0x1B, &[0x1B, 0xCC]),
     (

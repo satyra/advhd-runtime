@@ -8,4 +8,5 @@ crate-type = ["cdylib"]
 [dependencies]
 advhd-probe = { path = "../../../crates/advhd-probe" }
 [target.'cfg(target_os = "android")'.dependencies]
+advhd-probe = { path = "../../../crates/advhd-probe", features = ["lua-menu"] }
 jni = "=0.21.1"

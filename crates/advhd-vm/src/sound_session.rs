@@ -10,29 +10,26 @@ pub struct SoundStart {
     pub first_ticks: i32,
     pub second_ticks: i32,
     pub control_a: i16,
+    pub associated_pan: bool,
     pub control_b: i16,
     pub control_u8: u8,
     pub control_u32: u32,
 }
 
-/// Nonwaiting, unassociated, normal-speed 28 subset. The existing BgmHost name
+/// Nonwaiting, normal-speed 28 subset. The existing BgmHost name
 /// and archive functions are the shared native sound configuration boundaries.
 pub trait SoundHost: BgmHost {
-    /// Must verify that skip/mute are off, scene associations and stored slot
-    /// associations are absent and getUseBGMCut is 100. A voice-key match
+    /// Must verify that skip/mute are off, unsupported attachment/postprocessing
+    /// contexts are absent and getUseBGMCut is 100. A voice-key match
     /// additionally requires the verified empty voice postprocessing list.
     /// BGV handling needs separate evidence. Other environments return an error. This is
     /// not a default no-op: production adapters must inspect their actual state.
-    fn prepare_unassociated_sound(
-        &mut self,
-        slot: &[u16],
-        resource: &[u16],
-    ) -> Result<(), Self::Error>;
-    /// Commit the voice and reset its association name/value/context to empty,
-    /// zero, zero (native 4ECD20). The prepared context makes 40CF00/484640
-    /// no-ops. Must reject unsupported device controls and be atomic on error.
+    fn prepare_sound(&mut self, slot: &[u16], resource: &[u16]) -> Result<(), Self::Error>;
+    /// Commit the voice and resolve the native PAN2 scene binding when requested.
+    /// A non-associated start clears the former binding (native 4ECD20).
+    /// Must reject unsupported device controls and be atomic on error.
     /// Success is acceptance, never a completion notification.
-    fn start_unassociated_sound(
+    fn start_sound(
         &mut self,
         slot: &[u16],
         archive: &[u16],
@@ -101,7 +98,7 @@ impl NativeScriptVm<'_, '_> {
         let archive = host
             .resolve_archive(&slot, &resource)
             .map_err(SoundError::Host)?;
-        host.prepare_unassociated_sound(&slot, &resource)
+        host.prepare_sound(&slot, &resource)
             .map_err(SoundError::Host)?;
         let ticks = |value: f32| {
             let value = value * 1000.0;
@@ -114,7 +111,7 @@ impl NativeScriptVm<'_, '_> {
                 Ok(value as i32)
             }
         };
-        host.start_unassociated_sound(
+        host.start_sound(
             &slot,
             &archive,
             &resource,
@@ -130,6 +127,7 @@ impl NativeScriptVm<'_, '_> {
                 } else {
                     p.control_a.wrapping_mul(10)
                 },
+                associated_pan: p.control_a > 100,
                 control_b: p.control_b,
                 control_u8: p.control_u8,
                 control_u32: p.control_u32,

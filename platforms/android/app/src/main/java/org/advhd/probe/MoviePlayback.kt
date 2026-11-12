@@ -20,6 +20,7 @@ internal class MoviePlayback(private val handler: Handler) {
     private var prepared = 0L
     @Volatile private var stopped = false
     @Volatile var foreground = true
+    @Volatile var volume = 1f
 
     fun prepare(file: File) {
         check(prepared == 0L && file.isFile) { "影片文件不可用" }
@@ -86,6 +87,7 @@ internal class MoviePlayback(private val handler: Handler) {
                     check(kind >= 0) { "影片解码失败 ($kind)" }
                     if (kind == 0) break
                     if (kind == 2) {
+                        track?.setVolume(volume)
                         if (audioFrames == 0) track?.play()
                         audio.position(0)
                         val size = info[1].toInt()
