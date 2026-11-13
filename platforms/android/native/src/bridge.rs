@@ -20,6 +20,7 @@ use std::{
 
 enum Input {
     Advance(u64),
+    SavePhase { id: u64, slot: i32 },
     AnimationAdvance(u64),
     Choice(usize, u16),
     Foreground(bool),
@@ -95,6 +96,7 @@ fn start(
             pna_input_enabled: journal.pna_input_enabled(),
             window_effects_enabled: journal.window_effects_enabled(),
             parallel_callbacks_enabled: journal.window_effects_enabled(),
+            phase_checkpoint_enabled: journal.phase_checkpoint_enabled(),
             transferred_text_limit: has_movie.then_some(8344),
             extended_stop: if has_movie { 0x35b36 } else { 0x359d1 },
             ..advhd_probe::ProbeScope::through_composited_transitions()
@@ -117,6 +119,10 @@ fn start(
         let deferred_animation_advance = Cell::new(None);
         let parallel_text_id = Cell::new(None);
         let parallel_checkpoint_id = Cell::new(None);
+        let phase_checkpoint_id = Cell::new(None);
+        let phase_root = RefCell::new(None::<(String, usize, u64)>);
+        let phase_ordinal = Cell::new(0u64);
+        let phase_requests = RefCell::new(Vec::<(u64, i32)>::new());
         let idle_text_id = Cell::new(None);
         let pacing = FramePacing::default();
         let send_motion = |pc, frame, started: Instant, logical_ms: Option<u64>| {
@@ -189,6 +195,9 @@ fn start(
                 scope,
                 &entry,
                 |text, wait, can_continue, render| {
+                    for (_, slot) in phase_requests.borrow_mut().drain(..) {
+                        let _ = events.send((format!("PX\t{slot}"), None));
+                    }
                     let script =
                         String::from_utf16(&text.script).expect("validated script identity");
                     if replaying.get()
@@ -203,6 +212,12 @@ fn start(
                     journal
                         .borrow_mut()
                         .observe(&format!("T:{script}:{}:{}", wait.next_pc, wait.id));
+                    if parallel_checkpoint_id.get() == Some(wait.id) {
+                        *phase_root.borrow_mut() = Some((script.clone(), wait.next_pc, wait.id));
+                        phase_ordinal.set(0);
+                    } else {
+                        *phase_root.borrow_mut() = None;
+                    }
                     let target = journal.borrow().at_target();
                     native_progress(&format!(
                         "text script={script} pc={} id={} journal_restore={} target={target}",
@@ -265,7 +280,14 @@ fn start(
                             && journal.borrow().window_effects_enabled()
                             && journal.borrow().available()
                         {
-                            let _ = events.send((format!("PS\t{}", wait.id), None));
+                            let _ = events.send((
+                                format!(
+                                    "PS\t{}\t{}",
+                                    wait.id,
+                                    journal.borrow().phase_checkpoint_enabled()
+                                ),
+                                None,
+                            ));
                         }
                     }
                     if target {
@@ -303,6 +325,9 @@ fn start(
                                 | Input::Choice(..)
                                 | Input::Movie(_),
                             ) => continue,
+                            Ok(Input::SavePhase { slot, .. }) => {
+                                let _ = events.send((format!("PX\t{slot}"), None));
+                            }
                             Ok(Input::Foreground(value)) => foreground.set(value),
                             Ok(Input::Cancel) | Err(_) => return false,
                         }
@@ -348,6 +373,118 @@ fn start(
                                 .join("\t")
                         ));
                     }
+                    if let advhd_probe::SceneUpdate::ParallelPhase {
+                        id,
+                        can_checkpoint,
+                        render,
+                    } = &update
+                    {
+                        let ordinal = phase_ordinal.get() + 1;
+                        phase_ordinal.set(ordinal);
+                        let root = phase_root.borrow();
+                        let (script, pc, root_id) =
+                            root.as_ref().expect("phase requires published root T");
+                        assert_eq!(id, root_id);
+                        if !journal_restore.get() && !replaying.get() {
+                            loop {
+                                match input.try_recv() {
+                                    Ok(Input::SavePhase { id, slot }) => {
+                                        phase_requests.borrow_mut().push((id, slot))
+                                    }
+                                    Ok(Input::Advance(id)) => deferred_advance.set(Some(id)),
+                                    Ok(Input::AnimationAdvance(id)) => {
+                                        deferred_animation_advance.set(Some(id))
+                                    }
+                                    Ok(Input::Foreground(value)) => {
+                                        foreground.set(value);
+                                        if !value {
+                                            pacing.reset();
+                                        }
+                                    }
+                                    Ok(Input::Movie(_) | Input::Choice(..)) => {}
+                                    Ok(Input::Cancel) | Err(TryRecvError::Disconnected) => {
+                                        return false
+                                    }
+                                    Err(TryRecvError::Empty) => break,
+                                }
+                            }
+                        }
+                        let mut slots = Vec::new();
+                        for (request_id, slot) in phase_requests.borrow_mut().drain(..) {
+                            if request_id == *id
+                                && *can_checkpoint
+                                && parallel_checkpoint_id.get() == Some(*id)
+                                && journal.borrow().available()
+                            {
+                                slots.push(slot);
+                            } else {
+                                if !can_checkpoint {
+                                    native_progress(&format!(
+                                        "phase save rejected script={script} pc={pc} wait_id={id} ordinal={ordinal} reason=active scene shake or asynchronous scene transition"
+                                    ));
+                                }
+                                let _ = events.send((format!("PX\t{slot}"), None));
+                            }
+                        }
+                        let save = journal.borrow_mut().exchange_phase_save(
+                            script,
+                            *pc,
+                            *id,
+                            ordinal,
+                            !slots.is_empty(),
+                        );
+                        if !save {
+                            return true;
+                        }
+                        assert!(
+                            *can_checkpoint,
+                            "checkpoint phase presentation is unsupported"
+                        );
+                        let Some(snapshot) = journal.borrow().snapshot() else {
+                            for slot in slots {
+                                let _ = events.send((format!("PX\t{slot}"), None));
+                            }
+                            let _ =
+                                events.send((journal.borrow().unavailable_snapshot_event(), None));
+                            return true;
+                        };
+                        let target = journal.borrow().at_target();
+                        if journal_restore.get() && !target {
+                            return true;
+                        }
+                        if target {
+                            events.quiet.set(false);
+                            if let Some(command) = window_command.borrow().as_ref() {
+                                let _ = events.send((command.clone(), None));
+                            }
+                        }
+                        let frame = render();
+                        if target {
+                            let _ = events.send((
+                                last_text.borrow().clone().expect("phase requires cached T"),
+                                Some(frame.clone()),
+                            ));
+                            slots.push(-1);
+                        }
+                        for slot in slots {
+                            if events
+                                .send((
+                                    format!("PF\t{id}\t{slot}\t{snapshot}"),
+                                    Some(frame.clone()),
+                                ))
+                                .is_err()
+                            {
+                                return false;
+                            }
+                        }
+                        if target {
+                            journal.borrow_mut().finish_restore();
+                            journal_restore.set(false);
+                            pacing.reset();
+                            let _ = events.send(("O".into(), None));
+                        }
+                        return true;
+                    }
                     if let advhd_probe::SceneUpdate::GalleryFlags { flags } = &update {
                         let value = flags
                             .iter()
@@ -357,6 +494,12 @@ fn start(
                         return events.send((format!("GAL\t{value}"), None)).is_ok();
                     }
                     if matches!(&update, advhd_probe::SceneUpdate::TextPageConsumed) {
+                        parallel_checkpoint_id.set(None);
+                        phase_checkpoint_id.set(None);
+                        *phase_root.borrow_mut() = None;
+                        for (_, slot) in phase_requests.borrow_mut().drain(..) {
+                            let _ = events.send((format!("PX\t{slot}"), None));
+                        }
                         // This deterministic text effect has no journal identity.
                         return events.send(("VC".into(), None)).is_ok();
                     }
@@ -432,6 +575,9 @@ fn start(
                         return true;
                     }
                     match update {
+                        advhd_probe::SceneUpdate::ParallelPhase { .. } => {
+                            unreachable!("phase handled before journal event")
+                        }
                         advhd_probe::SceneUpdate::WindowOpacity { .. } => events
                             .send((window_command.borrow().as_ref().unwrap().clone(), None))
                             .is_ok(),
@@ -584,6 +730,10 @@ fn start(
                             idle_text_id.set(Some(id));
                             parallel_text_id.set(parallel.then_some(id));
                             parallel_checkpoint_id.set(root_checkpoint.then_some(id));
+                            phase_checkpoint_id.set(
+                                (root_checkpoint && journal.borrow().phase_checkpoint_enabled())
+                                    .then_some(id),
+                            );
                             true
                         }
                         advhd_probe::SceneUpdate::AnimationWait {
@@ -641,6 +791,13 @@ fn start(
                                     match input.try_recv() {
                                         Ok(Input::AnimationAdvance(value)) => {
                                             deferred_animation_advance.set(Some(value))
+                                        }
+                                        Ok(Input::SavePhase { id, slot }) => {
+                                            if phase_checkpoint_id.get() == Some(id) {
+                                                phase_requests.borrow_mut().push((id, slot));
+                                            } else {
+                                                let _ = events.send((format!("PX\t{slot}"), None));
+                                            }
                                         }
                                         Ok(Input::Foreground(value)) => {
                                             foreground.set(value);
@@ -758,6 +915,13 @@ fn start(
                             loop {
                                 match input.try_recv() {
                                     Ok(Input::Advance(value)) => deferred_advance.set(Some(value)),
+                                    Ok(Input::SavePhase { id, slot }) => {
+                                        if phase_checkpoint_id.get() == Some(id) {
+                                            phase_requests.borrow_mut().push((id, slot));
+                                        } else {
+                                            let _ = events.send((format!("PX\t{slot}"), None));
+                                        }
+                                    }
                                     Ok(Input::Foreground(value)) => {
                                         foreground.set(value);
                                         if !value {
@@ -930,6 +1094,9 @@ fn start(
                                         );
                                         return true;
                                     }
+                                    Ok(Input::SavePhase { slot, .. }) => {
+                                        let _ = events.send((format!("PX\t{slot}"), None));
+                                    }
                                     Ok(Input::Foreground(value)) => foreground.set(value),
                                     Ok(
                                         Input::Advance(_)
@@ -949,7 +1116,7 @@ fn start(
                             if events.send((format!("Q\t{resource}"), None)).is_err() {
                                 return false;
                             }
-                            match wait_movie(&input, &foreground) {
+                            match wait_movie(&input, &foreground, &events) {
                                 Some(Ok(None)) => true,
                                 Some(Err(error)) => panic!("{error}"),
                                 None => false,
@@ -978,7 +1145,7 @@ fn start(
                             {
                                 return false;
                             }
-                            match wait_movie(&input, &foreground) {
+                            match wait_movie(&input, &foreground, &events) {
                                 Some(Ok(frame)) => {
                                     let token = crate::movie_checkpoint::store(
                                         Path::new(&checkpoint_root),
@@ -1039,6 +1206,9 @@ fn start(
                                 &deferred_advance,
                                 &deferred_animation_advance,
                                 &pacing,
+                                &events,
+                                &phase_checkpoint_id,
+                                &phase_requests,
                                 pacing.tick_delay(interval),
                             )
                         }
@@ -1199,6 +1369,7 @@ fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
             complete,
             ..
         } => format!("transition:{pc}:{}:{complete}", progress.to_bits()),
+        ParallelPhase { .. } => unreachable!("phase has its own journal decisions"),
         ParallelTextVisible { id, parallel, .. } => format!("visible:{id}:{parallel}"),
         PollParallelText { id, .. } => format!("poll:{id}"),
         TextWaitRemaining { id, clear_page, .. } => format!("remaining:{id}:{clear_page}"),
@@ -1242,12 +1413,16 @@ fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_scene_tick(
     input: &Receiver<Input>,
     foreground: &Cell<bool>,
     deferred_advance: &Cell<Option<u64>>,
     deferred_animation_advance: &Cell<Option<u64>>,
     pacing: &FramePacing,
+    events: &QuietEvents,
+    checkpoint_id: &Cell<Option<u64>>,
+    phase_requests: &RefCell<Vec<(u64, i32)>>,
     mut remaining: Duration,
 ) -> bool {
     loop {
@@ -1267,6 +1442,13 @@ fn wait_scene_tick(
             }
         };
         match message {
+            Input::SavePhase { id, slot } => {
+                if checkpoint_id.get() == Some(id) {
+                    phase_requests.borrow_mut().push((id, slot));
+                    return true;
+                }
+                let _ = events.send((format!("PX\t{slot}"), None));
+            }
             Input::Cancel => return false,
             Input::Foreground(value) => {
                 foreground.set(value);
@@ -1284,9 +1466,13 @@ fn wait_scene_tick(
 fn wait_movie(
     input: &Receiver<Input>,
     foreground: &Cell<bool>,
+    events: &QuietEvents,
 ) -> Option<Result<Option<advhd_probe::Frame>, String>> {
     loop {
         match input.recv().ok()? {
+            Input::SavePhase { slot, .. } => {
+                let _ = events.send((format!("PX\t{slot}"), None));
+            }
             Input::Movie(result) => return Some(result),
             Input::Foreground(value) => foreground.set(value),
             Input::Advance(_) | Input::AnimationAdvance(_) | Input::Choice(..) => {}
@@ -1780,6 +1966,27 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeAdvance(
     })();
     if let Err(e) = result {
         throw(&mut env, e);
+    }
+}
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeSavePhase(
+    mut env: JNIEnv,
+    _: JObject,
+    id: jlong,
+    slot: jint,
+) {
+    let result = (|| -> Result<(), String> {
+        let id = u64::try_from(id).map_err(|e| e.to_string())?;
+        let current = session().lock().map_err(|e| e.to_string())?;
+        current
+            .as_ref()
+            .ok_or("No session")?
+            .input
+            .send(Input::SavePhase { id, slot })
+            .map_err(|e| e.to_string())
+    })();
+    if let Err(error) = result {
+        throw(&mut env, error);
     }
 }
 #[no_mangle]

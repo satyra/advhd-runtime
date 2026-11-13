@@ -893,6 +893,7 @@ fn opening_state_trace(
             pna_input_enabled: true,
             window_effects_enabled: false,
             parallel_callbacks_enabled: true,
+            phase_checkpoint_enabled: false,
         },
         |_, _, can_continue| can_continue
     ));

@@ -114,6 +114,8 @@ pub struct ProbeScope {
     /// J6 original Lua window timelines; old journals keep their event contract.
     pub window_effects_enabled: bool,
     pub parallel_callbacks_enabled: bool,
+    /// Opt in to J7 stable scheduler phase checkpoints.
+    pub phase_checkpoint_enabled: bool,
 }
 impl ProbeScope {
     pub fn through_composited_transitions() -> Self {
@@ -330,6 +332,7 @@ impl ProbeScope {
             pna_input_enabled: true,
             window_effects_enabled: false,
             parallel_callbacks_enabled: true,
+            phase_checkpoint_enabled: false,
         }
     }
 }
@@ -536,6 +539,12 @@ pub enum SceneUpdate<'a> {
         parallel: bool,
         /// A published root T can replay the active E6 from this exact boundary.
         root_checkpoint: bool,
+    },
+    ParallelPhase {
+        id: u64,
+        /// Host-side transition composition and shake transforms are not captured.
+        can_checkpoint: bool,
+        render: &'a dyn Fn() -> Frame,
     },
     PollParallelText {
         id: u64,
@@ -826,6 +835,7 @@ pub fn run_scene_probe_with_lazy_frames(
         pna_input_enabled,
         window_effects_enabled,
         parallel_callbacks_enabled,
+        phase_checkpoint_enabled,
     } = scope;
     assert!(
         !delegate_audio_playback || !retain_history_checkpoints,
@@ -2096,6 +2106,7 @@ pub fn run_scene_probe_with_lazy_frames(
     let mut parallel_ticks = 0_u32;
     let mut idle_effect_ticks = 0_u32;
     let mut parallel_text_wait: Option<advhd_vm::TextWait> = None;
+    let mut published_phase_root: Option<advhd_vm::TextWait> = None;
     let mut pacing_scene = false;
     let mut transferred = !is_opening;
     let mut after_prelude_reset = false;
@@ -2135,6 +2146,22 @@ pub fn run_scene_probe_with_lazy_frames(
         return false;
     }
     while execution_passes < execution_budget {
+        if phase_checkpoint_enabled {
+            if let Some(wait) = published_phase_root {
+                if parallel_text_wait.is_some_and(|current| current.id == wait.id) {
+                    if !update(SceneUpdate::ParallelPhase {
+                        id: wait.id,
+                        can_checkpoint: async_scene_transition.is_none()
+                            && !vm.scene_shake().is_some_and(|shake| shake.active()),
+                        render: &|| render_scene(&scene, &noise_effects, &host, wait.from),
+                    }) {
+                        return false;
+                    }
+                } else {
+                    published_phase_root = None;
+                }
+            }
+        }
         if gallery_flags_changed(vm.control().flags(), &gallery_flags)
             && !update(SceneUpdate::GalleryFlags {
                 flags: &capture_gallery_flags(vm.control().flags(), &mut gallery_flags),
@@ -2375,6 +2402,7 @@ pub fn run_scene_probe_with_lazy_frames(
                         result,
                         TextAdvance::Resumed { .. } | TextAdvance::StillWaiting { .. }
                     ) {
+                        published_phase_root = None;
                         if !update(SceneUpdate::TextPageConsumed) {
                             return false;
                         }
@@ -2811,6 +2839,7 @@ pub fn run_scene_probe_with_lazy_frames(
                 result,
                 TextAdvance::Resumed { .. } | TextAdvance::StillWaiting { .. }
             ) {
+                published_phase_root = None;
                 if !update(SceneUpdate::TextPageConsumed) {
                     return false;
                 }
@@ -2977,6 +3006,8 @@ pub fn run_scene_probe_with_lazy_frames(
                 let frame = render_scene(&scene, &noise_effects, &host, wait.from);
                 frame.shake(transform)
             };
+            published_phase_root = None;
+            let phase_root = vm.parallel_active() && !vm.parallel_child_dispatch_active();
             let advance = present(
                 text_state.current.as_ref().unwrap(),
                 wait,
@@ -2989,6 +3020,7 @@ pub fn run_scene_probe_with_lazy_frames(
                 }
                 if parallel_wait {
                     parallel_text_wait = Some(wait);
+                    published_phase_root = phase_root.then_some(wait);
                     parallel_boundary = vm.parallel_active();
                 } else {
                     queued_input = Some(wait);

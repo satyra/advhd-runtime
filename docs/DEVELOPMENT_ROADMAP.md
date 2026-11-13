@@ -4,6 +4,8 @@
 
 ## 1. 当前开发进度
 
+round111：新增J7中间相位P检查点，按原非空E6帧、timer/PNA时钟及等待队列证据重放剩余进度，原P4暂停保存和排队点击接入。专用Android四相位冷读的图像/轨迹独立核对通过；活动震动/异步转场相位明确拒绝，不能称全对象任意快照。详见[相位保存记录](E6_PHASE_CHECKPOINTS.md)。
+
 round110：按原处理器验证活动E6直接序列化及callback内E6完整生命周期；Runtime接入已发布根T边界的J6原子存档，限定单帧callback内E6共享调度，保留旧timer归属。原版完整快照与自有T重放分开记录，详见[活动E6保存与回调并行](E6_ACTIVE_SAVE_AND_CALLBACK_PARALLEL.md)。
 
 round109：按原处理器接通限定E6子流callback同批/跨yield与原Lua窗口独立时钟；新增J6保存轨迹能力并保留旧J1–J5契约。原Lua在共享Rust中实际生成三层opacity计划，Android应用解释后的状态；窗口不再被当作全局脚本等待。原码与验收范围见[交叉调度及窗口记录](E6_CALLBACK_AND_LUA_WINDOW.md)。

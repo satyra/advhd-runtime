@@ -44,6 +44,7 @@ class MainActivity : Activity() {
     private external fun nativeForeground(foreground: Boolean)
     private external fun nativePoll(): String
     private external fun nativeTakeFrame(): IntArray
+    private external fun nativeSavePhase(id: Long, slot: Int)
     private external fun nativeAdvance(id: Long)
     private external fun nativeAdvanceAnimation(id: Long)
     private external fun nativeStop()
@@ -135,6 +136,11 @@ class MainActivity : Activity() {
     private var dataActionsDisabled = false
     private var parallelTextDisplayed = false
     private var parallelCheckpointPublished = false
+    private var parallelPhaseAvailable = false
+    private data class PhaseSave(val slot: Int, val id: Long, val pc: Int, val script: String, val preview: String)
+    private var pendingPhaseSave: PhaseSave? = null
+    private var phaseAdvanceQueued = false
+    private var refreshSettingsData: (() -> Unit)? = null
     private val parallelCheckpointBlocked: Boolean
         get() = parallelTextDisplayed && !(parallelCheckpointPublished && checkpointRequiresJournal && checkpointJournal.isNotEmpty() && checkpointImage != null)
     private var callbackCheckpointBlocked = false
@@ -153,6 +159,7 @@ class MainActivity : Activity() {
     }
 
     private fun invalidateJournalBoundary() {
+        parallelPhaseAvailable = false
         parallelCheckpointPublished = false
         checkpointMarkerIdentity = ""
         checkpointJournal = ""
@@ -647,6 +654,7 @@ class MainActivity : Activity() {
             if (startPage == 4 || startPage == 5) chooseCheckpoint(startPage == 4) else showHostSettings()
             return
         }
+        refreshSettingsData = { if (page == 4 || page == 5) showPage() }
         dialog.setContentView(content)
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
@@ -666,6 +674,7 @@ class MainActivity : Activity() {
             }
         }
         dialog.setOnDismissListener {
+            refreshSettingsData = null
             content.removeAllViews()
             audioSlots["ConfTestSE"]?.let(::releaseVoice)
             audioSlots["ConfTestVoice"]?.let(::releaseVoice)
@@ -987,10 +996,18 @@ class MainActivity : Activity() {
 
     private fun saveCheckpoint(slot: Int) {
         if (restoringJournal || dataActionsDisabled || parallelCheckpointBlocked || callbackCheckpointBlocked) return
+        if (pendingPhaseSave != null) return
         val pc = currentPc ?: return
         val name = if (animationWait) "" else speaker.text.toString()
         val text = if (animationWait) "动画等待 · $currentScript PC$pc" else (if (textReveal != null) revealingText else subtitle.text).toString()
         val preview = if (name.isEmpty()) text else "$name　$text"
+        if (parallelPhaseAvailable) {
+            val id = checkNotNull(waitId)
+            pendingPhaseSave = PhaseSave(slot, id, pc, currentScript, preview)
+            saveButton.isEnabled = false
+            nativeSavePhase(id, slot)
+            return
+        }
         writeCheckpoint(slot, pc, currentScript, preview, automatic = false)
     }
 
@@ -1166,6 +1183,9 @@ class MainActivity : Activity() {
         dataActionsDisabled = false
         parallelTextDisplayed = false
         parallelCheckpointPublished = false
+        parallelPhaseAvailable = false
+        pendingPhaseSave = null
+        phaseAdvanceQueued = false
         callbackCheckpointBlocked = false
         callbackRequiresJournal = false
         checkpointMarkerIdentity = ""
@@ -1775,11 +1795,53 @@ class MainActivity : Activity() {
                             messageMenu.invalidate()
                         }
                         "PS" -> {
-                            check(waitId == event.substringAfter('\t').toLong() && parallelTextDisplayed) { "并行存档边界与正文不匹配" }
+                            val fields = event.split('\t')
+                            check(waitId == fields[1].toLong() && parallelTextDisplayed) { "并行存档边界与正文不匹配" }
                             check(checkpointRequiresJournal && checkpointJournal.isNotEmpty() && checkpointImage != null) { "并行存档缺少完整发布状态" }
                             parallelCheckpointPublished = true
+                            parallelPhaseAvailable = fields[2].toBooleanStrict()
                             saveButton.isEnabled = !dataActionsDisabled && !callbackCheckpointBlocked
                             messageMenu.invalidate()
+                        }
+                        "PF" -> {
+                            val fields = event.split('\t', limit = 4)
+                            val id = fields[1].toLong()
+                            val slot = fields[2].toInt()
+                            check(waitId == id && parallelTextDisplayed) { "演出存档与当前正文不匹配" }
+                            applyNativeFrame()
+                            checkpointMarkerIdentity = ""
+                            checkpointJournal = fields[3]
+                            sessionRequiresJournal = true
+                            checkpointImage = (background.drawable as BitmapDrawable).bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                            callbackCheckpointBlocked = false
+                            parallelCheckpointPublished = true
+                            parallelPhaseAvailable = true
+                            if (slot >= 0) {
+                                val request = checkNotNull(pendingPhaseSave) { "演出存档缺少对应请求" }
+                                check(request.id == id && request.slot == slot && request.pc == currentPc && request.script == currentScript) { "演出存档请求身份不匹配" }
+                                pendingPhaseSave = null
+                                writeCheckpoint(slot, request.pc, request.script, request.preview, automatic = false)
+                                refreshSettingsData?.invoke()
+                            }
+                            saveButton.isEnabled = !dataActionsDisabled && waitId != null
+                            messageMenu.invalidate()
+                            if (phaseAdvanceQueued) {
+                                phaseAdvanceQueued = false
+                                handler.post { if (waitId == id) subtitle.performClick() }
+                            }
+                        }
+                        "PX" -> {
+                            val slot = event.substringAfter('\t').toInt()
+                            val request = pendingPhaseSave
+                            if (request?.slot == slot) {
+                                pendingPhaseSave = null
+                                status.text = "当前演出状态无法保存，请稍后重试"
+                                saveButton.isEnabled = waitId != null && !dataActionsDisabled && !parallelCheckpointBlocked && !callbackCheckpointBlocked
+                                if (phaseAdvanceQueued) {
+                                    phaseAdvanceQueued = false
+                                    handler.post { if (waitId == request.id) subtitle.performClick() }
+                                }
+                            }
                         }
                         "O" -> {
                             restoringJournal = false
@@ -1975,6 +2037,10 @@ class MainActivity : Activity() {
                 if (settingsOpen || restoringJournal) return@setOnClickListener
                 if (!animationWait && finishTextReveal()) {
                     scheduleAutomaticAdvance()
+                    return@setOnClickListener
+                }
+                if (pendingPhaseSave != null) {
+                    phaseAdvanceQueued = true
                     return@setOnClickListener
                 }
                 val id = waitId ?: return@setOnClickListener

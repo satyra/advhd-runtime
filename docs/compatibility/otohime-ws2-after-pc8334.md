@@ -1175,3 +1175,12 @@ AFTER只完成原Lua菜单/回调和启动计划解析，**尚未在Android开�
 原保存处理器实跑确认E6有phase/force/split/end、活动子正文与调用栈直接序列化路径。本轮Runtime只开放已发布E6根T的自有J6原子画面/轨迹保存，不把保存手势时刻当作任意相位快照。原调度完整生命周期确认后，接入限定普通单帧callback内E6；根/child调用栈独立，旧timer仍阻塞callback返回。父/child callback同时存在另有原码与VM验证，但未扩大Android覆盖。
 
 最终b02a APK专用模拟器新增9阶段/5次冷读通过，含原E6 child immediate/timer活动根T，以及callback创建E6的root timer/text；保存后force-stop冷读，flag门控、等待归属及后续CO_01 T2278/2323/3301输入通过。主代理独立比较5对完整J6和1280×720 RGBA一致；原round109两J6档直接冷读另有2对原图/轨迹一致，slot103及自动/快速五槽轮转通过。最终工作区469通过，真实callback18通过，fmt及host/ARM Clippy通过。未开放任意相位快照、旧text/可点击timer等未证callback内E6组合；回想跳过。完整证据、边界和恢复记录见[活动E6保存与回调并行](../E6_ACTIVE_SAVE_AND_CALLBACK_PARALLEL.md)。
+
+
+## round111：活动E6中间动画相位J7存读档
+
+原码实跑补齐非空E6子帧读回、timer剩余时间、PNA clock及跨context等待队列。共享Runtime在已发布E6根正文后的调度边界采样实时场景/完整J7，新增P终点；Android原P4暂停页异步保存、保存后排队点击接通，旧J1–J6事件契约保持。
+
+最终476691 APK专用模拟器5个新阶段/4次冷读通过，实际采样592/3712/6208/9424ms，涵盖PNA中途、nested及旧timer等待、保存与点击同轮。主代理独立确认4对完整J7及1280×720 RGBA相同，不是回到原T图像；后续2323/3301输入正确。原round110两份J6根T/callbackT直接冷读另有完整原图/轨迹一致，slot103和五槽轮转通过；总9次验收/6次冷读。工作区471及真实callback19项通过。
+
+活动震动、异步转场相位请求明确拒绝，没有根正文的纯演出、准确音频游标及完整商业快照仍未完成，不能称全对象任意相位存档。回想跳过。原码边界、容量修复、验收证据见[相位保存记录](../E6_PHASE_CHECKPOINTS.md)。

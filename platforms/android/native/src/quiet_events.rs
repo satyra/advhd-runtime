@@ -12,7 +12,8 @@ impl QuietEvents {
         if self.quiet.get()
             && matches!(
                 event.0.split('\t').next().unwrap(),
-                "PS" | "WF"
+                "PS" | "PF"
+                    | "WF"
                     | "T"
                     | "W"
                     | "C"
@@ -56,6 +57,9 @@ mod tests {
             inner: tx,
             quiet: Cell::new(true),
         };
+        events
+            .send(("PF\t1\t-1\tJ7;1,P:x:2:1:3=".into(), None))
+            .unwrap();
         events.send(("VC".into(), None)).unwrap();
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         // Archived dialogue remains visible during replay, independently of VC.

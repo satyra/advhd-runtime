@@ -137,6 +137,7 @@ enum FixtureKind {
     AnimationDuringTextEarly,
     ParallelCallbackImmediate,
     ParallelCallbackTimer,
+    ParallelPhaseTimer,
     CallbackCreatesParallelTimer,
     CallbackCreatesParallelText,
     CrossOldShake,
@@ -368,12 +369,21 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     }
     if matches!(
         timer,
-        FixtureKind::ParallelCallbackImmediate | FixtureKind::ParallelCallbackTimer
+        FixtureKind::ParallelCallbackImmediate
+            | FixtureKind::ParallelCallbackTimer
+            | FixtureKind::ParallelPhaseTimer
     ) {
         let mut child = playback[..playback.len() - 6].to_vec();
         // Remove root marker and jump; the PNA's callback is registered in context 1.
         assert_eq!(child.last(), Some(&0));
-        child.extend(timer_create(b"ec", 4.0));
+        child.extend(timer_create(
+            b"ec",
+            if timer == FixtureKind::ParallelPhaseTimer {
+                8.0
+            } else {
+                4.0
+            },
+        ));
         child.extend(timer_wait(b"ec"));
         let split = 0x4e8 + 9 + child.len();
         // Executable proof, not a host-side claim that a ready callback ran.
@@ -399,7 +409,9 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     body[0x4e8..0x4e8 + playback.len()].copy_from_slice(&playback);
     if matches!(
         timer,
-        FixtureKind::ParallelCallbackImmediate | FixtureKind::ParallelCallbackTimer
+        FixtureKind::ParallelCallbackImmediate
+            | FixtureKind::ParallelCallbackTimer
+            | FixtureKind::ParallelPhaseTimer
     ) {
         body[0x547] = 0xff;
     }
@@ -410,7 +422,9 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     let mut callback = Vec::new();
     if matches!(
         timer,
-        FixtureKind::ParallelCallbackImmediate | FixtureKind::ParallelCallbackTimer
+        FixtureKind::ParallelCallbackImmediate
+            | FixtureKind::ParallelCallbackTimer
+            | FixtureKind::ParallelPhaseTimer
     ) {
         callback.push(0x0b);
         callback.extend(950u16.to_le_bytes());
@@ -477,13 +491,25 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         callback.extend(position_animation(b"st02", b"NEW", 80.0, 2.0));
         callback.extend(animation_wait(b"st02", b"NEW", 2));
     }
-    if timer == FixtureKind::ParallelCallbackTimer {
-        callback.extend(timer_create(b"nested", 0.3));
+    if matches!(
+        timer,
+        FixtureKind::ParallelCallbackTimer | FixtureKind::ParallelPhaseTimer
+    ) {
+        callback.extend(timer_create(
+            b"nested",
+            if timer == FixtureKind::ParallelPhaseTimer {
+                3.0
+            } else {
+                0.3
+            },
+        ));
         callback.extend(timer_wait(b"nested"));
     }
     let parallel_callback = matches!(
         timer,
-        FixtureKind::ParallelCallbackImmediate | FixtureKind::ParallelCallbackTimer
+        FixtureKind::ParallelCallbackImmediate
+            | FixtureKind::ParallelCallbackTimer
+            | FixtureKind::ParallelPhaseTimer
     );
     let inside_callback = matches!(
         timer,
@@ -705,6 +731,7 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         let early_export = match timer {
             FixtureKind::ParallelCallbackImmediate => Some("round109-e6-immediate"),
             FixtureKind::ParallelCallbackTimer => Some("round109-e6-timer"),
+            FixtureKind::ParallelPhaseTimer => Some("round111-e6-phase-timer"),
             FixtureKind::CallbackCreatesParallelTimer => Some("round110-callback-e6-timer"),
             FixtureKind::CallbackCreatesParallelText => Some("round110-callback-e6-text"),
             FixtureKind::CrossOldShake => Some("round107-old-shake"),
@@ -2145,4 +2172,114 @@ fn callback_creates_parallel_and_returns_through_old_root_timer() {
             kind == FixtureKind::CallbackCreatesParallelText
         );
     }
+}
+
+#[test]
+#[ignore = "licensed resources E6 intermediate PNA phase and crossed timer waits"]
+fn parallel_phase_fixture_preserves_animation_and_old_timer_timeline() {
+    let (files, _fixture, callback_pc) = fixture_variant(false, FixtureKind::ParallelPhaseTimer);
+    assert_eq!(callback_pc, 27);
+    let ticks = Cell::new(0u32);
+    let pages = Cell::new(0usize);
+    let root_tick = Cell::new(0u32);
+    let tail_tick = Cell::new(None);
+    let root_id = Cell::new(None);
+    let nested_phases = Cell::new(0u32);
+    let old_only_phases = Cell::new(0u32);
+    let samples = RefCell::new(Vec::<(u32, u64, Frame)>::new());
+    assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+        &files,
+        ProbeScope {
+            delegate_audio_playback: true,
+            retain_history_checkpoints: false,
+            phase_checkpoint_enabled: true,
+            ..ProbeScope::through_composited_transitions()
+        },
+        |text, wait, can_continue, _| {
+            assert_eq!(String::from_utf16(&text.script).unwrap(), "CO_01");
+            let page = pages.get();
+            assert_eq!(wait.next_pc, [2278, 2323, 3301][page]);
+            println!("round111 phase root T{} tick{}", wait.next_pc, ticks.get());
+            if page == 0 {
+                root_tick.set(ticks.get());
+                root_id.set(Some(wait.id));
+            } else {
+                assert_eq!(tail_tick.get(), Some(root_tick.get() + 500));
+                assert!(ticks.get() >= root_tick.get() + 625);
+            }
+            pages.set(page + 1);
+            page < 2 && can_continue
+        },
+        |_| {},
+        |event| {
+            match event {
+                SceneUpdate::Tick(_) | SceneUpdate::EffectTick(_) => {
+                    ticks.set(ticks.get() + 1);
+                    assert!(ticks.get() < 1500);
+                    if pages.get() == 1 && [125, 313].contains(&(ticks.get() - root_tick.get())) {
+                        println!("round111 phase timeline tick{}: PNA2s/nested3s threshold; root still held, tail={:?}", ticks.get(), tail_tick.get());
+                        assert!(tail_tick.get().is_none());
+                    }
+                }
+                SceneUpdate::PollParallelText { advance, .. } => {
+                    *advance = pages.get() >= 2 || ticks.get() >= root_tick.get() + 625;
+                }
+                SceneUpdate::PollAnimationWait { advance, .. } => *advance = false,
+                SceneUpdate::ParallelPhase {
+                    id,
+                    can_checkpoint,
+                    render,
+                } => {
+                    assert_eq!(pages.get(), 1, "old root phase must stop before T2323");
+                    assert_eq!(Some(id), root_id.get());
+                    assert!(can_checkpoint);
+                    let relative = ticks.get() - root_tick.get();
+                    if (125..313).contains(&relative) {
+                        nested_phases.set(nested_phases.get() + 1);
+                    }
+                    if (313..500).contains(&relative) {
+                        old_only_phases.set(old_only_phases.get() + 1);
+                    }
+                    if [32, 75].contains(&relative) {
+                        let tick = ticks.get() - root_tick.get();
+                        if samples.borrow().iter().all(|(t, _, _)| *t != tick) {
+                            let frame = render();
+                            let hash = frame
+                                .argb
+                                .iter()
+                                .flat_map(|p| p.to_le_bytes())
+                                .fold(0xcbf29ce484222325u64, |h, b| {
+                                    (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                                });
+                            println!("round111 phase render relative_tick{tick} elapsed_ms{} fnv1a64={hash:016x}", tick * 16);
+                            samples.borrow_mut().push((tick, hash, frame));
+                        }
+                    }
+                }
+                SceneUpdate::Capture { .. }
+                    if pages.get() == 1 && ticks.get() > root_tick.get() =>
+                {
+                    assert!(tail_tick.replace(Some(ticks.get())).is_none());
+                    assert_eq!(ticks.get() - root_tick.get(), 500);
+                    println!("round111 phase tailCapture PC1338 tick{}: flag950 original01 gate passed; old ec8s controls return after nested3s", ticks.get());
+                }
+                SceneUpdate::CheckpointAvailability(false) if pages.get() == 1 => {
+                    println!("round111 phase checkpoint disabled tick{}", ticks.get());
+                }
+                _ => {}
+            }
+            true
+        }
+    ));
+    assert_eq!(pages.get(), 3);
+    assert!(nested_phases.get() > 0);
+    assert!(old_only_phases.get() > 0);
+    println!("round111 phase constant root id {:?}, nested-block phase observations={}, old-only threshold observations={}; no phase after T2323", root_id.get(), nested_phases.get(), old_only_phases.get());
+    let samples = samples.borrow();
+    assert_eq!(samples.len(), 2);
+    assert_ne!(
+        samples[0].2.argb, samples[1].2.argb,
+        "PNA phases must change actual rendered pixels"
+    );
+    println!("round111 phase PNA samples differ across512/1200ms; nested completion threshold313 is inferred from operands and16ms ticks, no direct timer completion event is exposed; tail500 and user input625 are observed");
 }
