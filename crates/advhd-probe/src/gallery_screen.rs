@@ -26,6 +26,10 @@ pub struct GalleryPresentation {
     pub frame: Frame,
     pub buttons: Vec<MenuButton>,
     pub enabled: Vec<i32>,
+    /// Native layer groups for host-side opacity animation, without per-tick
+    /// CPU composition or bitmap transfer. Empty outside the tab menu.
+    pub layers: Vec<Vec<MenuSprite>>,
+    pub content_actions: Vec<i32>,
 }
 
 impl GalleryScreen {
@@ -149,11 +153,20 @@ impl GalleryScreen {
             frame,
             buttons,
             enabled,
+            layers: vec![],
+            content_actions: vec![],
         })
     }
 
     pub fn presentation(&mut self) -> Result<GalleryPresentation, String> {
         let mut frame = Frame::black(1280, 720);
+        let base = vec![
+            self.sprite("GalleryBase", 45)?,
+            self.sprite("GalleryBase", 44)?,
+        ];
+        let logo = vec![self.sprite("GalleryBase", i32::from(self.tab))?];
+        let mut content = Vec::new();
+        let mut content_actions = Vec::new();
         for index in [45, 44, i32::from(self.tab)] {
             self.draw_part(&mut frame, "GalleryBase", index)?;
         }
@@ -168,10 +181,12 @@ impl GalleryScreen {
         }
         if self.tab == 1 {
             for def in self.metadata.cg_page_buttons.clone() {
+                content_actions.push(def.action);
                 buttons.push(self.button(&def, def.action == 100 + i32::from(self.page))?);
                 enabled.push(def.action);
             }
             for def in self.metadata.cg_slot_buttons.clone() {
+                content_actions.push(def.action);
                 let slot = (def.action - 200) as u8;
                 let group = self
                     .metadata
@@ -182,6 +197,7 @@ impl GalleryScreen {
                 let unlocked = group.as_ref().is_some_and(|g| self.flags.contains(&g.flag));
                 if group.is_some() {
                     self.draw_part(&mut frame, "GalleryCg", 72 - i32::from(slot))?;
+                    content.push(self.sprite("GalleryCg", 72 - i32::from(slot))?);
                 }
                 if unlocked {
                     let group = group.unwrap();
@@ -202,6 +218,7 @@ impl GalleryScreen {
             }
         } else if self.tab == 3 {
             for def in self.metadata.bgm_buttons.clone() {
+                content_actions.push(def.action);
                 let index = (def.action - 300) as u8;
                 let unlocked = if def.action == 10 {
                     self.playing.is_some()
@@ -223,6 +240,8 @@ impl GalleryScreen {
             frame,
             buttons,
             enabled,
+            layers: vec![base, content, logo],
+            content_actions,
         })
     }
 
@@ -249,6 +268,8 @@ impl GalleryScreen {
             frame,
             buttons: vec![self.button(&def, false)?],
             enabled: vec![99],
+            layers: vec![],
+            content_actions: vec![],
         })
     }
 

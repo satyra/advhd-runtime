@@ -18,6 +18,7 @@ impl Default for GalleryPosition {
 pub enum GalleryCommand {
     None,
     Transition(u32),
+    TabFade(u32),
     ReturnToEntry {
         music: Option<AudioPlayback>,
         transition_ms: u32,
@@ -152,6 +153,7 @@ impl GalleryRuntime {
             }
         } else {
             let action = if action == -1 { 13 } else { action };
+            let previous_tab = self.screen.tab;
             match self.screen.action(action)? {
                 GalleryAction::OpenCg(index) => {
                     let variants = cg_browser::cg_group(&self.screen.root, index)?
@@ -186,6 +188,9 @@ impl GalleryRuntime {
                     })
                 }
                 GalleryAction::Quit => return Ok(GalleryCommand::Quit),
+                GalleryAction::Tab(tab) if tab != previous_tab => {
+                    result = GalleryCommand::TabFade(300);
+                }
                 GalleryAction::Tab(_) | GalleryAction::CgPage(_) | GalleryAction::None => {}
             }
         }
@@ -217,9 +222,15 @@ impl GalleryRuntime {
             )
         };
         format!(
-            "{description}\n{mode}\n{}",
+            "{description}\n{mode}\n{}\n{}",
             self.presentation
                 .enabled
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            self.presentation
+                .content_actions
                 .iter()
                 .map(i32::to_string)
                 .collect::<Vec<_>>()

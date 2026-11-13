@@ -1091,3 +1091,21 @@ E2FF＋v4继续通过round95原J1两类直接冷读（原正文交接回调、�
 旧round99 J4原XML直接冷读，未重新保存：T90/W88/after89完整冻结图与JPEG、八秒留屏、两次决策及PC2323通过；源XML SHA256前后均5100dd9e5e4c08d9c63f7368533746ce6dc0fcd1c34120d3eb17b2e315e7bbf9。证据round101-unlock-legacy99-pna-driver.log。
 
 最终仅操作LD index10 advhd-runtime-qa-20261111 / emulator-5574 / 005e2fff，未操作Neko。两份最初prefs逐字节恢复并核验；卸载测试包，清理本轮私有夹具、临时ARM程序、604资源root、旧J4测试缓存及18个外部截图/JSON，证据留本机。保留12de最终主APK，原资源未改且仍缺Chip8。本轮测试生成的资源指纹缓存已清理，首次启动需重新完整校验一次；旧用户鉴赏记录仍需继续剧情或重放旧档收集，不保留测试种子解锁。详见round101-unlock-final-cleanup.json及round101-unlock-report.md。
+
+### round102 原版鉴赏标签动画与 AFTER 参数调查
+
+本轮接通CG/BGM标签切换的原默认分层动画，回想继续跳过。原menu_gallery根初始化的GalleryPageSlide/GalleryLogoSlide均为false；执行原3.12/3.11确认内容交叉淡化与新标题淡入300*getEffectRate，基础层恒定、旧标题立即隐藏。Lua setEffect/setSubLayerEffect到490750及4E99F0的原处理器映射确认curve0线性；原GetMenuMouseEnable在PageEffect等状态期间禁用。CG页码1→8原CGPageInit没有动画，仍即时刷新。详见[GALLERY_ANIMATION_PARAMETERS](../GALLERY_ANIMATION_PARAMETERS.md)。
+
+Rust输出底板/内容/标题图组、内容按钮分组与4项透明度/完成采样，Android按vsync应用，不逐帧重新传输/合成完整画面；结束释放旧页并恢复输入。补齐触摸、返回键、右键和浏览滚轮的动画输入边界。复核发现冷进程直接开鉴赏未同步已保存演出速度，新增showGallery读取effect_speed后同步原速率；仪器在启动Activity前写入速度1，并在首次开鉴赏后、手动设置native速率之前断言300→99ms。
+
+默认工作区440通过、0失败、92外部测试默认忽略；workspace与ARM lua-menu all-target Clippy -D warnings通过。gallery_animation新增3项通过；AFTER实际ARM原资源测试1/1通过，内部覆盖32通关旗标组合、5目标脚本摘要及原菜单动作。最初ARM Clippy发现新AFTER测试模块在函数前，已移至末尾重跑通过；不隐藏初次失败。完整日志round102-workspace.log、round102-clippy.log、round102-arm-clippy-final.log、round102-after-arm.log。没有重复604图解码或声称本轮重新验收旧J4全组合；本轮未修改WS2 VM和journal格式。
+
+AFTER只完成原Lua菜单/回调和启动计划解析，**尚未在Android开放或播放**。原openCharSelect使用flag1008..1012，五目标位于Rio1.arc；原mainmenu白屏前导及flags[0,1000)/numbers[0,200)清零必须执行，保留永久旗标，不能把按钮直接接到CO_01开场。五角色kind0 hit含透明像素，不能沿用普通鉴赏矩形等价结论。后续还需独立启动及可恢复的存档起点。规格见[AFTER_GALLERY_PARAMETERS](../AFTER_GALLERY_PARAMETERS.md)。原材料/原程序/图像只留本机，原资源未加入仓库。
+
+最终含影片APK SHA256 `cff539097465e0fc5ecd0acbc2a09affa329dfb9c598741ed0a65858143897ad`，替代先前7641/138c候选。最终专用模拟器双向标签动画验证起点/中间/终点、普通300ms/快速99ms/零时长、底板恒定、内容按钮同步alpha、动画Back/右键/触摸阻断、结束后恢复、页8即时；重启前保存速度1后直接开鉴赏的300→99ms通过。View.draw中间采样不是实际显示帧率证明；最终录屏原PTS3900.167ms的frame8另确认实际CG框/页码与BGM按钮交叉呈现，主代理视觉复核。终态采样7540/7540与Rust静态图叠独立按钮层一致，不声称GPU每像素混合舍入或所有设备帧率相同。
+
+真实CO_01 prepare后force-stop，最终包cold仍保留实际CG1500/1632与BGM09(1038)解锁；CG浏览/差分/页1和8/锁定输入/原EXTRA按钮/三层返回及BGM09实际播放位置推进/停止全部通过。额外差分与BGM01仍标种子夹具。实际UiAutomation屏幕图的页8两锁框及其余空槽、真实BGM09当前播放状态已视觉复核。普通存档记录未改变。中间候选旧仪器连续Back因新增入口动画锁被正确拦截导致超时，修正测试等待入口完成后重跑最终包通过；另保留早期仪器线程与像素oracle修正记录，不把仪器问题称生产故障。
+
+最终日志round102-settings-final-animation.log、round102-settings-final-cold.log，原ARM资源测试使用独立临时root的Script/Rio/Rio1，未把Rio1拷入用户game。截图/视频及其manifest在D:/codex/analysis/round102-settings-final-screens，均不入Git。
+
+清理核验：仅LD index10 advhd-runtime-qa-20261111 / emulator-5574 / 005e2fff，未触碰Neko。原两份prefs名称与字节恢复，私有files仍空，测试包卸载，49个本轮外部截图/JSON/视频与临时AFTER root/ARM binary清理，本机证据保留。设备主APK核验为cff539最终包。原ARC/CMV未改。真实game的本轮指纹缓存已在最初清理指令下删除，未额外重跑生成；下次触发资源校验需要完整建立一次，此后才可再次命中持久缓存。证据round102-final-cleanup.json。

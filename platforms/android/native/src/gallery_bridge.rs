@@ -15,6 +15,7 @@ fn command_event(command: GalleryCommand) -> String {
     match command {
         GalleryCommand::None => String::new(),
         GalleryCommand::Transition(ms) => format!("E\t{ms}"),
+        GalleryCommand::TabFade(ms) => format!("TAB_FADE\t{ms}"),
         GalleryCommand::ReturnToEntry {
             music,
             transition_ms,
@@ -149,4 +150,74 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGalleryClose(_: J
             POSITION.with(|p| *p.borrow_mut() = gallery.position());
         }
     });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGalleryLayers(
+    mut env: JNIEnv,
+    _: JObject,
+) -> jintArray {
+    let result = with_gallery(|g| {
+        let mut values = vec![g.presentation.layers.len() as i32];
+        for group in &g.presentation.layers {
+            values.push(group.len() as i32);
+            for sprite in group {
+                values.extend([
+                    sprite.x,
+                    sprite.y,
+                    sprite.frame.width as i32,
+                    sprite.frame.height as i32,
+                ]);
+                values.extend_from_slice(&sprite.frame.argb);
+            }
+        }
+        let array = env
+            .new_int_array(values.len() as i32)
+            .map_err(|e| e.to_string())?;
+        env.set_int_array_region(&array, 0, &values)
+            .map_err(|e| e.to_string())?;
+        Ok(array.into_raw())
+    });
+    match result {
+        Ok(array) => array,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGalleryFadeSample(
+    mut env: JNIEnv,
+    _: JObject,
+    duration: jint,
+    elapsed: jint,
+) -> jintArray {
+    let result = (|| -> Result<_, String> {
+        if duration < 0 || elapsed < 0 {
+            return Err("Negative gallery animation time".into());
+        }
+        let value = advhd_probe::gallery_animation::GalleryTabFade {
+            duration_ms: duration as u32,
+        }
+        .sample(elapsed as u32);
+        let values = [
+            (value.old_content_alpha * 65535.0).round() as i32,
+            (value.new_content_alpha * 65535.0).round() as i32,
+            (value.new_title_alpha * 65535.0).round() as i32,
+            i32::from(value.input_enabled),
+        ];
+        let array = env.new_int_array(4).map_err(|e| e.to_string())?;
+        env.set_int_array_region(&array, 0, &values)
+            .map_err(|e| e.to_string())?;
+        Ok(array.into_raw())
+    })();
+    match result {
+        Ok(array) => array,
+        Err(error) => {
+            throw(&mut env, error);
+            std::ptr::null_mut()
+        }
+    }
 }

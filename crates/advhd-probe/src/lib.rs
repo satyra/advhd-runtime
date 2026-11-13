@@ -1,11 +1,14 @@
 //! Development-only original-opening regression probe, not a production game host.
 //! The same CPU fixtures run in desktop tests and the Android subtitle probe.
+#[cfg(feature = "lua-menu")]
+pub mod after_gallery;
 mod blur;
 #[cfg(feature = "lua-menu")]
 pub mod cg_browser;
 mod frame;
 #[cfg(feature = "lua-menu")]
 pub mod gallery;
+pub mod gallery_animation;
 #[cfg(feature = "lua-menu")]
 pub mod gallery_runtime;
 #[cfg(feature = "lua-menu")]

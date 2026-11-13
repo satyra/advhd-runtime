@@ -81,6 +81,8 @@ class MainActivity : Activity() {
     private external fun nativeGalleryFrame(): IntArray
     private external fun nativeGalleryButtons(): IntArray
     private external fun nativeGalleryInfo(): String
+    private external fun nativeGalleryLayers(): IntArray
+    private external fun nativeGalleryFadeSample(duration: Int, elapsed: Int): IntArray
     private external fun nativeGalleryClose()
 
     private val handler = Handler(Looper.getMainLooper())
@@ -813,6 +815,7 @@ class MainActivity : Activity() {
 
     private fun showGallery() {
         if (settingsOpen) return
+        nativeEffectSpeed(settings.getInt("effect_speed", 0))
         val root = gameRoot.absolutePath
         val flags = settings.getStringSet("gallery_flags_v1", emptySet()).orEmpty().sorted().joinToString(",")
         val initial = try { nativeGalleryOpen(root, flags) } catch (e: IllegalStateException) {
@@ -827,16 +830,19 @@ class MainActivity : Activity() {
         }
         lateinit var view: OriginalGalleryView
         fun applyResult(result: String) {
+            var tabFade: Long? = null
             for (event in result.lines()) when {
                 event.startsWith("CLOSE\t") -> { restartTitleMusic = event.substringAfter('\t').toBooleanStrict(); close() }
                 event == "QUIT" -> confirmAction(0, "退出游戏？", "退出", ::finish)
                 event.startsWith("F\t") -> stopAudio(event)
                 event.startsWith("A\t") -> playAudio(event)
                 event.startsWith("E\t") -> view.enter(nativeEffectDuration(event.substringAfter('\t').toLong()))
+                event.startsWith("TAB_FADE\t") -> tabFade = nativeEffectDuration(event.substringAfter('\t').toLong())
             }
-            if (!closed) view.refresh(nativeGalleryFrame(), nativeGalleryButtons(), nativeGalleryInfo())
+            if (!closed) view.refresh(nativeGalleryFrame(), nativeGalleryButtons(), nativeGalleryInfo(), nativeGalleryLayers(), tabFade)
         }
         fun action(value: Int) {
+            if (!view.acceptsInput) return
             try {
                 playSystemCue("ok")
                 applyResult(nativeGalleryAction(value))
@@ -845,7 +851,7 @@ class MainActivity : Activity() {
                 AlertDialog.Builder(this).setMessage("鉴赏操作失败：${e.message}").setPositiveButton("确定", null).show()
             }
         }
-        view = OriginalGalleryView(this, ::action) { kind, x, y ->
+        view = OriginalGalleryView(this, ::action, ::nativeGalleryFadeSample) { kind, x, y ->
             try { applyResult(nativeGalleryPointer(kind, x, y)) }
             catch (e: IllegalStateException) {
                 android.util.Log.e("AdvHDGallery", "Gallery pointer failed", e)

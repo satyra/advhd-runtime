@@ -30,6 +30,148 @@ import java.util.concurrent.TimeUnit;
 
 /** Real story discovery is tested separately from explicitly seeded BGM UI coverage. */
 final class GalleryScenario {
+    static void runAnimation(Instrumentation test) {
+        SharedPreferences settings = test.getTargetContext().getSharedPreferences("player_settings", 0);
+        SharedPreferences saves = test.getTargetContext().getSharedPreferences("opening_checkpoint_v1", 0);
+        Map<String, ?> before = new HashMap<>(settings.getAll()), oldSaves = new HashMap<>(saves.getAll());
+        Bundle result = new Bundle(); Activity active = null;
+        try {
+            require(settings.edit().putInt("effect_speed", 1).commit(), "Cannot prepare cold effect-speed setting");
+            active = launch(test); final Activity target = active;
+            await(() -> (Boolean)main(test, () -> get(get(target, "titleMenu"), "inputEnabled")), 120000);
+            main(test, () -> invoke(target, "showGallery"));
+            require(((Long)main(test, () -> invoke(target, "nativeEffectDuration", new Class<?>[]{long.class}, 300L))) == 99L, "Cold gallery did not apply saved effect speed");
+            View gallery = awaitGallery(test, target);
+            click(test, (View)get(gallery, "controls"), 1);
+            verifyTabFades(test, target, gallery);
+            require(saves.getAll().equals(oldSaves), "Tab fade changed saves");
+            result.putString("stream", "GALLERY_TAB_FADE bidirectional start/mid/end, constant base, locked Back/secondary/touch, page8 immediate, effect modes0/1/2, endpoint pixels passed.\n");
+        } catch (Throwable error) {
+            result.putString("error", error.toString()); result.putString("stream", "FAILED: " + android.util.Log.getStackTraceString(error) + "\n");
+        } finally {
+            if (active != null) { final Activity target = active; test.runOnMainSync(target::finish); }
+            test.waitForIdleSync(); AutoSaveMarkerScenario.restore(settings, before);
+        }
+        test.finish(result.containsKey("error") ? Activity.RESULT_CANCELED : Activity.RESULT_OK, result);
+    }
+
+    private static void verifyTabFades(Instrumentation test, Activity target, View gallery) throws Exception {
+        View controls = (View)get(gallery, "controls");
+        await(() -> (Boolean)main(test, () -> get(controls, "inputEnabled")), 15000);
+        int oldSpeed = test.getTargetContext().getSharedPreferences("player_settings", 0).getInt("effect_speed", 0);
+        try {
+            for (int speed : new int[]{0, 1, 2}) {
+                final int mode = speed;
+                main(test, () -> invoke(target, "nativeEffectSpeed", new Class<?>[]{int.class}, mode));
+                int duration = ((Long)main(test, () -> invoke(target, "nativeEffectDuration", new Class<?>[]{long.class}, 300L))).intValue();
+                require(duration == (mode == 0 ? 300 : mode == 1 ? 99 : 0), "Effect speed duration differs: " + duration);
+                for (int action : new int[]{3, 1}) verifyTabFade(test, target, gallery, controls, action, duration, mode);
+            }
+            main(test, () -> { rawClick(controls, 108); require(((String)invoke(target, "nativeGalleryInfo")).contains("page=8"), "Page8 did not switch immediately"); require((Boolean)get(controls, "inputEnabled") && get(gallery, "tabTick") == null, "Page8 incorrectly started fade"); return null; });
+            screenshot(test, target, "round102-animation", "page8-instant");
+            click(test, controls, 101);
+            // Normal Back and secondary input must resume after completion.
+            test.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK); test.waitForIdleSync();
+            require(info(test, target).contains("\ntitle\n"), "Completed fade still blocks Back");
+            click(test, controls, 1);
+            main(test, () -> { secondary(gallery); return null; });
+            require(info(test, target).contains("\ntitle\n"), "Completed fade still blocks secondary input");
+            click(test, controls, 1);
+        } finally {
+            main(test, () -> invoke(target, "nativeEffectSpeed", new Class<?>[]{int.class}, oldSpeed));
+        }
+    }
+
+    private static void verifyTabFade(Instrumentation test, Activity target, View gallery, View controls, int action, int duration, int speed) throws Exception {
+        CountDownLatch middle = new CountDownLatch(1);
+        Bitmap[] shots = new Bitmap[3]; float[][] samples = new float[3][]; Throwable[] failure = {null};
+        long[] times = new long[2]; String label = "speed" + speed + "-tab" + action;
+        main(test, () -> {
+            rawClick(controls, action);
+            times[0] = SystemClock.uptimeMillis();
+            require(((String)invoke(target, "nativeGalleryInfo")).contains("tab=" + action), "Tab action did not change page");
+            String during = (String)invoke(target, "nativeGalleryInfo");
+            samples[0] = fadeSample(gallery, controls);
+            if (duration > 0) {
+                require(samples[0][0] == 1f && samples[0][1] == 0f && samples[0][2] == 0f && samples[0][3] == 1f, "Fade start opacity differs");
+                require(!(Boolean)get(controls, "inputEnabled"), "Fade start accepted input");
+                Window window = galleryWindow(target, gallery);
+                window.getCallback().dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK));
+                window.getCallback().dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK));
+                secondary(gallery); rawClick(controls, action == 3 ? 1 : 3);
+                require(invoke(target, "nativeGalleryInfo").equals(during) && (Boolean)get(target, "settingsOpen"), "Fade accepted Back/secondary/touch");
+                require(((ViewGroup)get(gallery, "outgoing")).getChildCount() == 2, "Old content layer missing or old logo retained");
+                shots[0] = draw(gallery); times[0] = SystemClock.uptimeMillis();
+                gallery.postOnAnimation(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            float[] sample = fadeSample(gallery, controls);
+                            if (sample[1] > 0f && sample[1] < 1f) {
+                                require(Math.abs(sample[0] + sample[1] - 1f) < 0.0001f && sample[1] == sample[2] && sample[3] == 1f, "Midpoint opacity tracks differ");
+                                require(!(Boolean)get(controls, "inputEnabled"), "Midpoint accepted input");
+                                samples[1] = sample; shots[1] = draw(gallery); middle.countDown();
+                            } else if (sample[1] == 0f) gallery.postOnAnimation(this);
+                            else throw new AssertionError("No intermediate fade frame observed");
+                        } catch (Throwable error) { failure[0] = error; middle.countDown(); }
+                    }
+                });
+            } else middle.countDown();
+            return null;
+        });
+        require(middle.await(5, TimeUnit.SECONDS), "No intermediate frame callback");
+        if (failure[0] != null) throw new AssertionError("Intermediate frame failed", failure[0]);
+        await(() -> (Boolean)main(test, () -> get(controls, "inputEnabled")), 5000);
+        main(test, () -> {
+            times[1] = SystemClock.uptimeMillis(); samples[2] = fadeSample(gallery, controls); shots[2] = draw(gallery);
+            require(samples[2][1] == 1f && samples[2][2] == 1f && samples[2][3] == 1f, "Fade endpoint differs");
+            require(((ViewGroup)get(gallery, "outgoing")).getChildCount() == 0 && get(gallery, "tabTick") == null, "Fade retained old layer/timer");
+            return null;
+        });
+        int[] frame = (int[])main(test, () -> invoke(target, "nativeGalleryFrame"));
+        int matched = (Integer)main(test, () -> compareFrame(shots[2], frame, controls));
+        org.json.JSONObject metadata = new org.json.JSONObject().put("speed", speed).put("duration_ms", duration).put("tab", action)
+                .put("samples_outgoing_content_logo_base", new org.json.JSONArray(samples)).put("observed_ms", times[1] - times[0]).put("endpoint_matched_samples", matched);
+        for (int index = 0; index < shots.length; index++) if (shots[index] != null) {
+            File file = new File(test.getTargetContext().getExternalFilesDir(null), "round102-gallery-" + label + "-" + index + ".png");
+            try (FileOutputStream output = new FileOutputStream(file)) { require(shots[index].compress(Bitmap.CompressFormat.PNG, 100, output), "Cannot save animation frame"); }
+            java.nio.file.Files.write(new File(file.getPath() + ".json").toPath(), metadata.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        android.util.Log.d("AdvHDGallery", "Tab fade verified " + metadata);
+    }
+
+    private static float[] fadeSample(View gallery, View controls) throws Exception {
+        float contentAlpha = ((View)get(gallery, "content")).getAlpha();
+        require(Math.abs((Float)get(controls, "contentAlpha") - contentAlpha) < 0.0001f, "Button content alpha differs from artwork");
+        return new float[]{((View)get(gallery, "outgoing")).getAlpha(), contentAlpha, ((View)get(gallery, "logo")).getAlpha(), ((View)get(gallery, "base")).getAlpha()};
+    }
+    private static Bitmap draw(View view) { Bitmap bitmap = Bitmap.createBitmap(view.getWidth(), view.getHeight(), Bitmap.Config.ARGB_8888); view.draw(new android.graphics.Canvas(bitmap)); return bitmap; }
+    private static int compareFrame(Bitmap bitmap, int[] frame, View controls) {
+        float scale = Math.min(bitmap.getWidth() / 1280f, bitmap.getHeight() / 720f);
+        float left = (bitmap.getWidth() - 1280 * scale) / 2f, top = (bitmap.getHeight() - 720 * scale) / 2f;
+        Bitmap oracle = Bitmap.createBitmap(bitmap.getWidth(), bitmap.getHeight(), Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas canvas = new android.graphics.Canvas(oracle); canvas.drawColor(android.graphics.Color.BLACK);
+        Bitmap source = Bitmap.createBitmap(frame, 2, 1280, 1280, 720, Bitmap.Config.ARGB_8888);
+        canvas.drawBitmap(source, null, new RectF(left, top, left + 1280 * scale, top + 720 * scale), new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG));
+        // nativeGalleryFrame is the static artwork; interactive button sprites are a separate contract.
+        controls.draw(canvas);
+        int matched = 0, total = 0;
+        for (int y = 5; y < 715; y += 11) for (int x = 5; x < 1275; x += 11) {
+            int px = Math.round(left + (x + 0.5f) * scale), py = Math.round(top + (y + 0.5f) * scale);
+            int expected = oracle.getPixel(px, py), actual = bitmap.getPixel(px, py);
+            boolean equal = true; for (int shift : new int[]{0, 8, 16}) if (Math.abs(((expected >> shift) & 255) - ((actual >> shift) & 255)) > 8) equal = false;
+            if (equal) matched++; total++;
+        }
+        require(matched > total * 0.97, "Gallery endpoint pixels differ from Rust frame: " + matched + "/" + total); return matched;
+    }
+    private static Window galleryWindow(Activity target, View gallery) throws Exception {
+        for (Object item : ((Map<?, ?>)get(get(target, "virtualMouse"), "surfaces")).keySet()) if (find(((Window)item).getDecorView()) == gallery) return (Window)item;
+        throw new AssertionError("Gallery window missing");
+    }
+    private static void secondary(View gallery) throws Exception {
+        long now = SystemClock.uptimeMillis(); MotionEvent event = MotionEvent.obtain(now, now, MotionEvent.ACTION_BUTTON_RELEASE, 0f, 0f, 0);
+        MotionEvent.class.getMethod("setActionButton", int.class).invoke(event, MotionEvent.BUTTON_SECONDARY);
+        event.setSource(android.view.InputDevice.SOURCE_MOUSE); gallery.dispatchGenericMotionEvent(event); event.recycle();
+    }
     static void run(Instrumentation test, Bundle args) {
         SharedPreferences settings = test.getTargetContext().getSharedPreferences("player_settings", 0);
         SharedPreferences saves = test.getTargetContext().getSharedPreferences("opening_checkpoint_v1", 0);
@@ -74,6 +216,7 @@ final class GalleryScenario {
                 require(info(test, target).contains("\ntitle\n"), "Locked fixture bypassed GalleryTitle");
                 click(test, (View)get(lockedGallery, "controls"), 1);
                 screenshot(test, target, phase, "locked-cg-flags-empty");
+                if (phase.equals("ui")) verifyTabFades(test, target, lockedGallery);
                 click(test, (View)get(lockedGallery, "controls"), 201);
                 require(info(test, target).contains("\nmenu\n"), "Empty gallery accepted locked CG input");
                 backToEntry(test, target);
@@ -163,6 +306,7 @@ final class GalleryScenario {
     private static void backToEntry(Instrumentation test, Activity target) throws Exception {
         test.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK); test.waitForIdleSync();
         require((Boolean)get(target, "settingsOpen") && info(test, target).contains("\ntitle\n"), "Submenu Back did not return to GalleryTitle");
+        awaitGallery(test, target);
     }
     private static void verifyMusic(Instrumentation test, Activity target, View gallery, int action, int index, String phase, String label) throws Exception {
         click(test, (View)get(gallery, "controls"), action);
@@ -264,7 +408,10 @@ final class GalleryScenario {
     }
     private static void click(Instrumentation test, View menu, int action) throws Exception {
         await(() -> (Boolean)main(test, () -> get(menu, "inputEnabled")) && menu.getWidth() > 0, 15000);
-        main(test, () -> {
+        main(test, () -> { rawClick(menu, action); return null; });
+        test.waitForIdleSync();
+    }
+    private static void rawClick(View menu, int action) throws Exception {
             Object selected = null;
             for (Object entry : (List<?>)get(menu, "entries")) if ((Integer)get(entry, "action") == action) { selected = entry; break; }
             require(selected != null, "No original hit rectangle for action " + action);
@@ -272,9 +419,6 @@ final class GalleryScenario {
             float x = (menu.getWidth() - 1280 * scale) / 2 + hit.centerX() * scale, y = (menu.getHeight() - 720 * scale) / 2 + hit.centerY() * scale;
             long now = SystemClock.uptimeMillis();
             for (int kind : new int[]{MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) { MotionEvent event = MotionEvent.obtain(now, now, kind, x, y, 0); menu.dispatchTouchEvent(event); event.recycle(); }
-            return null;
-        });
-        test.waitForIdleSync();
     }
     private interface Work { Object run() throws Exception; }
     private static Object main(Instrumentation test, Work work) {

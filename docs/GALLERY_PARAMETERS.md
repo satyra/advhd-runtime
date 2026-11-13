@@ -41,10 +41,14 @@ LoadCg的自动适配分支在原Lua中被literal false禁用。初始比例1、
 
 原GalleryBgmPlay使用systembgm，22首资源由原回调选择，更新变量120。原标题入口已设置120=20，进入时原bgm停止10ms并播放20；stop对systembgm淡出200ms。返回标题时若仍播放20不重新开始，否则恢复原标题音乐。上层只接解释后的播放/停止操作，沿用音量和生命周期后端。
 
-独立GalleryTitle入口300ms，子菜单入口normal transition为500ms，均应用原演出速度并在完成前禁用点击；关闭子菜单erase为0。原CG页码变量100在同进程关开时保留；独立入口选CG/音乐决定子页。BACK13及右键按mainmenu原分支回GalleryTitle，TITLE11回游戏标题。页面独立滑动与logo动画尚未逐帧复现，不能标记全部演出完全还原；当前不承诺应用进程重启后的页码恢复。
+独立GalleryTitle入口300ms，子菜单入口normal transition为500ms，均应用原演出速度并在完成前禁用点击；关闭子菜单erase为0。原CG页码变量100在同进程关开时保留；独立入口选CG/音乐决定子页。BACK13及右键按mainmenu原分支回GalleryTitle，TITLE11回游戏标题。round102已接原默认CG/BGM标签交叉淡化和新标题淡入，基础层保持不动；原slide开关均为false，CG页码刷新不注册动画，详见GALLERY_ANIMATION_PARAMETERS.md。未宣称所有非默认分支或GPU逐像素演出完全一致；当前不承诺应用进程重启后的页码恢复。
 
 初版解锁缩略图漏金边、空位误画锁框，已使用原CGPageInit三态执行oracle纠正；不能仅据反汇编常量猜测跳转方向。原按钮hit kind1为矩形；kind0要求alpha阈值0.01，原60个控件中的所有kind0 hit每个像素均高于该阈值，本样本矩形命中等价。
 
 ## 实现分层
 
 `gallery.rs`执行原Lua并给出元数据及动作；`cg_browser.rs`解析原CG_PAGE与图片/viewport；`gallery_screen.rs`合成原PNAP画面；`gallery_runtime.rs`保存菜单/浏览器状态并产生操作。上述模块均不依赖Android。JNI只保留会话、传输像素/输入/操作；Kotlin负责窗口、音频设备和持久存储。限定样本的未知参数不得静默放行。
+
+## round102 后续接入
+
+CG/BGM分层动画由共享Rust给出时长与透明度，Android保留原图位图并在vsync消费小型采样，不逐帧复制或重新合成完整画面。动画完成前同时拦截触摸、返回键、右键与滚轮；旧内容在完成后释放。AFTER原菜单/回调/启动计划已经独立解析并建立测试，但剧情执行和存档入口尚未接通，入口仍禁用；详见[后日谈规格](AFTER_GALLERY_PARAMETERS.md)。回想继续跳过。

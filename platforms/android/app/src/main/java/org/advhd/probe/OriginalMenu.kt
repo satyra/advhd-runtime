@@ -20,6 +20,9 @@ internal class OriginalMenu(
     private var pressed: Entry? = null
     private var inside = false
     var inputEnabled = true
+    var drawingActions: Set<Int>? = null
+    var fadingActions: Set<Int> = emptySet()
+    var contentAlpha: Float = 1f
 
     fun setArtwork(data: IntArray) {
         var offset = 1
@@ -53,6 +56,8 @@ internal class OriginalMenu(
         canvas.translate(leftEdge, topEdge)
         canvas.scale(scale, scale)
         for (entry in entries) {
+            if (drawingActions?.contains(entry.action) == false) continue
+            paint.alpha = if (entry.action in fadingActions) (255 * contentAlpha).toInt() else 255
             val sprite = when {
                 !enabled(entry.action) -> entry.disabled ?: continue
                 pressed === entry && inside -> entry.focused
@@ -62,6 +67,7 @@ internal class OriginalMenu(
             canvas.drawBitmap(bitmap, null, RectF(x.toFloat(), y.toFloat(),
                 (x + bitmap.width).toFloat(), (y + bitmap.height).toFloat()), paint)
         }
+        paint.alpha = 255
         canvas.restore()
     }
 
