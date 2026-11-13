@@ -48,6 +48,15 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 opcode: instruction.opcode,
             });
         }
+        // Native 464290 operand 0 finishes the current cycle through the
+        // existing clock/event path. Immediate stop leaves old waits registered;
+        // that callback combination is not supported by this runtime.
+        if instruction.opcode == 0x68 && instruction.operands != [0] {
+            return Err(SessionError::UnsupportedCallbackInstruction {
+                pc: instruction.pc,
+                opcode: instruction.opcode,
+            });
+        }
         if matches!(
             instruction.opcode,
             0x01 | 0x02
@@ -70,6 +79,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 | 0x64
                 | 0x65
                 | 0x67
+                | 0x68
                 | 0x6e
                 | 0x71
         ) {
@@ -356,6 +366,101 @@ mod cross_wait_tests {
             ));
             assert_eq!(vm.location().pc, 0);
             assert!(vm.pending_message_window().is_none());
+        }
+    }
+
+    #[test]
+    fn callback_stop_shake_finishes_current_cycle_without_sealing_batch() {
+        // round108-callback-stop-shake-oracle.json: 464290 clears repeat,
+        // 515AF0 emits one natural type14, and 520600 preserves old text.
+        for old_text in [false, true] {
+            let mut bytes = shake();
+            bytes[3..5].copy_from_slice(&2i16.to_le_bytes());
+            bytes.extend([0x68, 0, 0x05]);
+            let program = NativeProgram::decode(&bytes, 3).unwrap();
+            let caller = NativeProgram::decode(&[0x05], 1).unwrap();
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+            vm.step_scene_shake(SETTINGS).unwrap();
+            assert!(!vm.advance_scene_shake(16));
+            assert!(!vm.advance_scene_shake(24));
+            let wait = crate::TextWait {
+                id: 7,
+                from: 9,
+                next_pc: 11,
+            };
+            if old_text {
+                vm.callback_text_waits.push_back(wait);
+            }
+            vm.frames.push((&caller, 0));
+            vm.callback_frames.push(1);
+            vm.callback_batch = true;
+
+            vm.step_scene_shake(SETTINGS).unwrap();
+            assert!(vm.callback_batch_active());
+            assert_eq!(vm.scene_shake().unwrap().elapsed(), 40);
+            assert!(vm.scene_shake().unwrap().active());
+            assert!(vm.has_pending_shake_wait());
+            assert!(!vm.consume_scene_shake_completion());
+            assert_eq!(vm.pending_text(), None);
+            // Return remains in the first dispatch batch despite the old wait.
+            assert!(matches!(
+                vm.step(|_| None).unwrap(),
+                ScriptStepOutcome::Returned { to: 0, .. }
+            ));
+            assert!(vm.callback_batch_active());
+            assert_eq!(vm.depth(), 0);
+            vm.finish_callback_batch();
+            assert!(vm.shake_wait_blocks_dispatch());
+            assert_eq!(vm.pending_text(), old_text.then_some(wait));
+
+            assert!(!vm.advance_scene_shake(59));
+            assert!(!vm.consume_scene_shake_completion());
+            assert!(vm.advance_scene_shake(1));
+            assert!(vm.consume_scene_shake_completion());
+            assert!(!vm.advance_scene_shake(100));
+            assert!(!vm.consume_scene_shake_completion());
+            assert!(!vm.has_pending_shake_wait());
+            if old_text {
+                assert_eq!(
+                    vm.step(|_| None).unwrap(),
+                    ScriptStepOutcome::WaitingForText(wait)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn callback_stop_shake_without_active_effect_keeps_dispatch_batch() {
+        let program = NativeProgram::decode(&[0x68, 0], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+        vm.callback_batch = true;
+        vm.step_scene_shake(SETTINGS).unwrap();
+        assert_eq!(vm.location().pc, 2);
+        assert!(vm.callback_batch_active());
+        assert!(vm.scene_shake().is_none());
+        assert!(!vm.has_pending_shake_wait());
+    }
+
+    #[test]
+    fn callback_immediate_stop_shake_is_rejected_before_mutation() {
+        for operand in [1, 255] {
+            let mut bytes = shake();
+            let stop_pc = bytes.len();
+            bytes.extend([0x68, operand]);
+            let program = NativeProgram::decode(&bytes, 2).unwrap();
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+            vm.step_scene_shake(SETTINGS).unwrap();
+            vm.advance_scene_shake(16);
+            vm.callback_batch = true;
+            assert!(matches!(
+                vm.step_scene_shake(SETTINGS),
+                Err(crate::ShakeError::Session(SessionError::UnsupportedCallbackInstruction { pc, opcode: 0x68 })) if pc == stop_pc
+            ));
+            assert_eq!(vm.location().pc, stop_pc);
+            assert!(vm.callback_batch_active());
+            assert!(vm.scene_shake().unwrap().active());
+            assert_eq!(vm.scene_shake().unwrap().elapsed(), 16);
+            assert!(vm.has_pending_shake_wait());
         }
     }
 }

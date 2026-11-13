@@ -1157,3 +1157,7 @@ AFTER只完成原Lua菜单/回调和启动计划解析，**尚未在Android开�
 专用LD index10 / emulator-5574 / ro.serialno005e2fff最终6009包六类十路径48阶段、38次冷读通过；独立核对38对完整J5和1280×720 RGBA一致。自动marker准备/冷读、自然marker空journal、旧J4 repeat0/1原XML直接冷读及既有callback九阶段代表通过。软件工作区460通过/96默认忽略、外部真实callback15通过，fmt/Clippy通过，子集不重复合计。计时断言失败已按源T至callback T精确8000ms修正，仅测试变化，失败证据独立保留。
 
 完整结果、参数、恢复边界与设备清理见[交叉等待与自动存档恢复](../CROSS_WAIT_AND_AUTOSAVE_RECOVERY.md)。窗口真实Lua效果时钟、parallel、同类effect覆盖和旧effect活动输入取消等仍未开放；构造组合不等同自然剧情覆盖，回想跳过。
+
+## round108：callback停止当前震动周期
+
+原处理器20组实验确认68 00不封批、不清旧等待，只清重复；自然时钟type14才解除震动等待，旧正文仍独立。共享VM仅开放该参数，非零停止继续拒绝。工作区463/真实callback16项通过；专用Android两类9阶段、7次冷读的完整J5及全RGBA一致，返回原剧情并单击下一页通过。原round107 J5 cross/自动marker档直接冷读通过，后者旧证据无full-frame hash，仅声明JPEG/轨迹/身份与后续剧情验收。详见[回调停止震动](../CALLBACK_SHAKE_STOP.md)。E6与真实Lua窗口时钟仍待调查，回想跳过。

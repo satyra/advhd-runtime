@@ -19,7 +19,8 @@ final class MarkerJournalScenario {
         SharedPreferences saves=test.getTargetContext().getSharedPreferences("opening_checkpoint_v1",0);
         SharedPreferences settings=test.getTargetContext().getSharedPreferences("player_settings",0);
         Map<String,?> beforeSaves=new HashMap<>(saves.getAll()),beforeSettings=new HashMap<>(settings.getAll());
-        boolean cold="cold".equals(args.getString("marker_journal_phase")),success=false;
+        boolean legacyCold="legacy_cold".equals(args.getString("marker_journal_phase"));
+        boolean cold=legacyCold||"cold".equals(args.getString("marker_journal_phase")),success=false;
         Activity activity=null;File dir=null;Bundle result=new Bundle();
         try {
             activity=launch(test);final Activity a=activity;
@@ -52,7 +53,8 @@ final class MarkerJournalScenario {
             require(saves.getInt("slot_201_pc",-1)==2279&&saves.getInt("slot_201_marker",0)==1,"Marker automatic slot missing");
             require(saves.getString("slot_201_journal","").equals(journal(a)),"Marker saved an earlier text journal");
             require(get(a,"checkpointImage")!=null,"Marker frozen image absent");
-            if(cold)checkRestored(a,saves,fixture,201);
+            if(legacyCold)thumbnail(a,saves,201); // Old XML retains JPEG and exact J5, but no independent full-frame hash.
+            else if(cold)checkRestored(a,saves,fixture,201);
             else {
                 Files.write(new File(fixture,"slot-201.hash").toPath(),Integer.toString(hash((Bitmap)get(a,"checkpointImage"))).getBytes(java.nio.charset.StandardCharsets.UTF_8));
                 thumbnail(a,saves,201);
@@ -78,7 +80,7 @@ final class MarkerJournalScenario {
             await(test,a,()->Integer.valueOf(3301).equals(get(a,"currentPc"))&&get(a,"waitId")!=null,30000);
             Object next=get(a,"waitId");Thread.sleep(250);require(next.equals(get(a,"waitId")),"One click consumed more than one text page");
             require(saves.getAll().equals(markerSaves),"One text click rewrote automatic saves");
-            result.putString("stream","MARKER_JOURNAL "+(cold?"cold":"prepare")+" accepted non-text input, J5 A:CO_01:2279:1:true full frozen frame/JPEG and exact journal passed; continued T"+target+" then single click T3301; no duplicated save.\n");success=true;
+            result.putString("stream","MARKER_JOURNAL "+(legacyCold?"legacy_cold":cold?"cold":"prepare")+" accepted non-text input, J5 A:CO_01:2279:1:true "+(legacyCold?"legacy JPEG (full-frame comparison unavailable)":"full frozen frame/JPEG")+" and exact journal passed; continued T"+target+" then single click T3301; no duplicated save.\n");success=true;
         } catch(Throwable error) {result.putString("stream","FAILED: "+android.util.Log.getStackTraceString(error));result.putString("error",error.toString());}
         finally {
             if(activity!=null)finish(test,activity);

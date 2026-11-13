@@ -4,6 +4,8 @@
 
 ## 1. 当前开发进度
 
+round108：按20组原处理器交叉实验限定开放callback的68 00，结束当前震动周期而不封批、不伪造完成或消耗旧正文；非零仍拒绝。两个原资源构造场景以精确8秒引擎轨迹验证等待/回调返回，工作区463及真实callback16项通过。Android验收与剩余边界见[回调停止震动](CALLBACK_SHAKE_STOP.md)。
+
 round107：原处理器26组实验及同类震动覆盖反例确认callback与旧/新转场、震动和两种关闭窗口批次的顺序。共享Rust接入限定参数，Android新档J5支持非正文输入后的自动marker终点与原子画面/轨迹绑定，J1–J4保持旧契约。最终软件回归460通过，真实callback15项通过；专用Android交叉48阶段/38冷读、J5自动marker、旧J4直接冷读、安娜14页与冷读及存档轮转通过；设备范围与剩余限制见[交叉等待与自动存档恢复](CROSS_WAIT_AND_AUTOSAVE_RECOVERY.md)。
 
 round106：按原处理器15组交叉实验开放J4回调内空callback的PNA mode2等待，旧正文/旧不可点击PNA分别与新等待组合，自然与提前路径均在专用Android验收。18阶段、14次独立冷读的完整画面/轨迹一致，提前输入后动画继续且旧等待仍阻塞返回。窗口、capture、transition/shake、parallel交叉及非正文输入后的自动marker仍待确认；详见[回调PNA等待与恢复](CALLBACK_PNA_INPUT_WAIT.md)。

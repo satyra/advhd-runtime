@@ -136,6 +136,8 @@ enum FixtureKind {
     AnimationBeforeTextEarly,
     AnimationDuringTextEarly,
     CrossOldShake,
+    CrossStopShake,
+    CrossStopShakeText,
     CrossOldShakeTimer,
     CrossOldTransition,
     CrossNewShake,
@@ -148,6 +150,8 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     let cross = matches!(
         timer,
         FixtureKind::CrossOldShake
+            | FixtureKind::CrossStopShake
+            | FixtureKind::CrossStopShakeText
             | FixtureKind::CrossOldTransition
             | FixtureKind::CrossNewShake
             | FixtureKind::CrossNewTransition
@@ -157,6 +161,7 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     let cross_old = matches!(
         timer,
         FixtureKind::CrossOldShake
+            | FixtureKind::CrossStopShake
             | FixtureKind::CrossOldTransition
             | FixtureKind::CrossOldShakeTimer
     );
@@ -260,6 +265,12 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
             }
         );
     }
+    if timer == FixtureKind::CrossStopShakeText {
+        let mut shake = cross_shake(6.0);
+        shake[3..5].copy_from_slice(&2i16.to_le_bytes());
+        *shake.last_mut().unwrap() = 0;
+        playback.extend(shake);
+    }
     playback.extend(b"\x52st02\0st02_ANIME\0");
     playback.extend(2.0f32.to_le_bytes());
     playback.extend(0i16.to_le_bytes());
@@ -275,9 +286,15 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     if timers || before_pna || before_animation || cross_old {
         if matches!(
             timer,
-            FixtureKind::CrossOldShake | FixtureKind::CrossOldShakeTimer
+            FixtureKind::CrossOldShake
+                | FixtureKind::CrossOldShakeTimer
+                | FixtureKind::CrossStopShake
         ) {
-            playback.extend(cross_shake(6.0));
+            let mut shake = cross_shake(6.0);
+            if timer == FixtureKind::CrossStopShake {
+                shake[3..5].copy_from_slice(&2i16.to_le_bytes());
+            }
+            playback.extend(shake);
         }
         if timer == FixtureKind::CrossOldTransition {
             playback.extend(cross_transition(6.0));
@@ -336,6 +353,13 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     }
 
     let mut callback = Vec::new();
+    if matches!(
+        timer,
+        FixtureKind::CrossStopShake | FixtureKind::CrossStopShakeText
+    ) {
+        callback.extend([0x68, 0]);
+    }
+
     if timer == FixtureKind::CrossNewShake {
         callback.extend(cross_shake(6.0));
     }
@@ -558,6 +582,8 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         // never replace the earlier nine fixtures used by prior evidence.
         let early_export = match timer {
             FixtureKind::CrossOldShake => Some("round107-old-shake"),
+            FixtureKind::CrossStopShake => Some("round108-old-shake-stop"),
+            FixtureKind::CrossStopShakeText => Some("round108-shake-stop-text"),
             FixtureKind::CrossOldShakeTimer => Some("round107-old-shake-timer"),
             FixtureKind::CrossOldTransition => Some("round107-old-transition"),
             FixtureKind::CrossNewShake => Some("round107-new-shake"),
@@ -1770,4 +1796,82 @@ fn callback_old_shake_timer_publishes_motion_and_restores_final_frame() {
             true
         }
     ));
+}
+
+#[test]
+#[ignore = "constructed callback stop-current-cycle with licensed original archives"]
+fn callback_stop_shake_preserves_cycle_and_restores_source() {
+    for kind in [FixtureKind::CrossStopShake, FixtureKind::CrossStopShakeText] {
+        let (files, _fixture, callback_pc) = fixture_variant(false, kind);
+        let with_text = kind == FixtureKind::CrossStopShakeText;
+        let ticks = Cell::new(0u32);
+        let pages = Cell::new(0u32);
+        let old_consumed = Cell::new(false);
+        let boundary = Cell::new(false);
+        assert_eq!(callback_pc, 55);
+        assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+            &files,
+            ProbeScope {
+                delegate_audio_playback: true,
+                retain_history_checkpoints: false,
+                ..ProbeScope::through_composited_transitions()
+            },
+            |text, wait, can_continue, _| {
+                let script = String::from_utf16(&text.script).unwrap();
+                let page = pages.get();
+                pages.set(page + 1);
+                println!(
+                    "round108 {kind:?} tick={} T {script}:{}",
+                    ticks.get(),
+                    wait.next_pc
+                );
+                if with_text && page == 0 {
+                    assert_eq!((script.as_str(), wait.next_pc), ("CO_01", 2278));
+                } else if page == u32::from(with_text) {
+                    assert_eq!((script.as_str(), wait.next_pc), ("CALLBACK_TEST", 55));
+                    assert_eq!(
+                        ticks.get(),
+                        500,
+                        "2s root PNA + 6s callback PNA; stopped repeat must not hold for 18s"
+                    );
+                } else {
+                    assert_eq!(
+                        (script.as_str(), wait.next_pc),
+                        ("CO_01", if with_text { 2323 } else { 2278 })
+                    );
+                    return false;
+                }
+                can_continue
+            },
+            |_| {},
+            |event| {
+                match event {
+                    SceneUpdate::Tick(_) | SceneUpdate::EffectTick(_) => {
+                        ticks.set(ticks.get() + 1);
+                        assert!(ticks.get() < 1200);
+                    }
+                    SceneUpdate::PollParallelText { advance, .. } => {
+                        *advance = pages.get() > u32::from(with_text)
+                            || (with_text && ticks.get() >= 160 && !old_consumed.get());
+                        if *advance {
+                            old_consumed.set(true);
+                        }
+                    }
+                    SceneUpdate::AnimationWait {
+                        script: "CALLBACK_TEST",
+                        pc,
+                        ..
+                    } => {
+                        assert_eq!(pc, 31);
+                        boundary.set(true);
+                    }
+                    SceneUpdate::PollAnimationWait { advance, .. } => *advance = false,
+                    _ => {}
+                }
+                true
+            }
+        ));
+        assert!(boundary.get());
+        assert_eq!(pages.get(), if with_text { 3 } else { 2 });
+    }
 }

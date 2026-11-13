@@ -35,19 +35,19 @@ final class CrossWaitScenario {
         Map<String,?> oldSettings=new HashMap<>(settings.getAll()),oldSaves=new HashMap<>(saves.getAll());
         String kind=args.getString("cross_wait_kind"),path=args.getString("cross_wait_path"),phase=args.getString("cross_wait_phase");
         nestedPublishedAt=0;
-        evidencePrefix="round107-cross-wait-"+kind+"-"+path+"-"+phase;
-        boolean oldEffect=kind.equals("old-shake")||kind.equals("old-transition");
-        sourceHasText=!oldEffect;windowNoYield=kind.equals("window-no-yield");
-        PNA_WAIT_PC=kind.equals("new-shake")?55:kind.equals("new-transition")?70:(kind.equals("window")||kind.equals("window-no-yield"))?32:29;
+        evidencePrefix=(kind.contains("shake-stop")?"round108":"round107")+"-cross-wait-"+kind+"-"+path+"-"+phase;
+        boolean oldEffect=kind.equals("old-shake")||kind.equals("old-transition")||kind.equals("old-shake-stop");
+        sourceHasText=!oldEffect;windowNoYield=kind.equals("window-no-yield")||kind.equals("shake-stop-text");
+        PNA_WAIT_PC=kind.contains("shake-stop")?31:kind.equals("new-shake")?55:kind.equals("new-transition")?70:(kind.equals("window")||kind.equals("window-no-yield"))?32:29;
         CALLBACK_TEXT_PC=PNA_WAIT_PC+24;
         boolean withText=sourceHasText,early=path.equals("early"),prepare=phase.equals("prepare"),success=false;
         Activity activity=null;File dir=null;Bundle result=new Bundle();JSONArray trace=new JSONArray();
         try {
-            require(oldEffect||kind.equals("new-shake")||kind.equals("new-transition")||kind.equals("window")||kind.equals("window-no-yield"),"Unknown fixture kind");require(early||path.equals("natural"),"Unknown input path");
+            require(oldEffect||kind.equals("shake-stop-text")||kind.equals("new-shake")||kind.equals("new-transition")||kind.equals("window")||kind.equals("window-no-yield"),"Unknown fixture kind");require(early||path.equals("natural"),"Unknown input path");
             require(prepare||phase.equals("cold_old")||phase.equals("cold_b")||phase.equals("cold_t")||phase.equals("cold_return"),"Unknown phase");
             require(settings.edit().putInt("message_speed",100).putInt("effect_speed",0).putBoolean("click_voice",false).commit(),"Cannot set functional test speeds");
             activity=launch(t);final Activity a=activity;
-            dir=isolatedFixture(t,a,"round107-cross-wait-"+kind+"-"+path+"-fixture",!prepare,args.getString("cross_wait_opening_archive"),args.getString("cross_wait_calls_archive"));
+            dir=isolatedFixture(t,a,(kind.contains("shake-stop")?"round108":"round107")+"-cross-wait-"+kind+"-"+path+"-fixture",!prepare,args.getString("cross_wait_opening_archive"),args.getString("cross_wait_calls_archive"));
             int returnPc=withText?2323:2278;
             if(prepare) {
                 for(int slot:new int[]{88,89,90,91})require(!saves.contains("slot_"+slot+"_pc"),"Fixture checkpoint slot occupied: "+slot);
@@ -74,7 +74,7 @@ final class CrossWaitScenario {
             result.putString("stream","CROSS_WAIT kind="+kind+" path="+path+" phase="+phase+" "+journalVersion+" frozen/full/JPEG, input count, callback return and next source page passed.\n");success=true;
         }catch(Throwable e){result.putString("error",e.toString());result.putString("stream","FAILED: "+android.util.Log.getStackTraceString(e));}
         finally {
-            try{Files.write(new File(t.getTargetContext().getExternalFilesDir(null),"round107-cross-wait-"+kind+"-"+path+"-"+phase+".json").toPath(),trace.toString(2).getBytes(StandardCharsets.UTF_8));}catch(Exception e){throw new RuntimeException(e);}
+            try{Files.write(new File(t.getTargetContext().getExternalFilesDir(null),evidencePrefix+".json").toPath(),trace.toString(2).getBytes(StandardCharsets.UTF_8));}catch(Exception e){throw new RuntimeException(e);}
             if(activity!=null)finish(t,activity);AutoSaveMarkerScenario.restore(settings,oldSettings);
             if(!prepare||!success)AutoSaveMarkerScenario.restore(saves,oldSaves);
             if(prepare&&!success)try{remove(dir);}catch(java.io.IOException e){throw new RuntimeException(e);}
@@ -109,7 +109,7 @@ final class CrossWaitScenario {
         long afterEarlyClick=early?SystemClock.uptimeMillis()-clickedAt:0;if(early&&!sourceHasText)require(afterEarlyClick>=1000,"Nested picture gesture prematurely cleared the older effect wait");
         long logicalFromSource=windowNoYield?logicalMillisecondsAfterSource(journal(a)):-1;
         if(!early&&windowNoYield) {
-            // 16[0,1] keeps the first callback batch: its PNA starts at
+            // 16[0,1] and 68[0] keep the first callback batch: PNA starts at
             // source T + 125*16ms, while old T still owns the input surface.
             // B is published only after that text gesture, so B is not t=0.
             require(logicalFromSource==8000,"Non-yield window root2s + PNA6s clock differs: "+logicalFromSource);
