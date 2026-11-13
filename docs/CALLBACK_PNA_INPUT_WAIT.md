@@ -76,3 +76,7 @@ round99原J4 XML直接注入冷读，没有先保存成新版；混合属性动�
 ## 清理与设备保留
 
 round106-final-cleanup.json已核对原两prefs/普通存档逐字节恢复（SHA分别dc3d4a375ac9eb2ae7a7e41688bc3b0cb0d90d60154c2093e5185321c2de436b、ff56725254bc349db01f1c659a0a155253308e0d63f278fcda9a0f9d94797a8f），私有files为空，测试包/隔离资源/夹具清理，114个新增外置产物移除。原18封包SHA与元数据、原13截图SHA不变，原缓存172d74dc2852cec6365fe9d0c2e473bfd6a02df166032e8b169b9303832c49e3保留。最终主APK回读与c4e3完整SHA一致；Neko未触碰。本机analysis保留证据，原版程序、脚本、资源、商业存档与截图均不入Git。
+
+## round107 后续更新
+
+上述round106缺口现按限定参数推进：callback首批可越过旧transition/shake等待，yield后恢复阻塞；接入16关闭[0,0]/[0,1]、64 capture模式0及已确认65/67组合。非正文输入后的19自动marker新增J5 A终点和原子画面/轨迹绑定，旧J1–J4不改写。原处理器证据、设备冷读与剩余边界统一记录于[交叉等待与自动存档恢复](CROSS_WAIT_AND_AUTOSAVE_RECOVERY.md)。parallel、任意Lua窗口动画时钟、同类effect覆盖、旧effect活动时的输入取消仍未因本次开放。

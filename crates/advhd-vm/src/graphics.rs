@@ -186,7 +186,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
-            || self.transition.waiting
+            || self.transition_wait_blocks_dispatch()
             || self.timer_wait_blocks_dispatch()
             || self.animation_wait_blocks_dispatch()
             || self.pna_wait_blocks_dispatch()
@@ -393,11 +393,11 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
-            || self.transition.waiting
+            || self.transition_wait_blocks_dispatch()
             || self.timer_wait_blocks_dispatch()
             || self.animation_wait_blocks_dispatch()
             || self.pna_wait_blocks_dispatch()
-            || self.has_pending_shake_wait()
+            || self.shake_wait_blocks_dispatch()
         {
             return self.step(|_| None).map_err(GraphicsStepError::Session);
         }
@@ -453,7 +453,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
-            || self.transition.waiting
+            || self.transition_wait_blocks_dispatch()
             || self.timer_wait_blocks_dispatch()
             || self.animation_wait_blocks_dispatch()
             || self.pna_wait_blocks_dispatch()

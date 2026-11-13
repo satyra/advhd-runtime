@@ -27,7 +27,7 @@ final class PurePnaInputScenario {
             dir=fixture(test,current,"round99-pure-pna-"+phase+"-fixture",false,args.getString("pure_pna_opening_archive"),args.getString("pure_pna_calls_archive"));
             start(test,current);
             await(test,current,()->Integer.valueOf(1296).equals(get(current,"currentPc"))&&Boolean.TRUE.equals(get(current,"animationWait"))&&ready(current),120000);
-            require(!Boolean.TRUE.equals(get(current,"animationWaitLegacy")),"Pure PNA wait classified legacy");exact(current,"B","J4");
+            require(!Boolean.TRUE.equals(get(current,"animationWaitLegacy")),"Pure PNA wait classified legacy");exact(current,"B","J5");
             long began=SystemClock.uptimeMillis();int initial=hash((Bitmap)get(current,"checkpointImage"));
             if(early) {
                 Thread.sleep(1000);
@@ -37,7 +37,7 @@ final class PurePnaInputScenario {
             await(test,current,()->Integer.valueOf(2278).equals(get(current,"currentPc"))&&"CO_01".equals(get(current,"currentScript"))
                 &&get(current,"waitId")!=null&&!Boolean.TRUE.equals(get(current,"restoringJournal"))
                 &&!Boolean.TRUE.equals(get(current,"callbackCheckpointBlocked"))&&!journal(current).isEmpty(),120000);
-            exact(current,"T","J4");long elapsed=SystemClock.uptimeMillis()-began;
+            exact(current,"T","J5");long elapsed=SystemClock.uptimeMillis()-began;
             require(early?elapsed<5000:elapsed>=9000&&elapsed<20000,"Pure PNA completion timing differs: "+phase+" elapsedMs="+elapsed);
             require(Boolean.valueOf(early).equals(get(current,"sessionRequiresJournal")),"Pure PNA following text has the wrong save policy");
             long textWait=waitId(current);
@@ -60,7 +60,7 @@ final class PurePnaInputScenario {
             clickText(test,current);
             await(test,current,()->Integer.valueOf(2323).equals(get(current,"currentPc"))&&"CO_01".equals(get(current,"currentScript"))&&get(current,"waitId")!=null,120000);
             long next=waitId(current);Thread.sleep(250);require(waitId(current)==next,"Pure PNA next-text click advanced twice");
-            result.putString("stream","PURE_PNA_INPUT "+phase+" elapsedMs="+elapsed+" leftDistinct="+moving.size()+"; J4 B1296/T2278, no B rearm, "+(early?"frozen journal image":"ordinary-save policy and stable live image")+" and next text PC2323 passed.\n");
+            result.putString("stream","PURE_PNA_INPUT "+phase+" elapsedMs="+elapsed+" leftDistinct="+moving.size()+"; J5 B1296/T2278, no B rearm, "+(early?"frozen journal image":"ordinary-save policy and stable live image")+" and next text PC2323 passed.\n");
         }catch(Throwable error){result.putString("stream","FAILED: "+android.util.Log.getStackTraceString(error));result.putString("error",error.toString());}
         finally {
             if(activity!=null)finish(test,activity);AutoSaveMarkerScenario.restore(settings,oldSettings);AutoSaveMarkerScenario.restore(saves,oldSaves);

@@ -58,7 +58,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
-            || self.transition.waiting
+            || self.transition_wait_blocks_dispatch()
             || self.timer_wait_blocks_dispatch()
             || self.animation_wait_blocks_dispatch()
             || self.pna_wait_blocks_dispatch()
@@ -66,6 +66,13 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             return self.step(|_| None).map_err(TransitionError::Session);
         }
         let from = self.control.pc;
+        // A second native registration would survive the singleton controller
+        // replacement. That overlapping same-name subset is not implemented.
+        if self.callback_active_context() && self.transition.active {
+            return Err(TransitionError::Session(
+                SessionError::UnsupportedCallbackContext { pc: from },
+            ));
+        }
         if self.location().opcode != Some(0x65) {
             return Err(TransitionError::NotTransition { pc: from });
         }
@@ -118,6 +125,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             }
         }
         self.control.pc = instruction.next_pc;
+        if capture {
+            self.finish_callback_batch();
+        }
         Ok(ScriptStepOutcome::TransitionDispatched {
             from,
             to: instruction.next_pc,
@@ -155,6 +165,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     pub(crate) fn cancel_parallel_transition(&mut self, host: &mut impl TransitionHost) {
         self.transition = TransitionSession::default();
         host.clear_transition_capture();
+    }
+
+    pub fn transition_wait_blocks_dispatch(&self) -> bool {
+        !self.callback_batch && self.transition.waiting
     }
 
     pub fn transition_active(&self) -> bool {

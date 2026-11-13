@@ -19,6 +19,7 @@ import java.util.Set;
 final class PnaInputScenario {
     private static final int TEXT_PC=51, AFTER_PC=2278, NEXT_PC=2323;
     private static final String CALLBACK="CALLBACK_MIX";
+    private static String journalVersion;
     private static final int[] LEFT={0,0,640,720};
     private static final int[] RIGHT={640,0,640,720};
     static void run(Instrumentation test,Bundle args) {
@@ -26,6 +27,7 @@ final class PnaInputScenario {
         SharedPreferences saves=test.getTargetContext().getSharedPreferences("opening_checkpoint_v1",0);
         Map<String,?> oldSettings=new HashMap<>(settings.getAll()),oldSaves=new HashMap<>(saves.getAll());
         String phase=args.getString("pna_input_phase");
+        journalVersion=args.getString("pna_input_journal_version","J5");
         int repeats=Integer.parseInt(args.getString("pna_input_repeats"));
         boolean cold=phase.equals("cold"),success=false;
         Activity activity=null;File dir=null;Bundle result=new Bundle();
@@ -44,16 +46,16 @@ final class PnaInputScenario {
             boundary(test,current,"T",TEXT_PC,CALLBACK);
             Properties published;
             if(cold) {checkRestored(current,saves,dir,90);published=readContent(dir);assertContent(current,published);}
-            else {published=content(current);writeContent(dir,published);save(test,current,saves,dir,90,"T","J4");}
+            else {published=content(current);writeContent(dir,published);save(test,current,saves,dir,90,"T",journalVersion);}
             Thread.sleep(400);
             long originalWait=waitId(current);
             VoiceProbe first=playAndClick(test,current);
             await(test,current,()->at(current,TEXT_PC,CALLBACK)&&waitId(current)!=originalWait,120000);
-            exact(current,"W:false","J4");
+            exact(current,"W:false",journalVersion);
             assertContent(current,published);checkRetainedVoice(test,current,first);
             require(textDecisionCount(journal(current))==1,"First PNA gesture must persist one text decision");
             require(!Boolean.TRUE.equals(get(current,"animationWait")),"Retained PNA text rearmed picture input");
-            if(!cold)save(test,current,saves,dir,88,"W:false","J4");
+            if(!cold)save(test,current,saves,dir,88,"W:false",journalVersion);
             // Spend eight seconds at the retained boundary without another gesture.
             // PNA may finish naturally while the callback text must remain retained.
             observeRetained(test,current,published,SystemClock.uptimeMillis()+8000);
@@ -75,14 +77,14 @@ final class PnaInputScenario {
                 checkRestored(current,saves,dir,89);
                 decisions(current);
                 require(saves.getAll().equals(oldSaves),"PNA T/W/after cold replay changed persistent save records");
-            } else save(test,current,saves,dir,89,"T","J4");
+            } else save(test,current,saves,dir,89,"T",journalVersion);
             long following=waitId(current);Thread.sleep(250);
             require(waitId(current)==following,"PNA completion consumed the following original text");
             clickText(test,current);
             await(test,current,()->Integer.valueOf(NEXT_PC).equals(get(current,"currentPc"))&&"CO_01".equals(get(current,"currentScript"))&&get(current,"waitId")!=null,120000);
             long next=waitId(current);Thread.sleep(250);
             require(waitId(current)==next&&Integer.valueOf(NEXT_PC).equals(get(current,"currentPc")),"One next-text gesture advanced more than one page");
-            result.putString("stream","PNA_INPUT repeats="+repeats+" phase="+phase+" finalHash="+expected+"; retained original text/voice held eight seconds with left PNA image changes during the hold, exact J4 T90/W88/after89 frozen full/JPEG cold replay, two decisions and next PC2323 passed.\n");
+            result.putString("stream","PNA_INPUT repeats="+repeats+" phase="+phase+" finalHash="+expected+"; retained original text/voice held eight seconds with left PNA image changes during the hold, exact "+journalVersion+" T90/W88/after89 frozen full/JPEG cold replay, two decisions and next PC2323 passed.\n");
             success=true;
         }catch(Throwable error){result.putString("stream","FAILED: "+android.util.Log.getStackTraceString(error));result.putString("error",error.toString());}
         finally {
@@ -99,7 +101,7 @@ final class PnaInputScenario {
         return Integer.valueOf(pc).equals(get(a,"currentPc"))&&script.equals(get(a,"currentScript"))&&ready(a);
     }
     private static void boundary(Instrumentation t,Activity a,String kind,int pc,String script)throws Exception {
-        await(t,a,()->at(a,pc,script),120000);exact(a,kind,"J4");
+        await(t,a,()->at(a,pc,script),120000);exact(a,kind,journalVersion);
     }
     private static void observeRetained(Instrumentation t,Activity a,Properties published,long notBefore)throws Exception {
         long id=waitId(a),deadline=SystemClock.uptimeMillis()+10000;

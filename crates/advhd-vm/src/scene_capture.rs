@@ -63,6 +63,7 @@ impl NativeScriptVm<'_, '_> {
         };
         self.control.pc = pending.next_pc;
         self.pending_capture = None;
+        self.finish_callback_batch();
         Ok(progress)
     }
 }

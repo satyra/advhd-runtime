@@ -178,15 +178,23 @@ impl NativeScriptVm<'_, '_> {
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
-            || self.transition.waiting
+            || self.transition_wait_blocks_dispatch()
             || self.timer_wait_blocks_dispatch()
             || self.animation_wait_blocks_dispatch()
             || self.pna_wait_blocks_dispatch()
-            || self.has_pending_shake_wait()
+            || self.shake_wait_blocks_dispatch()
         {
             return self.step(|_| None).map_err(ShakeError::Session);
         }
         let pc = self.control.pc;
+        if self.callback_active_context()
+            && self.scene_shake.as_ref().is_some_and(SceneShake::active)
+            && self.location().opcode == Some(0x67)
+        {
+            return Err(ShakeError::Session(
+                SessionError::UnsupportedCallbackContext { pc },
+            ));
+        }
         if !matches!(self.location().opcode, Some(0x67 | 0x68)) {
             return Err(ShakeError::NotShake { pc });
         }
@@ -236,6 +244,9 @@ impl NativeScriptVm<'_, '_> {
         .map_err(|_| ShakeError::UnsupportedParameters { pc })?;
         shake.waiting = p.wait_mode == 2;
         self.scene_shake = Some(shake);
+        if p.wait_mode == 2 {
+            self.finish_callback_batch();
+        }
         self.control.pc = i.next_pc;
         Ok(ScriptStepOutcome::Control(StepOutcome::Advanced {
             from: pc,
@@ -248,6 +259,9 @@ impl NativeScriptVm<'_, '_> {
     }
     pub fn advance_scene_shake(&mut self, delta: u32) -> bool {
         self.scene_shake.as_mut().is_some_and(|s| s.advance(delta))
+    }
+    pub fn shake_wait_blocks_dispatch(&self) -> bool {
+        !self.callback_batch && self.has_pending_shake_wait()
     }
     pub fn has_pending_shake_wait(&self) -> bool {
         self.scene_shake.as_ref().is_some_and(|shake| shake.waiting)

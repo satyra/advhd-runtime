@@ -42,6 +42,12 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         let Some(instruction) = self.active_instruction()? else {
             return Ok(());
         };
+        if instruction.opcode == 0x16 && !matches!(instruction.operands, [0, 0] | [0, 1]) {
+            return Err(SessionError::UnsupportedCallbackInstruction {
+                pc: instruction.pc,
+                opcode: instruction.opcode,
+            });
+        }
         if matches!(
             instruction.opcode,
             0x01 | 0x02
@@ -55,11 +61,15 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 | 0x12
                 | 0x14
                 | 0x17
+                | 0x16
                 | 0x45
                 | 0x46
                 | 0x47
                 | 0x48
                 | 0x52
+                | 0x64
+                | 0x65
+                | 0x67
                 | 0x6e
                 | 0x71
         ) {
@@ -120,10 +130,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.parallel.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
-            || self.transition.waiting
             || (!self.pna_session.input_enabled && self.pna_session.has_input_wait())
             || (!self.timers.input_enabled && self.timers.has_input_wait())
-            || self.has_pending_shake_wait()
         {
             return Err(SessionError::UnsupportedCallbackContext { pc });
         }
@@ -163,6 +171,191 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             if self.pending_text.is_none() {
                 self.pending_text = self.callback_text_waits.pop_back();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cross_wait_tests {
+    use super::*;
+    use crate::{
+        NativeControlVm, ScriptStepOutcome, TransitionCompletionHost, TransitionHost,
+        TransitionSettings,
+    };
+    #[derive(Default)]
+    struct Host {
+        selected: usize,
+    }
+    impl TransitionCompletionHost for Host {
+        fn clear_transition_capture(&mut self) {}
+        fn has_mos(&mut self) -> bool {
+            false
+        }
+        fn notify_mos(&mut self, _: bool) {}
+        fn reset_special_layers(&mut self) {}
+    }
+    impl TransitionHost for Host {
+        type Error = ();
+        fn prepare_transition_resources(&mut self) -> Result<(), ()> {
+            Ok(())
+        }
+        fn capture_present(&self) -> bool {
+            true
+        }
+        fn effect_available(&self, _: u16) -> bool {
+            true
+        }
+        fn select_transition(&mut self, _: u16, _: u8) -> Result<(), ()> {
+            self.selected += 1;
+            Ok(())
+        }
+        fn clear_captured_layer(&mut self) {}
+    }
+    fn transition() -> Vec<u8> {
+        let mut b = vec![0x65, 5, 0, 0];
+        b.extend(0.1f32.to_le_bytes());
+        b.extend(0.0f32.to_le_bytes());
+        b.extend([2, 0]);
+        b
+    }
+    fn shake() -> Vec<u8> {
+        let mut b = vec![0x67, 3, 2, 0, 0];
+        for f in [0.1f32, 20.0, 20.0, 0.0, 0.0] {
+            b.extend(f.to_le_bytes());
+        }
+        b.push(2);
+        b
+    }
+    const SETTINGS: TransitionSettings = TransitionSettings {
+        speed: 0,
+        first_tick_cap: 16,
+    };
+    #[test]
+    fn callback_old_effects_bypass_first_batch_then_reblock() {
+        for b in [transition(), shake()] {
+            let p = NativeProgram::decode(&b, 2).unwrap();
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+            let mut host = Host::default();
+            if b[0] == 0x65 {
+                vm.step_transition(&mut host, SETTINGS).unwrap();
+            } else {
+                vm.step_scene_shake(SETTINGS).unwrap();
+            }
+            vm.callback_batch = true;
+            assert!(!vm.transition_wait_blocks_dispatch());
+            assert!(!vm.shake_wait_blocks_dispatch());
+            vm.finish_callback_batch();
+            assert!(matches!(
+                vm.step(|_| None).unwrap(),
+                ScriptStepOutcome::WaitingForTransition | ScriptStepOutcome::WaitingForSceneShake
+            ));
+            if b[0] == 0x65 {
+                vm.advance_transition(1000);
+                vm.advance_transition(1000);
+                assert!(vm.consume_transition_completion(&mut host, true));
+            } else {
+                vm.advance_scene_shake(1000);
+                vm.advance_scene_shake(1000);
+                assert!(vm.consume_scene_shake_completion());
+            }
+            assert!(!vm.transition_wait_blocks_dispatch());
+            assert!(!vm.shake_wait_blocks_dispatch());
+        }
+    }
+    #[test]
+    fn new_callback_effects_yield_and_restore_older_text_without_input() {
+        for b in [transition(), shake()] {
+            let p = NativeProgram::decode(&b, 2).unwrap();
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+            let wait = crate::TextWait {
+                id: 7,
+                from: 9,
+                next_pc: 11,
+            };
+            vm.callback_batch = true;
+            vm.callback_text_waits.push_back(wait);
+            if b[0] == 0x65 {
+                vm.step_transition(&mut Host::default(), SETTINGS).unwrap();
+            } else {
+                vm.step_scene_shake(SETTINGS).unwrap();
+            }
+            assert!(!vm.callback_batch_active());
+            assert_eq!(vm.pending_text, Some(wait));
+            assert_eq!(
+                vm.step(|_| None).unwrap(),
+                ScriptStepOutcome::WaitingForText(wait)
+            );
+        }
+    }
+    #[test]
+    fn callback_same_effect_replacement_rejected_before_host_mutation() {
+        for b in [transition(), shake()] {
+            let mut body = b.clone();
+            body.extend(&b);
+            let p = NativeProgram::decode(&body, 2).unwrap();
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+            let mut host = Host::default();
+            if b[0] == 0x65 {
+                vm.step_transition(&mut host, SETTINGS).unwrap();
+            } else {
+                vm.step_scene_shake(SETTINGS).unwrap();
+            }
+            vm.callback_batch = true;
+            if b[0] == 0x65 {
+                assert!(matches!(
+                    vm.step_transition(&mut host, SETTINGS),
+                    Err(crate::TransitionError::Session(
+                        SessionError::UnsupportedCallbackContext { .. }
+                    ))
+                ));
+                assert_eq!(host.selected, 1);
+            } else {
+                assert!(matches!(
+                    vm.step_scene_shake(SETTINGS),
+                    Err(crate::ShakeError::Session(
+                        SessionError::UnsupportedCallbackContext { .. }
+                    ))
+                ));
+                assert_eq!(vm.scene_shake().unwrap().elapsed(), 0);
+            }
+            assert_eq!(vm.location().pc, b.len());
+            assert!(vm.callback_batch_active());
+        }
+    }
+    #[test]
+    fn capture_and_window_real_completion_seal_callback_batch() {
+        for b in [vec![0x64, 0], vec![0x16, 0, 0], vec![0x16, 0, 1]] {
+            let p = NativeProgram::decode(&b, 1).unwrap();
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+            vm.callback_batch = true;
+            match vm.step(|_| None).unwrap() {
+                ScriptStepOutcome::SceneCaptureRequested(r) => {
+                    assert!(vm.callback_batch_active());
+                    vm.scene_captured(r.id).unwrap();
+                }
+                ScriptStepOutcome::MessageWindowRequested(r) => {
+                    vm.message_window_applied(r.id, false).unwrap();
+                }
+                x => panic!("unexpected {x:?}"),
+            }
+            assert_eq!(vm.callback_batch_active(), b == [0x16, 0, 1]);
+        }
+    }
+    #[test]
+    fn callback_unknown_window_combinations_preserve_pc() {
+        for bytes in [[0x16, 1, 0], [0x16, 255, 1]] {
+            let p = NativeProgram::decode(&bytes, 1).unwrap();
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&p, vec![], 0).unwrap(), 2);
+            vm.callback_batch = true;
+            assert!(matches!(
+                vm.step(|_| None),
+                Err(SessionError::UnsupportedCallbackInstruction {
+                    pc: 0,
+                    opcode: 0x16
+                })
+            ));
+            assert_eq!(vm.location().pc, 0);
+            assert!(vm.pending_message_window().is_none());
         }
     }
 }

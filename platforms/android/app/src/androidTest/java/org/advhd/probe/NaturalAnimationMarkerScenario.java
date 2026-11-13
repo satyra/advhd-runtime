@@ -31,7 +31,7 @@ final class NaturalAnimationMarkerScenario {
             if(cold)require(fixture.isDirectory(),"Natural marker fixture absent");
             else {
                 require(!fixture.exists()&&!saves.contains("slot_88_pc"),"Natural marker fixture or slot88 occupied");Files.createDirectory(fixture.toPath());
-                for(File f:((File)get(a,"gameRoot")).listFiles())if(f.isFile()&&!f.getName().equals("AdvHD.cmv")&&!f.getName().equals("Rio.arc"))Files.createSymbolicLink(new File(fixture,f.getName()).toPath(),f.toPath());
+                for(File f:((File)get(a,"gameRoot")).listFiles())if(f.isFile()&&!f.getName().startsWith(".")&&!f.getName().equals("AdvHD.cmv")&&!f.getName().equals("Rio.arc"))Files.createSymbolicLink(new File(fixture,f.getName()).toPath(),f.toPath());
                 Files.copy(new File(args.getString("natural_marker_opening_archive")).toPath(),new File(fixture,"AdvHD.cmv").toPath(),StandardCopyOption.COPY_ATTRIBUTES);
                 Files.copy(new File(args.getString("natural_marker_calls_archive")).toPath(),new File(fixture,"Rio.arc").toPath(),StandardCopyOption.COPY_ATTRIBUTES);
             }

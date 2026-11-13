@@ -123,6 +123,9 @@ impl NativeScriptVm<'_, '_> {
         let from = self.control.pc;
         self.control.pc = pending.next_pc;
         self.pending_window = None;
+        if pending.request.end_dispatch_batch {
+            self.finish_callback_batch();
+        }
         MessageWindowProgress::Completed {
             from,
             to: self.control.pc,

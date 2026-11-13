@@ -590,10 +590,10 @@ fn callback_text_adds_wait_and_two_distinct_inputs_consume_oldest_first() {
 }
 
 #[test]
-fn callback_first_batch_rejects_unverified_window_before_vm_changes() {
+fn callback_first_batch_rejects_unverified_open_window_before_vm_changes() {
     let bytes = callback_playback(b'a', 0, b"CB");
     let root = NativeProgram::decode(&bytes, 4).unwrap();
-    let callback = NativeProgram::decode(&[0x16, 0, 0], 4).unwrap();
+    let callback = NativeProgram::decode(&[0x16, 1, 0], 4).unwrap();
     let mut vm = NativeScriptVm::new(NativeControlVm::new(&root, vec![], 0).unwrap(), 2);
     let mut scene = scene(true);
     vm.step_pna_playback(&mut scene, &mut Host::default(), LIMITS, 16)

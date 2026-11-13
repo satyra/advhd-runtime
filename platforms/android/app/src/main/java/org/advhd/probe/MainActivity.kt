@@ -133,6 +133,7 @@ class MainActivity : Activity() {
     private var parallelTextDisplayed = false
     private var callbackCheckpointBlocked = false
     private var callbackRequiresJournal = false
+    private var checkpointMarkerIdentity = ""
     private var checkpointJournal = ""
     private var checkpointImage: Bitmap? = null
     private var restoringJournal = false
@@ -146,6 +147,7 @@ class MainActivity : Activity() {
     }
 
     private fun invalidateJournalBoundary() {
+        checkpointMarkerIdentity = ""
         checkpointJournal = ""
         checkpointImage = null
         callbackCheckpointBlocked = checkpointRequiresJournal
@@ -986,7 +988,9 @@ class MainActivity : Activity() {
     }
 
     private fun writeCheckpoint(slot: Int, pc: Int, script: String, preview: String, automatic: Boolean, marker: Int = 0) {
-        if (restoringJournal || callbackCheckpointBlocked || (checkpointRequiresJournal && (marker != 0 || waitId == null || pc != currentPc || script != currentScript))) {
+        val validJournalBoundary = if (marker != 0) checkpointMarkerIdentity == "$script:$pc:$marker"
+            else checkpointMarkerIdentity.isEmpty() && waitId != null && pc == currentPc && script == currentScript
+        if (restoringJournal || callbackCheckpointBlocked || (checkpointRequiresJournal && !validJournalBoundary)) {
             android.util.Log.d("AdvHDSave", "Checkpoint unavailable while callback replay is unsupported: slot=$slot script=$script pc=$pc")
             return
         }
@@ -1149,6 +1153,7 @@ class MainActivity : Activity() {
         parallelTextDisplayed = false
         callbackCheckpointBlocked = false
         callbackRequiresJournal = false
+        checkpointMarkerIdentity = ""
         checkpointJournal = ""
         checkpointImage = null
         restoringJournal = false
@@ -1550,6 +1555,15 @@ class MainActivity : Activity() {
                             val pc = fields[2].toInt()
                             clearCrossfade()
                             applyNativeFrame()
+                            checkpointMarkerIdentity = ""
+                            if (fields.size == 7) {
+                                sessionRequiresJournal = fields[5].toBooleanStrict()
+                                checkpointJournal = fields[6]
+                                checkpointMarkerIdentity = "$script:$pc:${fields[4]}"
+                                checkpointImage = if (checkpointRequiresJournal && checkpointJournal.isNotEmpty())
+                                    (background.drawable as BitmapDrawable).bitmap.copy(Bitmap.Config.ARGB_8888, false) else null
+                                callbackCheckpointBlocked = checkpointRequiresJournal && checkpointJournal.isEmpty()
+                            }
                             if (!restoringJournal && restoreMarker == fields[4].toInt() && restorePc == pc && restoreScript == script) {
                                 restorePc = null
                                 restoreMarker = 0
@@ -1717,6 +1731,7 @@ class MainActivity : Activity() {
                             status.text = "正在校验游戏资源… ${event.substringAfter('\t')}%"
                         }
                         "S" -> {
+                            checkpointMarkerIdentity = ""
                             val fields = event.split('\t', limit = 4)
                             sessionRequiresJournal = fields[2].toBooleanStrict()
                             checkpointJournal = fields[3]

@@ -133,13 +133,13 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         if self.animation_wait_blocks_dispatch() {
             return Ok(ScriptStepOutcome::WaitingForAnimation);
         }
-        if self.has_pending_shake_wait() {
+        if self.shake_wait_blocks_dispatch() {
             return Ok(ScriptStepOutcome::WaitingForSceneShake);
         }
         if self.timer_wait_blocks_dispatch() {
             return Ok(ScriptStepOutcome::WaitingForTimer);
         }
-        if self.transition.waiting {
+        if self.transition_wait_blocks_dispatch() {
             return Ok(ScriptStepOutcome::WaitingForTransition);
         }
         if let Some(pending) = self.pending_window {

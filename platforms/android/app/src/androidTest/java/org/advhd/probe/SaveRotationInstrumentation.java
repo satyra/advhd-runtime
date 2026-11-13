@@ -19,6 +19,8 @@ public final class SaveRotationInstrumentation extends Instrumentation {
     @Override public void onCreate(Bundle arguments) { super.onCreate(arguments); this.arguments = arguments; start(); }
 
     @Override public void onStart() {
+        if (arguments != null && arguments.containsKey("marker_journal_phase")) { MarkerJournalScenario.run(this, arguments); return; }
+        if (arguments != null && arguments.containsKey("cross_wait_callback")) { CrossWaitScenario.run(this, arguments); return; }
         if (arguments != null && arguments.containsKey("callback_pna_wait_opening_archive")) { CallbackPnaWaitScenario.run(this, arguments); return; }
         if (arguments != null && arguments.containsKey("after_phase")) { AfterScenario.run(this, arguments); return; }
         if (arguments != null && arguments.containsKey("gallery_animation")) { GalleryScenario.runAnimation(this); return; }

@@ -135,20 +135,44 @@ enum FixtureKind {
     AnimationBeforeText,
     AnimationBeforeTextEarly,
     AnimationDuringTextEarly,
+    CrossOldShake,
+    CrossOldShakeTimer,
+    CrossOldTransition,
+    CrossNewShake,
+    CrossNewTransition,
+    CrossWindow,
+    CrossWindowNoYield,
 }
 
 fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixture, usize) {
-    let pna_wait = matches!(
+    let cross = matches!(
         timer,
-        FixtureKind::PnaDuringText
-            | FixtureKind::PnaBeforeText
-            | FixtureKind::PnaInputDuringText
-            | FixtureKind::PnaInputBeforeText
+        FixtureKind::CrossOldShake
+            | FixtureKind::CrossOldTransition
+            | FixtureKind::CrossNewShake
+            | FixtureKind::CrossNewTransition
+            | FixtureKind::CrossWindow
+            | FixtureKind::CrossWindowNoYield
     );
-    let input_pna = matches!(
+    let cross_old = matches!(
         timer,
-        FixtureKind::PnaInputDuringText | FixtureKind::PnaInputBeforeText
+        FixtureKind::CrossOldShake
+            | FixtureKind::CrossOldTransition
+            | FixtureKind::CrossOldShakeTimer
     );
+    let pna_wait = cross
+        || matches!(
+            timer,
+            FixtureKind::PnaDuringText
+                | FixtureKind::PnaBeforeText
+                | FixtureKind::PnaInputDuringText
+                | FixtureKind::PnaInputBeforeText
+        );
+    let input_pna = cross
+        || matches!(
+            timer,
+            FixtureKind::PnaInputDuringText | FixtureKind::PnaInputBeforeText
+        );
     let before_pna = matches!(
         timer,
         FixtureKind::PnaBeforeText | FixtureKind::PnaInputBeforeText
@@ -163,7 +187,10 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         timer,
         FixtureKind::AnimationBeforeText | FixtureKind::AnimationBeforeTextEarly
     );
-    let timers = matches!(timer, FixtureKind::BeforeText | FixtureKind::DuringText);
+    let timers = matches!(
+        timer,
+        FixtureKind::BeforeText | FixtureKind::DuringText | FixtureKind::CrossOldShakeTimer
+    );
     let mut files = OpeningFiles::from_env();
     let mut bytes = fs::read(&files.opening).unwrap();
     let archive = WillV2Archive::parse(&bytes).unwrap();
@@ -240,12 +267,21 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     playback.push(2);
     playback.extend(if autoremove {
         &b"AUTOREMOVE\0\x19\x06"[..]
-    } else if timers || before_pna || before_animation {
+    } else if timers || before_pna || before_animation || cross_old {
         &b"CALLBACK_TEST\0\x19"[..]
     } else {
         &b"CALLBACK_TEST\0\x19\x06"[..]
     });
-    if timers || before_pna || before_animation {
+    if timers || before_pna || before_animation || cross_old {
+        if matches!(
+            timer,
+            FixtureKind::CrossOldShake | FixtureKind::CrossOldShakeTimer
+        ) {
+            playback.extend(cross_shake(6.0));
+        }
+        if timer == FixtureKind::CrossOldTransition {
+            playback.extend(cross_transition(6.0));
+        }
         if before_pna {
             playback.extend(pna_play_on(
                 b"st03",
@@ -300,12 +336,39 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     }
 
     let mut callback = Vec::new();
+    if timer == FixtureKind::CrossNewShake {
+        callback.extend(cross_shake(6.0));
+    }
+    if timer == FixtureKind::CrossNewTransition {
+        let mut effect = cross_transition(6.0);
+        let mut position = b"\x46st02\0\x00\x00\x00".to_vec();
+        for value in [80.0f32, 0.0, 0.0, 0.0] {
+            position.extend(value.to_le_bytes());
+        }
+        effect.splice(2..2, position);
+        callback.extend(effect);
+    }
+    if matches!(
+        timer,
+        FixtureKind::CrossWindow | FixtureKind::CrossWindowNoYield
+    ) {
+        callback.extend([0x16, 0, u8::from(timer == FixtureKind::CrossWindowNoYield)]);
+    }
     if timers {
         callback.extend(timer_create(b"new", 2.0));
         callback.extend(timer_wait(b"new"));
     }
     if pna_wait {
-        let mut play = pna_play(b"st02_ANIME", if input_pna { 12.0 } else { 2.0 });
+        let mut play = pna_play(
+            b"st02_ANIME",
+            if cross {
+                6.0
+            } else if input_pna {
+                12.0
+            } else {
+                2.0
+            },
+        );
         if input_pna {
             let mode_offset = play.len() - 2;
             play[mode_offset] = 2;
@@ -318,7 +381,7 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
                     parameters.mode,
                     parameters.callback
                 ),
-                (12.0, 0, 0.0, 2, b"".as_slice())
+                (if cross { 6.0 } else { 12.0 }, 0, 0.0, 2, b"".as_slice())
             );
         }
         callback.extend(play);
@@ -494,6 +557,13 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         // Early-input exports have their own namespace. Exporting round96 must
         // never replace the earlier nine fixtures used by prior evidence.
         let early_export = match timer {
+            FixtureKind::CrossOldShake => Some("round107-old-shake"),
+            FixtureKind::CrossOldShakeTimer => Some("round107-old-shake-timer"),
+            FixtureKind::CrossOldTransition => Some("round107-old-transition"),
+            FixtureKind::CrossNewShake => Some("round107-new-shake"),
+            FixtureKind::CrossNewTransition => Some("round107-new-transition"),
+            FixtureKind::CrossWindow => Some("round107-window"),
+            FixtureKind::CrossWindowNoYield => Some("round107-window-no-yield"),
             FixtureKind::PnaInputDuringText => Some("round106-text-pna-input"),
             FixtureKind::PnaInputBeforeText => Some("round106-pna-input"),
             FixtureKind::AnimationBeforeTextEarly => Some("round96-animation-early"),
@@ -1481,4 +1551,223 @@ fn callback_pna_wait_overlay_and_clock_evidence() {
         );
         assert!(bank.is_running());
     }
+}
+
+fn cross_shake(seconds: f32) -> Vec<u8> {
+    let mut bytes = vec![0x67, 3, 2, 0, 0];
+    for f in [seconds, 24.0, 24.0, 0.0, 0.0] {
+        bytes.extend(f.to_le_bytes());
+    }
+    bytes.push(2);
+    assert_eq!(
+        advhd_script::native_shake::ShakeParameters::parse(&bytes[1..])
+            .unwrap()
+            .wait_mode,
+        2
+    );
+    bytes
+}
+fn cross_transition(seconds: f32) -> Vec<u8> {
+    let mut bytes = vec![0x64, 0, 0x65];
+    bytes.extend(5i16.to_le_bytes());
+    bytes.push(0);
+    bytes.extend(seconds.to_le_bytes());
+    bytes.extend(0.0f32.to_le_bytes());
+    bytes.extend([2, 0]);
+    assert_eq!(
+        advhd_script::native_effects::TransitionParameters::parse(&bytes[3..])
+            .unwrap()
+            .mode,
+        2
+    );
+    bytes
+}
+
+#[test]
+#[ignore = "constructed cross-effect callback scripts using licensed original archives"]
+fn callback_cross_effect_waits_real_resources() {
+    for kind in [
+        FixtureKind::CrossOldShake,
+        FixtureKind::CrossOldTransition,
+        FixtureKind::CrossNewShake,
+        FixtureKind::CrossNewTransition,
+        FixtureKind::CrossWindow,
+        FixtureKind::CrossWindowNoYield,
+    ] {
+        let (files, _fixture, callback_pc) = fixture_variant(false, kind);
+        let old = matches!(
+            kind,
+            FixtureKind::CrossOldShake | FixtureKind::CrossOldTransition
+        );
+        let ticks = Cell::new(0u32);
+        let pages = Cell::new(0u32);
+        let consumed = Cell::new(false);
+        let b = Cell::new(false);
+        let capture = RefCell::new(None::<Frame>);
+        let transition_mid = Cell::new(false);
+        let transition_end = Cell::new(false);
+        println!("round107 {kind:?} callback_text_pc={callback_pc}");
+        assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+            &files,
+            ProbeScope {
+                delegate_audio_playback: true,
+                retain_history_checkpoints: false,
+                ..ProbeScope::through_composited_transitions()
+            },
+            |text, wait, can_continue, _render| {
+                let script = String::from_utf16(&text.script).unwrap();
+                println!(
+                    "round107 {kind:?} tick={} T {script}:{}",
+                    ticks.get(),
+                    wait.next_pc
+                );
+                let page = pages.get();
+                pages.set(page + 1);
+                if !old && page == 0 {
+                    assert_eq!((script.as_str(), wait.next_pc), ("CO_01", 2278));
+                } else if page == u32::from(!old) {
+                    assert_eq!(
+                        (script.as_str(), wait.next_pc),
+                        ("CALLBACK_TEST", callback_pc)
+                    );
+                    if kind == FixtureKind::CrossWindow {
+                        assert_eq!(
+                            ticks.get(),
+                            535,
+                            "yielding window must defer PNA until old text input"
+                        );
+                    }
+                    if kind == FixtureKind::CrossWindowNoYield {
+                        assert_eq!(
+                            ticks.get(),
+                            500,
+                            "non-yielding window starts PNA in callback first batch"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        (script.as_str(), wait.next_pc),
+                        ("CO_01", if old { 2278 } else { 2323 })
+                    );
+                    return false;
+                }
+                can_continue
+            },
+            |_| {},
+            |event| {
+                match event {
+                    SceneUpdate::Tick(_) | SceneUpdate::EffectTick(_) => {
+                        ticks.set(ticks.get() + 1);
+                        assert!(ticks.get() < 1600);
+                    }
+                    SceneUpdate::PollParallelText { advance, .. } => {
+                        *advance = pages.get() > u32::from(!old)
+                            || (!old && ticks.get() >= 160 && !consumed.get());
+                        if *advance {
+                            consumed.set(true);
+                        }
+                    }
+                    SceneUpdate::AnimationWait { script, pc, .. } if script == "CALLBACK_TEST" => {
+                        println!("round107 {kind:?} tick={} B {script}:{pc}", ticks.get());
+                        b.set(true);
+                    }
+                    SceneUpdate::PollAnimationWait { advance, .. } => *advance = false,
+                    SceneUpdate::Capture { render } if kind == FixtureKind::CrossNewTransition => {
+                        *capture.borrow_mut() = Some(render())
+                    }
+                    SceneUpdate::CapturedTransitionProgress {
+                        progress,
+                        complete,
+                        target: Some(render),
+                        ..
+                    } if kind == FixtureKind::CrossNewTransition => {
+                        if (0.45..0.55).contains(&progress) && !transition_mid.get() {
+                            let target = render();
+                            let source = capture.borrow();
+                            let source = source.as_ref().unwrap();
+                            let mid = source.compose_transition(
+                                &target,
+                                advhd_probe::CapturedTransition::DiagonalStripeWipe,
+                                progress,
+                            );
+                            assert_ne!(
+                                source.argb, target.argb,
+                                "capture and shifted real target must differ"
+                            );
+                            assert_ne!(mid.argb, source.argb);
+                            assert_ne!(mid.argb, target.argb);
+                            let changed = |a: &Frame, b: &Frame| {
+                                a.argb.iter().zip(&b.argb).filter(|(a, b)| a != b).count()
+                            };
+                            println!("round107 new-transition progress={progress} capture_target_diff_pixels={} middle_capture_diff_pixels={} middle_target_diff_pixels={}",changed(source,&target),changed(&mid,source),changed(&mid,&target));
+                            transition_mid.set(true);
+                        }
+                        if complete {
+                            let target = render();
+                            assert_ne!(capture.borrow().as_ref().unwrap().argb, target.argb);
+                            transition_end.set(true);
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
+        ));
+        if kind == FixtureKind::CrossNewTransition {
+            assert!(transition_mid.get() && transition_end.get());
+        }
+        assert!(b.get(), "new PNA must publish an actual B boundary");
+        assert_eq!(pages.get(), if old { 2 } else { 3 });
+    }
+}
+
+#[test]
+#[ignore = "constructed old shake callback timer with licensed scene pixels"]
+fn callback_old_shake_timer_publishes_motion_and_restores_final_frame() {
+    let (files, _fixture, callback_pc) = fixture_variant(false, FixtureKind::CrossOldShakeTimer);
+    let ticks = Cell::new(0u32);
+    let motions = Cell::new(0u32);
+    let changed = Cell::new(false);
+    let previous = RefCell::new(None::<Frame>);
+    let final_motion = RefCell::new(None::<Frame>);
+    assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+        &files,
+        ProbeScope {
+            delegate_audio_playback: true,
+            retain_history_checkpoints: false,
+            ..ProbeScope::through_composited_transitions()
+        },
+        |text, wait, _can_continue, render| {
+            assert_eq!(String::from_utf16(&text.script).unwrap(), "CALLBACK_TEST");
+            assert_eq!(wait.next_pc, callback_pc);
+            assert_eq!(ticks.get(), 375);
+            assert!(motions.get() > 10);
+            assert!(changed.get());
+            assert_eq!(
+                final_motion.borrow().as_ref().unwrap().argb,
+                render().argb,
+                "last shake frame must clear the transform before T"
+            );
+            false
+        },
+        |_| {},
+        |event| {
+            match event {
+                SceneUpdate::Tick(_) | SceneUpdate::EffectTick(_) => ticks.set(ticks.get() + 1),
+                SceneUpdate::Motion { render, .. } => {
+                    let frame = render();
+                    if let Some(old) = previous.borrow().as_ref() {
+                        if old.argb != frame.argb {
+                            changed.set(true);
+                        }
+                    }
+                    *previous.borrow_mut() = Some(frame.clone());
+                    *final_motion.borrow_mut() = Some(frame);
+                    motions.set(motions.get() + 1);
+                }
+                _ => {}
+            }
+            true
+        }
+    ));
 }

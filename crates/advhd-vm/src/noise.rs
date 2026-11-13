@@ -292,7 +292,7 @@ impl crate::NativeScriptVm<'_, '_> {
         if self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
-            || self.transition.waiting
+            || self.transition_wait_blocks_dispatch()
             || self.timer_wait_blocks_dispatch()
             || self.animation_wait_blocks_dispatch()
             || self.pna_wait_blocks_dispatch()

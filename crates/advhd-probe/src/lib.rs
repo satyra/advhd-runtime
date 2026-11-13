@@ -2135,7 +2135,9 @@ pub fn run_scene_probe_with_lazy_frames(
         // Keep stepping the common scheduler instead of trapping callbacks in
         // the old opcode-12-only wait loop.
         if extended_stop > 1207
-            && (vm.timer_wait_blocks_dispatch()
+            && (vm.shake_wait_blocks_dispatch()
+                || vm.transition_wait_blocks_dispatch()
+                || vm.timer_wait_blocks_dispatch()
                 || ((callback_session || (pna_input_enabled && vm.has_pending_pna_wait()))
                     && (vm.pna_wait_blocks_dispatch() || vm.animation_wait_blocks_dispatch()))
                 || (timer_wait_ticks != 0 && vm.has_pending_animation_wait()))
@@ -2163,6 +2165,8 @@ pub fn run_scene_probe_with_lazy_frames(
             if !vm.timer_wait_blocks_dispatch()
                 && !vm.pna_wait_blocks_dispatch()
                 && !vm.animation_wait_blocks_dispatch()
+                && !vm.shake_wait_blocks_dispatch()
+                && !vm.transition_wait_blocks_dispatch()
             {
                 continue;
             }
@@ -2197,8 +2201,10 @@ pub fn run_scene_probe_with_lazy_frames(
             {
                 return false;
             }
-            if vm.advance_scene_shake(16) {
+            let shake_finished = vm.advance_scene_shake(16);
+            if shake_finished {
                 shake_completions += 1;
+                vm.consume_scene_shake_completion();
             }
             if let Some(shake) = vm.scene_shake() {
                 assert!(shake
@@ -2230,17 +2236,27 @@ pub fn run_scene_probe_with_lazy_frames(
             vm.consume_timer_events();
             let batch_ready = !vm.has_pending_timer_wait()
                 && !vm.has_pending_pna_wait()
-                && !vm.has_pending_animation_wait();
+                && !vm.has_pending_animation_wait()
+                && !vm.has_pending_shake_wait()
+                && !vm.transition_wait_blocks_dispatch();
             if (pacing_scene || callback_session)
                 && async_scene_transition.is_none()
                 && (finished != 0
+                    || shake_finished
                     || ((timer_wait_ticks % 4 == 0 || batch_ready)
                         && (scene.animation_running()
+                            || vm.scene_shake().is_some_and(|shake| shake.active())
                             || scene.layer_order().iter().any(|name| {
                                 scene.layer(name).unwrap().payload.animations.is_running()
                             }))))
             {
-                let render = || render_scene(&scene, &noise_effects, &host, wait_pc);
+                let transform = vm.scene_shake().and_then(|shake| {
+                    shake.draw_frame(2, [1280, 720], || {
+                        next_shake_random(&mut shake_random_state)
+                    })
+                });
+                let render =
+                    || render_scene(&scene, &noise_effects, &host, wait_pc).shake(transform);
                 if !update(SceneUpdate::Motion {
                     pc: wait_pc,
                     render: &render,
@@ -2366,6 +2382,24 @@ pub fn run_scene_probe_with_lazy_frames(
                             .unwrap();
                         vm.consume_pna_events();
                     }
+                    if !advance_scene_transition(
+                        &mut vm,
+                        &mut host,
+                        &scene,
+                        &noise_effects,
+                        &mut async_scene_transition,
+                        &mut update,
+                    ) {
+                        return false;
+                    }
+                    if vm
+                        .scene_shake()
+                        .is_some_and(|s| !s.uses_frame_effect() && s.active())
+                        && vm.advance_scene_shake(16)
+                    {
+                        shake_completions += 1;
+                        vm.consume_scene_shake_completion();
+                    }
                     idle_effect_ticks = idle_effect_ticks.wrapping_add(1);
                     if (animation_moved || (rain_moved && idle_effect_ticks.is_multiple_of(4)))
                         && !vm
@@ -2387,6 +2421,9 @@ pub fn run_scene_probe_with_lazy_frames(
                         .is_some_and(|s| s.uses_frame_effect() && s.active())
                     {
                         let finished = vm.advance_scene_shake(16);
+                        if finished {
+                            vm.consume_scene_shake_completion();
+                        }
                         let shake = vm.scene_shake().unwrap();
                         if animation_moved || finished || shake.elapsed().is_multiple_of(64) {
                             let transform = shake.draw_frame(2, [1280, 720], || {
@@ -2901,6 +2938,20 @@ pub fn run_scene_probe_with_lazy_frames(
             })
             .unwrap();
             executed.push(location.opcode.unwrap());
+            if callback_session && vm.has_pending_shake_wait() {
+                timer_wait_pc = location.pc;
+                timer_wait_ticks = 0;
+                if let Some(wait) = vm.pending_text() {
+                    parallel_text_wait = Some(wait);
+                    if !update(SceneUpdate::ParallelTextVisible {
+                        id: wait.id,
+                        parallel: false,
+                    }) {
+                        return false;
+                    }
+                }
+                continue;
+            }
             if vm.has_pending_shake_wait() {
                 assert_eq!(
                     vm.step(|_| None).unwrap(),
@@ -3456,8 +3507,9 @@ pub fn run_scene_probe_with_lazy_frames(
             continue;
         }
         if include_transition && location.opcode == Some(0x65) {
-            pacing_scene = location.origin == Some(script_identity.as_str())
-                && (transferred || location.pc >= 10269);
+            pacing_scene = callback_session
+                || location.origin == Some(script_identity.as_str())
+                    && (transferred || location.pc >= 10269);
 
             host.scene_snapshot = scene
                 .layer_order()
@@ -3730,7 +3782,7 @@ pub fn run_scene_probe_with_lazy_frames(
                 ),
                 "transition at {location:?}: {result:?}"
             );
-            if transition_parameters.mode == 0 {
+            if transition_parameters.mode == 0 || callback_session {
                 // Mode zero starts the controller and ends this batch, but
                 // does not register a wait. No completion event is invented.
                 assert_eq!(
@@ -3753,6 +3805,17 @@ pub fn run_scene_probe_with_lazy_frames(
                     ticks: 0,
                     kind,
                 });
+                timer_wait_pc = location.pc;
+                timer_wait_ticks = 0;
+                if let Some(wait) = vm.pending_text() {
+                    parallel_text_wait = Some(wait);
+                    if !update(SceneUpdate::ParallelTextVisible {
+                        id: wait.id,
+                        parallel: false,
+                    }) {
+                        return false;
+                    }
+                }
                 executed.push(0x65);
                 continue;
             }
@@ -3859,7 +3922,10 @@ pub fn run_scene_probe_with_lazy_frames(
                 }
                 assert!(matches!(
                     vm.step(|_| None).unwrap(),
-                    ScriptStepOutcome::WaitingForTimer | ScriptStepOutcome::WaitingForAnimation
+                    ScriptStepOutcome::WaitingForTimer
+                        | ScriptStepOutcome::WaitingForAnimation
+                        | ScriptStepOutcome::WaitingForSceneShake
+                        | ScriptStepOutcome::WaitingForTransition
                 ));
                 if extended_stop > 1207 {
                     timer_wait_pc = location.pc;
@@ -3962,12 +4028,10 @@ pub fn run_scene_probe_with_lazy_frames(
             }
             Ok(ScriptStepOutcome::MessageWindowRequested(request)) => {
                 match request.raw {
-                    [0, 0] => {
-                        assert_eq!(
-                            vm.message_window_applied(request.id, true).unwrap(),
-                            MessageWindowProgress::WaitingForEffect
-                        );
-                        vm.message_window_effect_changed(request.id, false).unwrap();
+                    [0, 0] | [0, 1] => {
+                        // This probe has no Lua window-effect controller. Applying
+                        // close is synchronous; do not fabricate an active effect.
+                        vm.message_window_applied(request.id, false).unwrap();
                     }
                     [0xff, 1] if location.origin == Some("TITLE") => {
                         vm.message_window_applied(request.id, false).unwrap();
@@ -3976,6 +4040,15 @@ pub fn run_scene_probe_with_lazy_frames(
                         }
                     }
                     _ => panic!("unverified message window at {location:?}: {request:?}"),
+                }
+                if let Some(wait) = vm.pending_text() {
+                    parallel_text_wait = Some(wait);
+                    if !update(SceneUpdate::ParallelTextVisible {
+                        id: wait.id,
+                        parallel: false,
+                    }) {
+                        return false;
+                    }
                 }
                 executed.push(0x16);
             }
@@ -3988,8 +4061,9 @@ pub fn run_scene_probe_with_lazy_frames(
                 let instruction = vm.active_instruction().unwrap().unwrap();
                 assert_eq!(instruction.opcode, 0x64);
                 assert_eq!(instruction.operands, [0]);
-                if location.origin == Some(script_identity.as_str())
-                    && (transferred || location.pc >= 10269)
+                if callback_session
+                    || (location.origin == Some(script_identity.as_str())
+                        && (transferred || location.pc >= 10269))
                 {
                     let render = || render_scene(&scene, &noise_effects, &host, location.pc);
                     if !update(SceneUpdate::Capture { render: &render }) {
@@ -3998,6 +4072,15 @@ pub fn run_scene_probe_with_lazy_frames(
                 }
                 host.injected_capture = true;
                 vm.scene_captured(request.id).unwrap(); // test-only injected completion
+                if let Some(wait) = vm.pending_text() {
+                    parallel_text_wait = Some(wait);
+                    if !update(SceneUpdate::ParallelTextVisible {
+                        id: wait.id,
+                        parallel: false,
+                    }) {
+                        return false;
+                    }
+                }
                 executed.push(0x64);
             }
             Ok(ScriptStepOutcome::Control(StepOutcome::AtEndOfBody)) if !is_opening => return true,

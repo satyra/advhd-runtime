@@ -770,6 +770,9 @@ fn start(
                                     "unused choices before autosave marker"
                                 );
                             }
+                            journal
+                                .borrow_mut()
+                                .observe_marker_boundary(script, pc, ordinal, enabled);
                             if replaying.get() && !restored {
                                 return true;
                             }
@@ -777,15 +780,45 @@ fn start(
                                 replaying.set(false);
                                 pacing.reset();
                             }
-                            events
+                            let target = journal.borrow().at_target();
+                            if target {
+                                assert_eq!(
+                                    (script, pc, ordinal),
+                                    (
+                                        restore_script.as_str(),
+                                        restore_to as usize,
+                                        restore_marker as u32
+                                    ),
+                                    "autosave journal marker identity changed"
+                                );
+                                events.quiet.set(false);
+                            }
+                            // The marker frame and its exact journal cut travel atomically.
+                            let boundary = if journal.borrow().marker_boundary_enabled() {
+                                format!(
+                                    "\t{}\t{}",
+                                    journal.borrow().requires_input_replay(),
+                                    journal.borrow().snapshot().unwrap_or_default()
+                                )
+                            } else {
+                                String::new()
+                            };
+                            let sent = events
                                 .send((
                                     format!(
-                                        "B\t{script}\t{pc}\t{}\t{ordinal}",
-                                        enabled && !restored
+                                        "B\t{script}\t{pc}\t{}\t{ordinal}{boundary}",
+                                        enabled && !restored && !journal_restore.get()
                                     ),
                                     Some(render()),
                                 ))
-                                .is_ok()
+                                .is_ok();
+                            if target {
+                                journal.borrow_mut().finish_restore();
+                                journal_restore.set(false);
+                                pacing.reset();
+                                let _ = events.send(("O".into(), None));
+                            }
+                            sent
                         }
                         advhd_probe::SceneUpdate::Choice {
                             script,
