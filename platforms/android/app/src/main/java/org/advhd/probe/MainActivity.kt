@@ -134,6 +134,9 @@ class MainActivity : Activity() {
     private var dialogueHidden = false
     private var dataActionsDisabled = false
     private var parallelTextDisplayed = false
+    private var parallelCheckpointPublished = false
+    private val parallelCheckpointBlocked: Boolean
+        get() = parallelTextDisplayed && !(parallelCheckpointPublished && checkpointRequiresJournal && checkpointJournal.isNotEmpty() && checkpointImage != null)
     private var callbackCheckpointBlocked = false
     private var callbackRequiresJournal = false
     private var checkpointMarkerIdentity = ""
@@ -150,6 +153,7 @@ class MainActivity : Activity() {
     }
 
     private fun invalidateJournalBoundary() {
+        parallelCheckpointPublished = false
         checkpointMarkerIdentity = ""
         checkpointJournal = ""
         checkpointImage = null
@@ -457,7 +461,7 @@ class MainActivity : Activity() {
                     false
                 } else if (action in 431..440) {
                     val slot = dataSlotAt(dataPage, action - 431)
-                    if (page == 4) waitId != null && !parallelTextDisplayed && !callbackCheckpointBlocked && !dataActionsDisabled
+                    if (page == 4) waitId != null && !parallelCheckpointBlocked && !callbackCheckpointBlocked && !dataActionsDisabled
                     else !dataActionsDisabled && slot != null && checkpointPc(slot) != null
                 } else true
             }) { action ->
@@ -982,7 +986,7 @@ class MainActivity : Activity() {
     }
 
     private fun saveCheckpoint(slot: Int) {
-        if (restoringJournal || dataActionsDisabled || parallelTextDisplayed || callbackCheckpointBlocked) return
+        if (restoringJournal || dataActionsDisabled || parallelCheckpointBlocked || callbackCheckpointBlocked) return
         val pc = currentPc ?: return
         val name = if (animationWait) "" else speaker.text.toString()
         val text = if (animationWait) "动画等待 · $currentScript PC$pc" else (if (textReveal != null) revealingText else subtitle.text).toString()
@@ -1068,7 +1072,7 @@ class MainActivity : Activity() {
     }
 
     private fun chooseCheckpoint(save: Boolean) {
-        if (dataActionsDisabled || (save && (parallelTextDisplayed || callbackCheckpointBlocked))) return
+        if (dataActionsDisabled || (save && (parallelCheckpointBlocked || callbackCheckpointBlocked))) return
         val slots = (1..90).filter { save || checkpointPc(it) != null }
         if (slots.isEmpty()) {
             status.text = "没有可读取的存档"
@@ -1161,6 +1165,7 @@ class MainActivity : Activity() {
         messageMenu.isEnabled = true
         dataActionsDisabled = false
         parallelTextDisplayed = false
+        parallelCheckpointPublished = false
         callbackCheckpointBlocked = false
         callbackRequiresJournal = false
         checkpointMarkerIdentity = ""
@@ -1677,7 +1682,7 @@ class MainActivity : Activity() {
                                 if (waitId != null) "点击字幕继续" else "当前片段已结束"
                             subtitle.isClickable = waitId != null
                             parallelTextDisplayed = fields[5].toBooleanStrict()
-                            saveButton.isEnabled = !dataActionsDisabled && !parallelTextDisplayed && !callbackCheckpointBlocked
+                            saveButton.isEnabled = !dataActionsDisabled && !parallelCheckpointBlocked && !callbackCheckpointBlocked
                             messageMenu.invalidate()
                             scheduleAutomaticAdvance()
                         }
@@ -1685,14 +1690,14 @@ class MainActivity : Activity() {
                             val fields = event.split('\t')
                             gesturesDisabled = fields[1].toBooleanStrict()
                             dataActionsDisabled = fields[2].toBooleanStrict()
-                            saveButton.isEnabled = !dataActionsDisabled && waitId != null && !parallelTextDisplayed && !callbackCheckpointBlocked
+                            saveButton.isEnabled = !dataActionsDisabled && waitId != null && !parallelCheckpointBlocked && !callbackCheckpointBlocked
                             loadButton.isEnabled = !dataActionsDisabled
                             messageMenu.invalidate()
                         }
                         "L" -> {
                             callbackRequiresJournal = !event.substringAfter('\t').toBooleanStrict()
                             callbackCheckpointBlocked = checkpointRequiresJournal && checkpointJournal.isEmpty()
-                            saveButton.isEnabled = !dataActionsDisabled && waitId != null && !parallelTextDisplayed && !callbackCheckpointBlocked
+                            saveButton.isEnabled = !dataActionsDisabled && waitId != null && !parallelCheckpointBlocked && !callbackCheckpointBlocked
                             messageMenu.invalidate()
                         }
                         "W" -> {
@@ -1706,7 +1711,7 @@ class MainActivity : Activity() {
                             waitId = fields[1].toLong()
                             subtitle.visibility = if (dialogueHidden) android.view.View.INVISIBLE else android.view.View.VISIBLE
                             subtitle.isClickable = true
-                            saveButton.isEnabled = !dataActionsDisabled && !parallelTextDisplayed && !callbackCheckpointBlocked
+                            saveButton.isEnabled = !dataActionsDisabled && !parallelCheckpointBlocked && !callbackCheckpointBlocked
                             status.text = "真实脚本 · PC $currentPc · 点击字幕继续"
                             messageMenu.invalidate()
                             scheduleAutomaticAdvance()
@@ -1766,7 +1771,14 @@ class MainActivity : Activity() {
                             checkpointImage = if (checkpointRequiresJournal && checkpointJournal.isNotEmpty())
                                 (background.drawable as BitmapDrawable).bitmap.copy(Bitmap.Config.ARGB_8888, false) else null
                             callbackCheckpointBlocked = checkpointRequiresJournal && checkpointJournal.isEmpty()
-                            saveButton.isEnabled = waitId != null && !dataActionsDisabled && !parallelTextDisplayed && !callbackCheckpointBlocked
+                            saveButton.isEnabled = waitId != null && !dataActionsDisabled && !parallelCheckpointBlocked && !callbackCheckpointBlocked
+                            messageMenu.invalidate()
+                        }
+                        "PS" -> {
+                            check(waitId == event.substringAfter('\t').toLong() && parallelTextDisplayed) { "并行存档边界与正文不匹配" }
+                            check(checkpointRequiresJournal && checkpointJournal.isNotEmpty() && checkpointImage != null) { "并行存档缺少完整发布状态" }
+                            parallelCheckpointPublished = true
+                            saveButton.isEnabled = !dataActionsDisabled && !callbackCheckpointBlocked
                             messageMenu.invalidate()
                         }
                         "O" -> {
@@ -2031,7 +2043,7 @@ class MainActivity : Activity() {
                 2 -> waitId != null && !gesturesDisabled && (displayedWasSeen || settings.getBoolean("skip_all", false))
                 3 -> waitId != null && !gesturesDisabled
                 4 -> waitId != null && lastVoiceEvent != null
-                7, 9 -> waitId != null && !dataActionsDisabled && !parallelTextDisplayed && !callbackCheckpointBlocked
+                7, 9 -> waitId != null && !dataActionsDisabled && !parallelCheckpointBlocked && !callbackCheckpointBlocked
                 8 -> waitId != null && !dataActionsDisabled && checkpointPc(0) != null
                 10 -> waitId != null && !dataActionsDisabled && (1..90).any { checkpointPc(it) != null }
                 else -> false
@@ -2191,7 +2203,7 @@ class MainActivity : Activity() {
                 speaker.visibility = if (speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
             } else messageAction(6)
             1 -> if (!dialogueHidden) messageAction(1)
-            2 -> if (!dialogueHidden && !dataActionsDisabled && !parallelTextDisplayed && !callbackCheckpointBlocked) messageAction(9)
+            2 -> if (!dialogueHidden && !dataActionsDisabled && !parallelCheckpointBlocked && !callbackCheckpointBlocked) messageAction(9)
             3 -> if (!dialogueHidden && !dataActionsDisabled && (1..90).any { checkpointPc(it) != null }) messageAction(10)
         }
         return true

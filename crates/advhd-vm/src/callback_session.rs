@@ -42,6 +42,15 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         let Some(instruction) = self.active_instruction()? else {
             return Ok(());
         };
+        // The verified callback-created E6 root must reach a timer/text wait
+        // before yielding ownership. Returning to another body in that first
+        // dispatch has not been established by the lifecycle oracle.
+        if instruction.opcode == 0x05
+            && self.parallel.is_some()
+            && !self.parallel_child_dispatch_active()
+        {
+            return Err(SessionError::UnsupportedCallbackContext { pc: instruction.pc });
+        }
         if instruction.opcode == 0x16 && !matches!(instruction.operands, [0, 0] | [0, 1]) {
             return Err(SessionError::UnsupportedCallbackInstruction {
                 pc: instruction.pc,
@@ -82,6 +91,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 | 0x68
                 | 0x6e
                 | 0x71
+                | 0xe6
         ) {
             Ok(())
         } else {

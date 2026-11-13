@@ -116,6 +116,7 @@ fn start(
         let deferred_advance = Cell::new(None);
         let deferred_animation_advance = Cell::new(None);
         let parallel_text_id = Cell::new(None);
+        let parallel_checkpoint_id = Cell::new(None);
         let idle_text_id = Cell::new(None);
         let pacing = FramePacing::default();
         let send_motion = |pc, frame, started: Instant, logical_ms: Option<u64>| {
@@ -260,6 +261,12 @@ fn start(
                         && ((!journal_restore.get() && !replaying.get()) || target)
                     {
                         send_snapshot(&events, &journal.borrow(), "T");
+                        if parallel_checkpoint_id.get() == Some(wait.id)
+                            && journal.borrow().window_effects_enabled()
+                            && journal.borrow().available()
+                        {
+                            let _ = events.send((format!("PS\t{}", wait.id), None));
+                        }
                     }
                     if target {
                         journal.borrow_mut().finish_restore();
@@ -566,12 +573,17 @@ fn start(
                             };
                             send_motion(pc, frame, started, None)
                         }
-                        advhd_probe::SceneUpdate::ParallelTextVisible { id, parallel } => {
+                        advhd_probe::SceneUpdate::ParallelTextVisible {
+                            id,
+                            parallel,
+                            root_checkpoint,
+                        } => {
                             // A later page's scene can depend on this page's idle
                             // ticks without any animation-interrupting input.
                             journal.borrow_mut().mark_timed_text();
                             idle_text_id.set(Some(id));
                             parallel_text_id.set(parallel.then_some(id));
+                            parallel_checkpoint_id.set(root_checkpoint.then_some(id));
                             true
                         }
                         advhd_probe::SceneUpdate::AnimationWait {
@@ -1187,7 +1199,7 @@ fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
             complete,
             ..
         } => format!("transition:{pc}:{}:{complete}", progress.to_bits()),
-        ParallelTextVisible { id, parallel } => format!("visible:{id}:{parallel}"),
+        ParallelTextVisible { id, parallel, .. } => format!("visible:{id}:{parallel}"),
         PollParallelText { id, .. } => format!("poll:{id}"),
         TextWaitRemaining { id, clear_page, .. } => format!("remaining:{id}:{clear_page}"),
         AnimationWait { script, pc, id, .. } => format!("animation-wait:{script}:{pc}:{id}"),

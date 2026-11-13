@@ -534,6 +534,8 @@ pub enum SceneUpdate<'a> {
     ParallelTextVisible {
         id: u64,
         parallel: bool,
+        /// A published root T can replay the active E6 from this exact boundary.
+        root_checkpoint: bool,
     },
     PollParallelText {
         id: u64,
@@ -2390,6 +2392,7 @@ pub fn run_scene_probe_with_lazy_frames(
                             if !update(SceneUpdate::ParallelTextVisible {
                                 id: wait.id,
                                 parallel: false,
+                                root_checkpoint: false,
                             }) || !update(SceneUpdate::TextWaitRemaining {
                                 id: wait.id,
                                 clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
@@ -2405,6 +2408,7 @@ pub fn run_scene_probe_with_lazy_frames(
                             if !update(SceneUpdate::ParallelTextVisible {
                                 id: wait.id,
                                 parallel: false,
+                                root_checkpoint: false,
                             }) || !update(SceneUpdate::TextWaitRemaining {
                                 id: wait.id,
                                 clear_page: false,
@@ -2823,6 +2827,7 @@ pub fn run_scene_probe_with_lazy_frames(
                 if !update(SceneUpdate::ParallelTextVisible {
                     id: wait.id,
                     parallel: false,
+                    root_checkpoint: false,
                 }) || !update(SceneUpdate::TextWaitRemaining {
                     id: wait.id,
                     clear_page: matches!(result, TextAdvance::StillWaiting { .. })
@@ -2958,6 +2963,7 @@ pub fn run_scene_probe_with_lazy_frames(
                 && !update(SceneUpdate::ParallelTextVisible {
                     id: wait.id,
                     parallel: vm.parallel_active(),
+                    root_checkpoint: vm.parallel_active() && !vm.parallel_child_dispatch_active(),
                 })
             {
                 return false;
@@ -3074,6 +3080,7 @@ pub fn run_scene_probe_with_lazy_frames(
                     if !update(SceneUpdate::ParallelTextVisible {
                         id: wait.id,
                         parallel: false,
+                        root_checkpoint: false,
                     }) {
                         return false;
                     }
@@ -3311,6 +3318,7 @@ pub fn run_scene_probe_with_lazy_frames(
                     if !update(SceneUpdate::ParallelTextVisible {
                         id: wait.id,
                         parallel: false,
+                        root_checkpoint: false,
                     }) {
                         return false;
                     }
@@ -3531,6 +3539,7 @@ pub fn run_scene_probe_with_lazy_frames(
                         if !update(SceneUpdate::ParallelTextVisible {
                             id: wait.id,
                             parallel: false,
+                            root_checkpoint: false,
                         }) {
                             return false;
                         }
@@ -3940,6 +3949,7 @@ pub fn run_scene_probe_with_lazy_frames(
                     if !update(SceneUpdate::ParallelTextVisible {
                         id: wait.id,
                         parallel: false,
+                        root_checkpoint: false,
                     }) {
                         return false;
                     }
@@ -4042,6 +4052,7 @@ pub fn run_scene_probe_with_lazy_frames(
                     if !update(SceneUpdate::ParallelTextVisible {
                         id: wait.id,
                         parallel: false,
+                        root_checkpoint: false,
                     }) {
                         return false;
                     }
@@ -4194,6 +4205,7 @@ pub fn run_scene_probe_with_lazy_frames(
                     if !update(SceneUpdate::ParallelTextVisible {
                         id: wait.id,
                         parallel: false,
+                        root_checkpoint: false,
                     }) {
                         return false;
                     }
@@ -4225,6 +4237,7 @@ pub fn run_scene_probe_with_lazy_frames(
                     if !update(SceneUpdate::ParallelTextVisible {
                         id: wait.id,
                         parallel: false,
+                        root_checkpoint: false,
                     }) {
                         return false;
                     }

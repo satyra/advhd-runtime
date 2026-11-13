@@ -137,6 +137,8 @@ enum FixtureKind {
     AnimationDuringTextEarly,
     ParallelCallbackImmediate,
     ParallelCallbackTimer,
+    CallbackCreatesParallelTimer,
+    CallbackCreatesParallelText,
     CrossOldShake,
     CrossStopShake,
     CrossStopShakeText,
@@ -196,7 +198,11 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     );
     let timers = matches!(
         timer,
-        FixtureKind::BeforeText | FixtureKind::DuringText | FixtureKind::CrossOldShakeTimer
+        FixtureKind::BeforeText
+            | FixtureKind::DuringText
+            | FixtureKind::CrossOldShakeTimer
+            | FixtureKind::CallbackCreatesParallelTimer
+            | FixtureKind::CallbackCreatesParallelText
     );
     let mut files = OpeningFiles::from_env();
     let mut bytes = fs::read(&files.opening).unwrap();
@@ -311,8 +317,21 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         if before_animation {
             playback.extend(animation_wait(b"st03", b"OLD", 2));
         }
-        if timer == FixtureKind::BeforeText {
-            playback.extend(timer_create(b"old", 3.0));
+        if timer == FixtureKind::BeforeText
+            || matches!(
+                timer,
+                FixtureKind::CallbackCreatesParallelTimer
+                    | FixtureKind::CallbackCreatesParallelText
+            )
+        {
+            playback.extend(timer_create(
+                b"old",
+                if timer == FixtureKind::BeforeText {
+                    3.0
+                } else {
+                    8.0
+                },
+            ));
             playback.extend(timer_wait(b"old"));
         }
         playback.push(0x06);
@@ -466,13 +485,59 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         timer,
         FixtureKind::ParallelCallbackImmediate | FixtureKind::ParallelCallbackTimer
     );
-    if !parallel_callback {
+    let inside_callback = matches!(
+        timer,
+        FixtureKind::CallbackCreatesParallelTimer | FixtureKind::CallbackCreatesParallelText
+    );
+    if inside_callback {
+        callback = vec![0xe6; 9];
+        callback.extend(timer_create(b"prefix", 0.3));
+        callback.extend(timer_wait(b"prefix"));
+        callback.extend([0x0b, 0xb6, 3, 1]); // temporary flag950
+        let split = callback.len();
+        callback.extend(timer_create(b"tail", 0.4));
+        callback.extend(timer_wait(b"tail"));
+        callback.extend([0x01, 2]);
+        callback.extend(950u16.to_le_bytes());
+        callback.extend(1.0f32.to_le_bytes());
+        let trap_patch = callback.len();
+        callback.extend([0; 8]);
+        let capture = callback.len();
+        callback.extend([0x64, 0]);
+        callback.extend([0x0b, 0xb7, 3, 1]); // flag951 only after prefix gate
+        let end = callback.len();
+        callback[1..5].copy_from_slice(&(split as u32).to_le_bytes());
+        callback[5..9].copy_from_slice(&(end as u32).to_le_bytes());
+        if timer == FixtureKind::CallbackCreatesParallelTimer {
+            callback.extend(timer_create(b"callbackroot", 0.6));
+            callback.extend(timer_wait(b"callbackroot"));
+        } else {
+            callback.push(0x14);
+            callback.extend(0u32.to_le_bytes());
+            callback.extend(b"char\0Callback E6 root%K%P\0\0");
+        }
+        callback.extend([0x01, 2]);
+        callback.extend(951u16.to_le_bytes());
+        callback.extend(1.0f32.to_le_bytes());
+        let root_trap_patch = callback.len();
+        callback.extend([0; 8]);
+        callback.push(5);
+        let trap = callback.len();
+        callback.push(0xff);
+        callback[trap_patch..trap_patch + 4].copy_from_slice(&(trap as u32).to_le_bytes());
+        callback[root_trap_patch..root_trap_patch + 4]
+            .copy_from_slice(&(trap as u32).to_le_bytes());
+        println!("round110 {timer:?} E6@0 child9 split{split} end{end} capture{capture} trap{trap} prefix0.3 tail0.4 root0.6/14 oldroot8 flags950/951 bytes={callback:02x?}");
+    }
+    if !parallel_callback && !inside_callback {
         callback.push(0x14);
         callback.extend(0u32.to_le_bytes());
         callback.extend(b"char\0Callback%K%P\0\0");
     }
     let callback_wait_pc = callback.len();
-    callback.push(0x05);
+    if !inside_callback {
+        callback.push(0x05);
+    }
     if parallel_callback {
         println!("round109 {timer:?} callback_flag_write_pc=0 callback_return_pc={callback_wait_pc} callback_bytes={callback:02x?}");
     }
@@ -640,6 +705,8 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         let early_export = match timer {
             FixtureKind::ParallelCallbackImmediate => Some("round109-e6-immediate"),
             FixtureKind::ParallelCallbackTimer => Some("round109-e6-timer"),
+            FixtureKind::CallbackCreatesParallelTimer => Some("round110-callback-e6-timer"),
+            FixtureKind::CallbackCreatesParallelText => Some("round110-callback-e6-text"),
             FixtureKind::CrossOldShake => Some("round107-old-shake"),
             FixtureKind::CrossStopShake => Some("round108-old-shake-stop"),
             FixtureKind::CrossStopShakeText => Some("round108-shake-stop-text"),
@@ -2008,5 +2075,74 @@ fn parallel_child_callbacks_preserve_root_text_and_resume() {
         assert_eq!(pages.get(), 3);
         assert!(input.get());
         assert!(proof_tail.get());
+    }
+}
+
+#[test]
+#[ignore = "original resources callback creates E6 lifecycle"]
+fn callback_creates_parallel_and_returns_through_old_root_timer() {
+    for kind in [
+        FixtureKind::CallbackCreatesParallelTimer,
+        FixtureKind::CallbackCreatesParallelText,
+    ] {
+        let (files, _fixture, _) = fixture_variant(false, kind);
+        let ticks = Cell::new(0u32);
+        let pages = Cell::new(0u32);
+        let proof = Cell::new(false);
+        let callback_page = Cell::new(false);
+        assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+            &files,
+            ProbeScope {
+                delegate_audio_playback: true,
+                retain_history_checkpoints: false,
+                ..ProbeScope::through_composited_transitions()
+            },
+            |text, wait, can_continue, _| {
+                let script = String::from_utf16(&text.script).unwrap();
+                println!(
+                    "round110 {kind:?} {script} T{} tick{}",
+                    wait.next_pc,
+                    ticks.get()
+                );
+                if script == "CALLBACK_TEST" {
+                    assert_eq!(kind, FixtureKind::CallbackCreatesParallelText);
+                    assert!(!callback_page.replace(true));
+                    assert_eq!(wait.next_pc, 109);
+                    assert_eq!(ticks.get(), 125);
+                    return can_continue;
+                }
+                assert_eq!(script, "CO_01");
+                let page = pages.get();
+                pages.set(page + 1);
+                assert!(proof.get());
+                assert_eq!(ticks.get(), [501, 501, 578][page as usize]);
+                assert_eq!(wait.next_pc, [2278, 2323, 3301][page as usize]);
+                page < 2 && can_continue
+            },
+            |_| {},
+            |event| {
+                match event {
+                    SceneUpdate::Tick(_) | SceneUpdate::EffectTick(_) => {
+                        ticks.set(ticks.get() + 1);
+                        assert!(ticks.get() < 1500);
+                    }
+                    SceneUpdate::PollParallelText { advance, .. } => *advance = ticks.get() >= 300,
+                    SceneUpdate::PollAnimationWait { advance, .. } => *advance = false,
+                    SceneUpdate::Capture { .. } if ticks.get() > 150 && pages.get() == 0 => {
+                        assert!(!proof.replace(true));
+                        assert_eq!(ticks.get(), 170);
+                        println!("round110 {kind:?} original01 flag950 gate passed E6 tail capture tick{}", ticks.get());
+                    }
+                    _ => {}
+                }
+                true
+            }
+        ));
+        assert_eq!(pages.get(), 3);
+        assert!(proof.get());
+        assert_eq!(
+            callback_page.get(),
+            kind == FixtureKind::CallbackCreatesParallelText
+        );
     }
 }

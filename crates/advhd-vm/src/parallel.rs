@@ -245,6 +245,7 @@ pub(crate) struct ParallelExecution<'p, 'b> {
 struct RootCursor<'p, 'b> {
     pc: usize,
     frames: Vec<(&'p crate::NativeProgram<'b>, usize)>,
+    callback_frames: Vec<usize>,
     timer: std::collections::VecDeque<crate::timer_session::TimerWait>,
     text: Option<crate::TextWait>,
 }
@@ -274,10 +275,21 @@ impl crate::NativeScriptVm<'_, '_> {
     /// Both cursors operate on the same control registers and scene.
     pub fn begin_parallel(&mut self) -> Result<(), ParallelExecutionError> {
         let pc = self.control.pc;
-        if self.callback_batch
-            || self.parallel.is_some()
-            || !self.frames.is_empty()
-            || self.parallel_wait_pending()
+        // round110 native lifecycle: an ordinary root callback may create E6
+        // while older context0 timers remain registered. Its return frame stays
+        // with the root cursor; the freshly loaded child has no call frames.
+        let callback_root = self.callback_batch
+            && self.frames.len() == 1
+            && self.callback_frames == [1]
+            && self.callback_text_waits.is_empty();
+        if self.parallel.is_some()
+            || (!callback_root && (!self.frames.is_empty() || self.callback_active_context()))
+            || (callback_root
+                && (self.parallel_other_wait()
+                    || self.has_pending_shake_wait()
+                    || self.timers.waiting.iter().any(|wait| wait.accepts_input)))
+            || self.transition.waiting
+            || (!callback_root && self.parallel_wait_pending())
         {
             return Err(ParallelExecutionError::UnsupportedContext { pc });
         }
@@ -434,6 +446,7 @@ impl crate::NativeScriptVm<'_, '_> {
                 self.control.program = parallel.program;
                 self.control.pc = root.pc;
                 self.frames = root.frames;
+                self.callback_frames = root.callback_frames;
                 self.timers.waiting = root.timer;
                 self.pending_text = root.text;
                 self.parallel = None;
@@ -459,7 +472,8 @@ impl crate::NativeScriptVm<'_, '_> {
                     }
                     return Err(ParallelExecutionError::UnsupportedContext { pc });
                 }
-                if first && unsupported_first_wait
+                if first && self.callback_batch
+                    || first && unsupported_first_wait
                     || dispatch.cancel_child_events && unsupported_cancel_wait
                     || dispatch.cancel_child_events && !self.frames.is_empty()
                 {
@@ -469,6 +483,7 @@ impl crate::NativeScriptVm<'_, '_> {
                     parallel.root = Some(RootCursor {
                         pc,
                         frames: std::mem::take(&mut self.frames),
+                        callback_frames: std::mem::take(&mut self.callback_frames),
                         timer: std::mem::take(&mut self.timers.waiting),
                         text: self.pending_text.take(),
                     });
@@ -721,6 +736,7 @@ mod tests {
             root: Some(RootCursor {
                 pc: 0,
                 frames: vec![],
+                callback_frames: vec![],
                 timer: std::collections::VecDeque::from([crate::timer_session::TimerWait {
                     name: vec![116],
                     accepts_input: false,
@@ -808,6 +824,7 @@ mod tests {
             root: Some(RootCursor {
                 pc: 0,
                 frames: vec![],
+                callback_frames: vec![],
                 timer: waits.clone(),
                 text: None,
             }),
@@ -849,6 +866,7 @@ mod tests {
             root: Some(RootCursor {
                 pc: wait.next_pc,
                 frames: Vec::new(),
+                callback_frames: Vec::new(),
                 timer: Default::default(),
                 text: Some(wait),
             }),

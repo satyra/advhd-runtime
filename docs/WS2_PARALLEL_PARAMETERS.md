@@ -52,3 +52,8 @@ E6@0x18F0 的两个 u32 为 0x19F6 和 0x1A68，原字节 F6 19 00 00 68 1A 00 0
 ## round109 子流callback跨批次
 
 已选定context1子流可派发ready PNA callback，并在yield后保存活动外部正文与独立调用栈；phase按原数值PC判断，旧子timer和主正文等待各自保留。已验证同批return与timer跨yield的真实资源路径，并补宿主节拍。活动并行中途存档、callback内部再建E6、AUTOREMOVE及外正文取消仍保留诊断。新J6能力与旧J5调度隔离，详见[交叉调度与窗口时钟记录](E6_CALLBACK_AND_LUA_WINDOW.md)。
+
+
+## round110：callback根创建E6及保存边界
+
+原46BA70和完整外调度实跑三组确认普通单帧callback可创建E6，根保留caller栈、child空栈；新root等待完成不能清旧context0 timer。共享VM按已证范围保留/恢复callback帧归属，旧可点击timer、旧text/PNA/effect及嵌套仍拒绝。原保存路径另确证序列化活动E6的phase/force/split/end与当前子正文及栈；自有Runtime本轮只保存已发布根T的J6原子边界，不宣称任意相位商业存档互通。全部参数、原码隔离边界与Android证据见[round110记录](E6_ACTIVE_SAVE_AND_CALLBACK_PARALLEL.md)。

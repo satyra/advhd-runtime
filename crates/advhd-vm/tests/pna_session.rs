@@ -1430,3 +1430,271 @@ fn parallel_child_callback_text_retains_root_wait_and_reblocks_on_old_child_time
         wide(b"Callback").unwrap()
     );
 }
+
+fn exercise_callback_created_parallel(tail_text: bool, root_text: bool, nested_child: bool) {
+    // round110-e6-inside-callback-lifecycle-oracle: context0 callback retains
+    // its caller frame while a new independent context1 cursor drains E6.
+    let mut bytes = callback_playback(b'a', 0, b"CB");
+    bytes.extend(timer_create(b'o', 4.0));
+    bytes.extend(timer_wait(b'o'));
+    bytes.push(0xff);
+    let root = NativeProgram::decode(&bytes, 20).unwrap();
+    let mut cb = vec![0xe6; 9];
+    if nested_child {
+        cb.extend(callback_playback(b'c', 0, b"NEST"));
+    }
+    cb.extend(timer_create(b'p', 0.1));
+    cb.extend(timer_wait(b'p'));
+    cb.extend([0x0b, 0, 0, 1]);
+    let split = cb.len();
+    if tail_text {
+        cb.extend(callback_text(b"Tail%K%P"));
+    } else {
+        cb.extend(timer_create(b't', 0.2));
+        cb.extend(timer_wait(b't'));
+    }
+    cb.extend([0x0b, 1, 0, 1]);
+    let end = cb.len();
+    cb[1..5].copy_from_slice(&(split as u32).to_le_bytes());
+    cb[5..9].copy_from_slice(&(end as u32).to_le_bytes());
+    if root_text {
+        cb.extend(callback_text(b"Callback root%K%P"));
+    } else {
+        cb.extend(timer_create(b'r', 0.3));
+        cb.extend(timer_wait(b'r'));
+    }
+    let callback_return = cb.len();
+    cb.push(5);
+    let callback = NativeProgram::decode(&cb, 30).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&root, vec![false; 2], 0).unwrap(), 3);
+    let mut nested_bytes = timer_create(b'n', 0.05);
+    nested_bytes.extend(timer_wait(b'n'));
+    nested_bytes.push(5);
+    let nested = NativeProgram::decode(&nested_bytes, 10).unwrap();
+    let mut scene = callback_wait_scene();
+    let mut host = Host::default();
+    let mut text_host = CallbackTextHost::default();
+    let mut text = TextState::default();
+    text.read_lines.insert(vec![83], ReadLines::new(1));
+    vm.step_pna_playback(&mut scene, &mut host, LIMITS, 16)
+        .unwrap();
+    vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+    vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+    make_callback_ready(&mut vm, &mut scene);
+    vm.dispatch_ready_pna_callback(|_| Some(&callback)).unwrap();
+    vm.validate_callback_instruction().unwrap();
+    vm.begin_parallel().unwrap();
+    if root_text {
+        vm.step_text(&mut text, &mut text_host, &[83]).unwrap();
+    } else {
+        vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+        vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+    }
+    assert_eq!(vm.depth(), 1);
+    assert_eq!(vm.control().pc(), callback_return);
+    assert!(vm
+        .dispatch_parallel_batch(&mut ParallelNoTransition)
+        .unwrap());
+    assert_eq!(vm.depth(), 0);
+    assert!(!vm.callback_active_context());
+    if nested_child {
+        vm.step_pna_playback(&mut scene, &mut host, LIMITS, 16)
+            .unwrap();
+    }
+    vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+    vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+    vm.observe_parallel_batch().unwrap();
+    assert!(!vm
+        .dispatch_parallel_batch(&mut ParallelNoTransition)
+        .unwrap());
+    vm.observe_parallel_batch().unwrap();
+    if nested_child {
+        make_callback_ready(&mut vm, &mut scene);
+        assert!(vm
+            .dispatch_parallel_batch(&mut ParallelNoTransition)
+            .unwrap());
+        vm.dispatch_ready_pna_callback(|_| Some(&nested)).unwrap();
+        vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+        vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+        assert_eq!(vm.depth(), 1);
+        assert!(vm.callback_active_context());
+        vm.observe_parallel_batch().unwrap();
+        // Native parent-child oracle: completing the nested timer alone
+        // cannot consume the older context1 prefix registration.
+        vm.advance_timers(50);
+        vm.consume_timer_events();
+        assert!(!vm
+            .dispatch_parallel_batch(&mut ParallelNoTransition)
+            .unwrap());
+        assert_eq!(vm.depth(), 1);
+        vm.observe_parallel_batch().unwrap();
+    }
+    vm.advance_timers(100);
+    vm.consume_timer_events();
+    assert!(vm
+        .dispatch_parallel_batch(&mut ParallelNoTransition)
+        .unwrap());
+    if nested_child {
+        assert!(matches!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::Returned { .. }
+        ));
+        assert_eq!(vm.depth(), 0);
+        assert!(!vm.callback_active_context());
+    }
+    vm.step(|_| None).unwrap();
+    assert!(vm.control().flags()[0]);
+    if tail_text {
+        vm.step_text(&mut text, &mut text_host, &[83]).unwrap();
+    } else {
+        vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+        vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+    }
+    vm.observe_parallel_batch().unwrap();
+    if tail_text {
+        let wait = vm.pending_text().unwrap();
+        vm.advance_text(wait, &mut text_host).unwrap();
+    } else {
+        vm.advance_timers(200);
+        vm.consume_timer_events();
+    }
+    assert!(!vm
+        .dispatch_parallel_batch(&mut ParallelNoTransition)
+        .unwrap());
+    vm.observe_parallel_batch().unwrap();
+    assert!(
+        vm.dispatch_parallel_batch(&mut ParallelNoTransition)
+            .unwrap(),
+        "tail_text={tail_text} root_text={root_text} timer={} text={:?} pc={}",
+        vm.has_pending_timer_wait(),
+        vm.pending_text(),
+        vm.control().pc()
+    );
+    vm.step(|_| None).unwrap();
+    assert!(vm.control().flags()[1]);
+    assert!(vm.parallel_child_at_bound());
+    vm.observe_parallel_batch().unwrap();
+    let mut saved = vm.clone();
+    for timeline in [&mut vm, &mut saved] {
+        assert!(!timeline
+            .dispatch_parallel_batch(&mut ParallelNoTransition)
+            .unwrap());
+        assert!(!timeline.parallel_active());
+        assert_eq!(timeline.depth(), 1);
+        assert!(timeline.callback_active_context());
+        assert_eq!(timeline.control().pc(), callback_return);
+        if root_text {
+            let wait = timeline.pending_text().unwrap();
+            timeline.advance_text(wait, &mut text_host).unwrap();
+        } else {
+            timeline.advance_timers(300);
+            timeline.consume_timer_events();
+        }
+        assert_eq!(
+            timeline.step(|_| None).unwrap(),
+            ScriptStepOutcome::WaitingForTimer
+        );
+        assert_eq!(timeline.depth(), 1);
+        timeline.advance_timers(4000);
+        timeline.consume_timer_events();
+        assert!(matches!(
+            timeline.step(|_| None).unwrap(),
+            ScriptStepOutcome::Returned { .. }
+        ));
+        assert_eq!(timeline.depth(), 0);
+        assert!(!timeline.callback_active_context());
+        assert_eq!(timeline.location().pc, bytes.len() - 1);
+    }
+}
+
+#[test]
+fn callback_created_parallel_preserves_root_frames_and_old_timer_through_full_lifecycle() {
+    for (tail_text, root_text) in [(false, false), (true, false), (false, true)] {
+        exercise_callback_created_parallel(tail_text, root_text, false);
+    }
+}
+
+#[test]
+fn callback_created_parallel_keeps_parent_and_child_callback_stacks_independent() {
+    // round110-e6-parent-child-callback-oracle: both contexts own a callback
+    // frame concurrently; child returns and drains before the parent resumes.
+    exercise_callback_created_parallel(false, false, true);
+}
+
+#[test]
+fn callback_created_parallel_rejects_old_text_and_early_return_before_mutation() {
+    for (old_text, input_timer) in [(false, false), (true, false), (false, true)] {
+        let mut bytes = callback_playback(b'a', 0, b"CB");
+        if old_text {
+            bytes.extend(callback_text(b"Old root%K%P"));
+        } else {
+            bytes.extend(timer_create(b'o', 4.0));
+            let mut wait = timer_wait(b'o');
+            wait[3] = u8::from(input_timer);
+            bytes.extend(wait);
+        }
+        let root = NativeProgram::decode(&bytes, 20).unwrap();
+        let callback = NativeProgram::decode(
+            &[
+                0xe6, 13, 0, 0, 0, 17, 0, 0, 0, 0x0b, 0, 0, 1, 0x0b, 1, 0, 1, 5,
+            ],
+            10,
+        )
+        .unwrap();
+        let mut vm =
+            NativeScriptVm::new(NativeControlVm::new(&root, vec![false; 2], 0).unwrap(), 3);
+        vm.set_timer_input_enabled(true);
+        let mut scene = scene(true);
+        let mut host = CallbackTextHost::default();
+        let mut text = TextState::default();
+        text.read_lines.insert(vec![83], ReadLines::new(1));
+        vm.step_pna_playback(&mut scene, &mut Host::default(), LIMITS, 16)
+            .unwrap();
+        if old_text {
+            vm.step_text(&mut text, &mut host, &[83]).unwrap();
+        } else {
+            vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+            vm.step_timer(wide, TIMER_SETTINGS).unwrap();
+        }
+        make_callback_ready(&mut vm, &mut scene);
+        vm.dispatch_ready_pna_callback(|_| Some(&callback)).unwrap();
+        if old_text || input_timer {
+            assert!(matches!(
+                vm.begin_parallel(),
+                Err(advhd_vm::parallel::ParallelExecutionError::UnsupportedContext { pc: 0 })
+            ));
+            assert!(!vm.parallel_active());
+            assert_eq!(vm.control().pc(), 0);
+            assert_eq!(vm.has_pending_timer_wait(), !old_text);
+            if input_timer {
+                vm.finish_callback_batch();
+                assert!(vm.has_pending_timer_wait());
+                assert_eq!(
+                    vm.step(|_| None).unwrap(),
+                    ScriptStepOutcome::WaitingForTimer
+                );
+                vm.advance_timers(4000);
+                vm.consume_timer_events();
+                assert!(!vm.has_pending_timer_wait());
+                assert_eq!(vm.control().pc(), 0);
+                continue;
+            }
+        } else {
+            vm.begin_parallel().unwrap();
+            assert!(matches!(
+                vm.step(|_| None),
+                Err(advhd_vm::SessionError::UnsupportedCallbackContext { pc: 17 })
+            ));
+            assert!(matches!(
+                vm.dispatch_parallel_batch(&mut ParallelNoTransition),
+                Err(advhd_vm::parallel::ParallelExecutionError::UnsupportedContext { pc: 17 })
+            ));
+            assert!(!vm.parallel_child_dispatch_active());
+            assert_eq!(vm.control().pc(), 17);
+            assert!(vm.has_pending_timer_wait());
+        }
+        assert_eq!(vm.depth(), 1);
+        assert!(vm.callback_batch_active());
+        assert_eq!(vm.control().flags(), &[false, false]);
+    }
+}

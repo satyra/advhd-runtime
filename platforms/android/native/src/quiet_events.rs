@@ -12,7 +12,8 @@ impl QuietEvents {
         if self.quiet.get()
             && matches!(
                 event.0.split('\t').next().unwrap(),
-                "WF" | "T"
+                "PS" | "WF"
+                    | "T"
                     | "W"
                     | "C"
                     | "M"
