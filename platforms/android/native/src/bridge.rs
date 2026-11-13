@@ -542,6 +542,9 @@ fn start(
                             send_motion(pc, frame, started, None)
                         }
                         advhd_probe::SceneUpdate::ParallelTextVisible { id, parallel } => {
+                            // A later page's scene can depend on this page's idle
+                            // ticks without any animation-interrupting input.
+                            journal.borrow_mut().mark_timed_text();
                             idle_text_id.set(Some(id));
                             parallel_text_id.set(parallel.then_some(id));
                             true

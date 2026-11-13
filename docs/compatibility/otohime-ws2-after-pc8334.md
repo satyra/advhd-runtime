@@ -1133,3 +1133,12 @@ AFTER只完成原Lua菜单/回调和启动计划解析，**尚未在Android开�
 原参数/失败/修复/设备完整范围见 [长程验收](../AFTER_LONG_RUN_VALIDATION.md) 和 [效果8规格](../EFFECT8_TRANSITION.md)。最终APK1825448710b93c1eab1941e4ee1b08c7f098dfecfb8b361f6310a2c278b85597。workspace449/0/92ignored、workspace与ARM Clippy通过，独立Python外部输入边界3项通过；新增原资源长程测试须实际启用，不能计入默认通过数。回想继续跳过，原资源留本机，仍仅AdvHD独立模拟器。
 
 最终五篇共享ARM原资源自然结束均通过：Anna467、Iyo480、Claire379、Riri408、Grand186；前四篇各自完成位观察，Grand不编造完成位。Android验收范围为安娜全篇与分段冷读、莉莉前8页及原effect8、旧存档/鉴赏/轮转回归，不能将五篇核心通过写成五篇完整设备验收。最终1825包保留，原prefs/存档字节复原、原18资源不改、真实root缓存保留，临时root及测试产物清理；证据round104-final-cleanup.json。
+
+
+## round105：其余四篇后日谈Android全程及跨页动画冷恢复
+
+最终APK d43fc974093e6207bcb1996e92434a33ee306d2eca7fe39b765329940596a4de，在AdvHD专用LD index10 / emulator-5574完成IYO_14 480、CLAIRE_13 379、RIRI_16 408、GRAND_1_15 186页。独立原字节fixture逐页核对UTF8正文摘要、姓名与line_id，16阶段通过；8处中途存档外部force-stop冷恢复、自然标题及已证实1107/1113/1117完成位冷启保留通过。GRAND不推造完成位。
+
+真实修复：CLAIRE_13的0x47@0x5FDE创建st10/effect01/group1/curve0/indirect_mask0xC0的18秒非阻塞位置动画，0x48@0x600B mode0启动。旧PC-only存档丢弃前页等待时间，导致第126页PC24969首次发布T图像已不一致。现既有ParallelTextVisible触发轨迹必需，沿用J4保存完整idle/input序列，Android保存T的冻结画面；不暂停live动画，不改变J1–J4 token，不补造旧档缺失的时钟。新包该边界存/冷帧hash356355523相同，后续运动继续。
+
+所有8个冷恢复边界hash一致；伊予/莉莉/GRAND的6对无损1280×720图另逐像素一致，克莱尔两点保留hash与JPEG字节校验。音频57次播放进度抽样通过，不等于全量听验。原18包目录仍缺三包，本轮隔离合法资源验收不覆盖缺档目录。参数证据、各PC、轨迹长度、回归及剩余边界见[完整记录](../AFTER_ANDROID_FULL_VALIDATION.md)。回想仍跳过。

@@ -37,3 +37,12 @@ cargo run -p advhd-cli -- inspect-pna 'D:/你合法提取的资源/某个.pna'
 round104新增 `generate_after_unicode_fixture.py`：输入合法原Rio1.arc、advhd-cli路径和本机输出路径，生成限定原ANNA_1_12样本的467页UTF8摘要、位置及短姓名，不分发完整对白。用法、原SHA门控、Rust五篇自然结束测试与Android分段冷恢复边界见 [AFTER_LONG_RUN_VALIDATION](../../docs/AFTER_LONG_RUN_VALIDATION.md)。
 
 独立外部输入边界回归不需要原资源：`python -B -m unittest discover -s tests/compatibility -p test_generate_after_unicode_fixture.py -v`。上方“首个增量”仅记录早期实现范围，当前实际功能应以相应阶段的设备验收记录为准。
+
+
+round105扩展到五篇SHA门控profile，默认仍为安娜。其余四篇的生成命令：
+
+```powershell
+python -B tests/compatibility/generate_after_unicode_fixture.py <本机Rio1.arc> <advhd-cli.exe> <本机输出.json> --script IYO_14
+```
+
+`--script`另支持CLAIRE_13、RIRI_16、GRAND_1_15及ANNA_1_12。独立字段检查包含正文语音槽、CP932控制符、相邻姓名、页序和footer；输出只保留摘要和定位字段。Android `after_full_<1至4>_<prepare|middle|end|title>`分阶段验收，驱动必须在阶段间外部force-stop，并通过`after_round=round105`指定隔离资源目录。每篇两次冷读比较已发布T边界的完整CPU画面与缩略图；时间相关正文保存J4，须等T后的S和恢复结束O，不拿继续运动中的屏幕相位比较。详情及实际结果见[四篇Android验收](../../docs/AFTER_ANDROID_FULL_VALIDATION.md)。

@@ -7,7 +7,7 @@ const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 /// Runs compress idle false polls without changing their ordering.
 pub(crate) struct Journal {
     version: u8,
-    accepted_animation_input: bool,
+    requires_replay: bool,
     runs: Vec<(usize, String)>,
     replay: VecDeque<(usize, String)>,
     restoring: bool,
@@ -80,7 +80,7 @@ impl Journal {
         }
         Ok(Self {
             version,
-            accepted_animation_input: false,
+            requires_replay: false,
             runs: Vec::new(),
             restoring: !encoded.is_empty(),
             replay,
@@ -167,10 +167,15 @@ impl Journal {
         self.observe(&format!("B:{script}:{pc}:{id}"));
     }
     pub fn mark_animation_input_accepted(&mut self) {
-        self.accepted_animation_input = true;
+        self.requires_replay = true;
+    }
+    /// Time spent on earlier animated pages affects later published T/W state,
+    /// even if no gesture interrupted an animation. Preserve those recorded ticks.
+    pub fn mark_timed_text(&mut self) {
+        self.requires_replay = true;
     }
     pub fn requires_input_replay(&self) -> bool {
-        self.accepted_animation_input
+        self.requires_replay
     }
     pub fn exchange_animation_input(&mut self, id: u64, live: bool) -> bool {
         assert!(!self.legacy(), "J1 cannot record animation input decisions");
@@ -242,6 +247,59 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_text_preserves_prior_idle_ticks_without_changing_j1_to_j4_tokens() {
+        let mut fresh = Journal::new("").unwrap();
+        fresh.mark_timed_text();
+        fresh.observe("T:CLAIRE_13:24805:124");
+        assert_eq!(
+            fresh.snapshot_event("T"),
+            "S\tT\ttrue\tJ4;1,T:CLAIRE_13:24805:124="
+        );
+        for version in [1, 2, 3, 4] {
+            let encoded = format!(
+                "J{version};1,visible:124:false=;1,skip=false;1,T:CLAIRE_13:24805:124=;2,poll:124=|skip=false|p:124=false|tick:16=|skip=false;1,poll:124=;1,skip=false;1,p:124=true;1,T:CLAIRE_13:24969:125="
+            );
+            let mut journal = Journal::new(&encoded).unwrap();
+            journal.observe("visible:124:false");
+            journal.exchange("skip", "true");
+            journal.mark_timed_text();
+            journal.observe("T:CLAIRE_13:24805:124");
+            assert!(journal.requires_input_replay());
+            let mut elapsed = 0;
+            for expected in [false, false, true] {
+                journal.observe("poll:124");
+                journal.exchange("skip", "true");
+                let advance = journal.exchange("p:124", "true");
+                assert_eq!(advance, expected.to_string());
+                if !expected {
+                    journal.observe("tick:16");
+                    journal.exchange("skip", "true");
+                    elapsed += 16;
+                }
+            }
+            journal.observe("T:CLAIRE_13:24969:125");
+            assert_eq!(elapsed, 32);
+            assert!(journal.at_target());
+            assert_eq!(journal.snapshot().unwrap(), encoded);
+            assert_eq!(
+                journal.snapshot_event("T"),
+                format!("S\tT\ttrue\t{encoded}")
+            );
+            journal.finish_restore();
+            // Later static pages and temporary unavailable states must not lose
+            // the requirement established by the earlier timed page.
+            journal.observe("T:CLAIRE_13:25139:126");
+            assert!(journal
+                .snapshot_event("T")
+                .starts_with(&format!("S\tT\ttrue\tJ{version};")));
+            assert_eq!(journal.unavailable_snapshot_event(), "S\t-\ttrue\t");
+            journal.disable();
+            assert_eq!(journal.snapshot_event("T"), "S\t-\ttrue\t");
+        }
+    }
+
     #[test]
     fn pc_restore_text_polls_record_natural_wait_before_safe_consumption() {
         let mut journal = Journal::new("").unwrap();
