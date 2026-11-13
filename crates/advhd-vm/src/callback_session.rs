@@ -122,7 +122,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             || self.pending_capture.is_some()
             || self.transition.waiting
             || self.pna_session.has_input_wait()
-            || self.timers.has_input_wait()
+            || (!self.timers.input_enabled && self.timers.has_input_wait())
             || self.has_pending_shake_wait()
         {
             return Err(SessionError::UnsupportedCallbackContext { pc });

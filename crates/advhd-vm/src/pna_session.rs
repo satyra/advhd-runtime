@@ -378,12 +378,13 @@ mod tests {
     }
     #[test]
     fn ready_callback_rejects_input_timer_without_consuming_and_enters_after_completion() {
-        for mode in [0, 1] {
+        for (mode, enabled) in [(0, false), (1, false), (1, true)] {
             let mut bytes = b"\x11t\0\0\0\0\0\0\x12t\0".to_vec();
             bytes.extend([mode, 0, 5]);
             let program = NativeProgram::decode(&bytes, 3).unwrap();
             let target = NativeProgram::decode(&[5], 2).unwrap();
             let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+            vm.set_timer_input_enabled(enabled);
             let settings = crate::TimerSettings {
                 speed: 0,
                 fast: false,
@@ -402,7 +403,7 @@ mod tests {
             });
             let pc = vm.location().pc;
             let saved = vm.clone();
-            if mode == 1 {
+            if mode == 1 && !enabled {
                 assert_eq!(
                     vm.dispatch_ready_pna_callback(|_| panic!("rejected before resolver")),
                     Err(SessionError::UnsupportedCallbackContext { pc })
@@ -420,7 +421,7 @@ mod tests {
                 crate::PnaCallbackDispatch::Called { .. }
             ));
             assert!(vm.pending_pna_callback().is_none());
-            assert_eq!(vm.has_pending_timer_wait(), mode == 0);
+            assert_eq!(vm.has_pending_timer_wait(), mode == 0 || enabled);
         }
     }
 
@@ -531,6 +532,8 @@ mod tests {
                     .push_back(crate::timer_session::TimerWait {
                         name: vec![97],
                         accepts_input: false,
+                        input_order: 0,
+                        input_token: 1u64 << 62,
                     });
                 let drops = Rc::new(RefCell::new(Vec::new()));
                 let mut scene: SceneState<Resource, ()> = SceneState::default();

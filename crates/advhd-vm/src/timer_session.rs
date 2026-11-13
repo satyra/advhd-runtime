@@ -7,6 +7,8 @@ use advhd_script::native_timers::{TimerCreateParameters, TimerWaitParameters};
 pub(crate) struct TimerWait {
     pub(crate) name: Vec<u16>,
     pub(crate) accepts_input: bool,
+    pub(crate) input_order: u64,
+    pub(crate) input_token: u64,
 }
 
 #[derive(Default, Clone)]
@@ -14,6 +16,8 @@ pub(crate) struct TimerSession {
     bank: TimerBank,
     pub(crate) waiting: VecDeque<TimerWait>,
     events: VecDeque<Vec<u16>>,
+    pub(crate) input_enabled: bool,
+    next_input_token: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -39,6 +43,29 @@ impl TimerSession {
 }
 
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
+    /// The host opts new journals into native type-2 input selection. Legacy
+    /// journals keep their original animation boundaries and callback guards.
+    pub fn set_timer_input_enabled(&mut self, enabled: bool) {
+        self.timers.input_enabled = enabled;
+    }
+
+    pub(crate) fn first_input_timer(&self) -> Option<(usize, u64, u64)> {
+        if !self.timers.input_enabled {
+            return None;
+        }
+        self.timers
+            .waiting
+            .iter()
+            .enumerate()
+            .find(|(_, wait)| wait.accepts_input)
+            .map(|(index, wait)| (index, wait.input_order, wait.input_token))
+    }
+
+    pub(crate) fn consume_input_timer(&mut self, index: usize) {
+        let wait = self.timers.waiting.remove(index).unwrap();
+        self.timers.bank.remove(&wait.name);
+    }
+
     /// Single-context empty-callback subset. Name conversion and substitution
     /// are explicit host work, not an assumed UTF-8 interpretation of WS2.
     pub fn step_timer<E>(
@@ -116,9 +143,21 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     self.timers.bank.scale(&name, scale);
                 }
                 if parameters.mode != 0xff {
+                    let accepts_input = parameters.mode != 0;
+                    let input_token = if accepts_input {
+                        let token = (1u64 << 62) | self.timers.next_input_token;
+                        self.timers.next_input_token += 1;
+                        token
+                    } else {
+                        0
+                    };
                     self.timers.waiting.push_back(TimerWait {
                         name,
-                        accepts_input: parameters.mode != 0,
+                        accepts_input,
+                        // Timers occupy the gap before the next animation/text
+                        // registration, without shifting legacy B/AP identities.
+                        input_order: self.next_input_order,
+                        input_token,
                     });
                     // Native 457380 returns a yield for a new registration.
                     // The next scheduler entry sees both old and new waits.
@@ -194,10 +233,14 @@ mod tests {
             TimerWait {
                 name: vec![116],
                 accepts_input: false,
+                input_order: 0,
+                input_token: 1u64 << 62,
             },
             TimerWait {
                 name: vec![116],
                 accepts_input: true,
+                input_order: 0,
+                input_token: 1u64 << 62,
             },
         ]);
         vm.timers.events.push_back(vec![116]);
@@ -208,7 +251,9 @@ mod tests {
                 timeline.timers.waiting,
                 VecDeque::from([TimerWait {
                     name: vec![116],
-                    accepts_input: true
+                    accepts_input: true,
+                    input_order: 0,
+                    input_token: 1u64 << 62,
                 }])
             );
             assert!(timeline.timers.has_input_wait());

@@ -917,3 +917,81 @@ clock修复候选的最终CPU复查为412通过、85忽略，fmt与工作区Clip
 `round97-final-cleanup.json`确认原player_settings与opening_checkpoint_v1逐字节恢复，SHA256分别为`ff56725254bc349db01f1c659a0a155253308e0d63f278fcda9a0f9d94797a8f`、`dc3d4a375ac9eb2ae7a7e41688bc3b0cb0d90d60154c2093e5185321c2de436b`；movie-checkpoints目录仍不存在，私有夹具、round97设备临时文件、测试包均移除。保留049正式主包和原1280×720/density240，仅操作核对名称与序列号的AdvHD专用实例index10/emulator-5574/005e2fff，未操作Neko。原版程序、资源、构造ARC、APK和实验日志只留本机。
 
 本轮完成已验证普通图层的纯动画输入、有限/无限整轮重播、多段逐帧中断、对应B/T发布边界持久恢复。仍不支持多条可选择动画同时被一个输入选中、camera/特殊context、未验证的window/parallel/transition/capture等混合输入组合；无限mode3未开放。已接受动画输入后的自动marker日志终点未实现，明确拒存；旧J1接受新纯动画输入后禁用本会话新档，不伪造迁移。存档还原发布边界，不保存任意点击瞬间动画相位或音频游标，也不是商业原版存档兼容。回想继续跳过。
+
+
+## round98（2026-11-13）：多图层输入级联与计时器保留正文
+
+基线`bd9ed2f`。先通过原处理器完整输入队列和真实timer池验证，再开放不同图层多动画的同次输入、mode0计时器旁路、mode1计时器吞手势。原参数、选择顺序、真实删除/事件行为和逐位浮点结果见[动画规格](../WS2_ANIMATION_PARAMETERS.md)。初期实验对同图层多名称动画报告异常并暂时拒绝；随后查明是实验字符串调用契约错误，修正并完整复验后已开放，见本节wstring-v2修正记录。重复精确登记键仍明确拒绝。
+
+动画输入之后需要保存的历史不只来自纯B：正文手势也可能先影响前置动画/timer。共享VM的输入副作用版本号只在实际变更时递增，Probe发送解释后的通知；宿主立即要求完整重放日志并使旧快照失效，在下一B/T/W重新冻结完整画面。该通知不新增输入决策身份，原a/p/AP仍是实际手势记录。原mode3登记后正文提交的批次边界已按原队列验证并封批。
+
+timer吞手势返回Retained，fresh token维持原正文登记顺序；W:false保留正文，不清页、不停止语音。Android不再在发送点击前猜测正文已消费，而由Rust的TextPageConsumed通知清除语音重播引用。实际影响非正文等待时清除旧相位墙钟credit，避免其抵扣之后的正常重播。
+
+新会话使用J3并启用timer输入。J1/J2恢复后整次会话保持原日志版本与旧timer输入能力，不增加timer候选/决策，从而维持旧动画B/AP身份及自然timer轨迹；不按未知事件猜测跳过。新增timer token使用正Long范围的`1<<62`标记，独立编号，登记位置不占用旧动画/正文顺序号。旧J1纯动画提前点击后禁用新档的既有限制继续保留。
+
+本轮真实资源构造多图层夹具复用ANA039A.PNA frame3：st03初始X=-300、st04初始X=300，二者scaleXY=.35，分别group1/curve0/direct的+64/8.192秒和-96/12.288秒，单段repeat0/delay0；48 mode3与mode2、repeat_override0或1、flag0/空callback。CO_01 B1319→原T2278，单次输入选择两轨；自然完成后原最早登记消失会发布下一候选B，同次提前输入则不会重新武装。无重播自然768tick/提前poll60时60tick，重播自然1536/提前828tick。两层左右半区均确有像素变化，最终完整ARGB自然/提前逐像素相等，Java全图hash分别1115733386及-1584083519。精确步长用于隔离事件顺序；原非精确+40/-60浮点路径另有四个f32位模式与原版逐位一致的VM回归，没有用容差掩盖差异。
+
+混合夹具在root注册A mode3后建立gate10秒timer，2秒PNA自然callback注册B mode3并提交CALLBACK_MIX T51。mode0第一下同时影响A/B和正文，但timer继续到625tick才回原T2278；mode1第150tick首输入影响A/删除timer并保留正文W:false，第160tick第二次影响B/消费正文，第161tick回T2278；B repeat1则第929tick返回，第二次输入后完整768tick重播。真实CO_01 PC23061语音指令在普通ANA039A初始化调用执行，charHIN/Voice.arc offset202373217；未擅自开放callback中的0x28。CPU检查Retained不发该语音Stop，真正消费正文才Stop一次。原资源夹具独立保存在`D:/codex/analysis/round98-fixtures`，hash见`round98-fixture-manifest.json`，不入仓库。
+
+真实资源动画套件6项（含上述多个参数分支及round97四项）全部通过，证据`round98-fixture-export.log`；多图层终帧hash见`round98-multi-final-hash.log`。Android验收及最终工作区回归尚待完成，下文将单独记录实际范围与包版本。
+
+
+### round98 额外恢复边界与候选包
+
+原timer-only实验在真实pool删除最后登记后，不调用任何时钟更新即可通过原471900执行下一09 marker；Probe据此在输入后已无阻塞时立即恢复调度，混有待完成动画时仍等待下一帧。真实资源`round98-timer-only`在第60次poll点击前仅59tick，立即到原T2278，验证没有人为插入16ms。
+
+进一步复核普通PC（空journal）恢复：自动正文输入不能抢在其前置动画/timer自然结束前执行，否则会制造原保存路径不存在的中断。VM提供无副作用的`text_input_changes_waits`，复用实际选择顺序；Probe传递`can_auto_advance`，仅普通PC自动恢复尊重它，继续自然tick直到安全。真实输入和已记录J1/J2/J3的决定仍精确执行，日志身份不变。原纯B的强制advance分支实际受前置skip屏蔽，本轮把其表达也改为false，不冒称旧实际B恢复已有该故障。
+
+新真实资源`round98-natural-text`为两条mode3动画后立即提交CO_01 T1339，768tick自然结束才自动消费该正文，到原T2278完整hash1115733386，期间768次拒绝自动输入、0次动画输入副作用。用于设备验证普通空journal保存/冷读不改变自然时序。以上两组仅新增文件；原五组冻结夹具逐个SHA复核未改。
+
+QuietEvents新VC消息在静默重放期间屏蔽，避免中间正文消费泄露为UI语音清除；真实channel测试同时确认live VC发送与原H历史消息仍传递。原版初始化语音在W:false前可通过现有重播入口启动，设备将核对非空asset与实际播放，不以null==null作为语音保留证明。
+
+含影片ARM64候选包构建成功，SHA256 `2cb6845d1b25ba600b16779f7f0a9787e85341673435f219d4dba6095e821617`，本机`round98-candidate.apk`。首次构建仅因未加载cargo环境失败，已加载既有环境脚本后成功；失败日志保留，不计作通过。最终CPU/设备验收及包版本将在下文补录。
+
+### round98 wstring-v2 原码复核与同图层接入
+
+继续调查确认，初期同图层异常来自实验支撑代码：490750的动画名和424050的layer名实际要求`std::wstring*`，却曾传入NUL wchar数组，长度/容量读取到了相邻内存。正确SSO及长名对象后，名称树与控制器可独立识别。所有相关原调用点已核对，v2记录完整对象布局、节点/控制器地址与参数；旧日志保留，不改写历史。原round97七组、多图层、timer/正文和四个浮点终点位模式复跑结论不变，唯独同图层“通道替换/部分finish”的旧异常结论作废，不能归因于引擎。
+
+修正后同图层不同名称、重叠XY/不同通道、单方/双方重播、短名/长名的完整原输入队列均验证。VM无需重写控制器，仅把输入拒绝条件收窄为重复精确(layer,name,context)键；不同name逐个中断并等待各自唯一type5。重复精确键在原队列会有两条登记但仅一个完成事件、仍剩一条等待，继续明确拒绝，不伪造第二次完成。
+
+新增`round98-same-layer`与`round98-same-layer-replay`夹具：st03上PURE +64/8.192秒、SECOND -48/12.288秒，mode3/2和repeat_override0或1；st04保持静止对照，B1319→T2278。左半区运动，右半区逐像素保持；自然/提前完整终帧逐像素一致，hash分别-29612900和1929493233。CPU四条自然/提前/重播路径通过，原26文件manifest复核原夹具字节未变。对应新主APK SHA256 `3b572b759b32f164fae950d61186f7e9b17135041f7e2ce7e22c5946163fd77e`，`round98-final-candidate.apk`；2cb候选已测结果按原阶段保留，不改标为新包。
+
+### round98 最终源码基线与分阶段验收
+
+最终3b源码的工作区428项通过、0失败、90项外部样本测试默认忽略；真实资源动画9项另行全部通过，VM86项、native24项，fmt与工作区all-target Clippy通过。真实callback11项及声像2项沿用本轮已实跑结果，随后仅放宽同图层不同名称的输入选择，没有改变这些路径。证据`round98-final-v2-*`；ARM四组已构建，实际设备运行另记，不将交叉编译计作执行。
+
+初始主包2cb6845d配test 6ab04571阶段共15项设备测试通过，归档`round98-stage-2cb`：不同图层repeat0/1的自然、准备、外部force-stop冷读共6项；混合timer0/repeat0、timer1/repeat0及timer1/B-repeat1的准备/冷读共6项；自然正文普通档准备/冷读2项、timer-only立即恢复1项。自然路径只验证终帧、时序和下一正文，不虚报JPEG验收；timer0不产生W:false，不计入该分支。timer1确实保留非空charHIN绑定和实际语音播放，第二次才消费正文，带重播时保留完整后续轮。timer-only的正Long token点击后253ms到原T2278。初始自然正文冷读尚未包含当前会话policy强化断言，该项由最终3b重新验证。
+
+最终主包3b572b75配test `f35cc03e64a5f72e9b0ba6e8a5081c7140ac02f5a39ac7a10721bde830ae9ffc`已在专用设备核对安装SHA；最终阶段结果接续记录，不将2cb的全部结果改标为3b。所有设备操作限制在名称/序列号核对后的index10 `advhd-runtime-qa-20261111`、emulator-5574/005e2fff。
+
+最终3b＋f35的多动画8项设备验证通过：同图层repeat0/1各自然/准备/冷读6项，不同图层repeat1准备/冷读2项。同图层repeat0提前后236/180ms到正文，repeat1为12695/12730ms；不同图层repeat1为12701/12711ms。自然路径同图层分别12406/24272ms；左ROI观测7–8种帧、右静止ROI严格1种帧，终帧分别-29612900/1929493233；不同图层两侧均有7–8种帧，终帧-1584083519。准备/冷读核对J3精确发布边界、完整冻结图与JPEG、下一正文；自然路径不额外声称做了存档/JPEG。证据`round98-final-multi-qa.log`及对应device/instrumentation日志。该组结束后原prefs逐字节恢复，movie目录保持不存在，后续验收仍继续。
+
+最终3b＋f35的mixed1-1准备/冷读与强化natural-text准备/冷读4项通过。mixed第一次Retained时原语音仍实际播放（点击前剩余556/580ms，转换182/211ms），第二次输入后的完整轮分别12646/12647ms，直接W:false冷读后继续为12736ms；完整终帧-1543400927。T/W:false/after均核对精确J3、冻结图/JPEG及输入次数。natural-text冷读后当前sessionRequiresJournal、callbackCheckpointBlocked、callbackRequiresJournal均false，未产生ap=true或text-derived animation input accepted日志，普通slot89仍空journal且原记录未改，终帧1115733386。证据`round98-final-mixed-qa.log`、`round98-final-natural-text-qa.log`及设备日志；不将自然终帧相等单独当作没有中断的证明。
+
+最终包直接恢复round97最终049阶段的原J2两组旧档均通过：single 230ms/hash558560017，clock replay6330ms/hash140464674。源XML和journal先逐字节核对，不重新保存成J3；active恢复后的实际继续与after直接恢复均保持J2前缀，冻结全图/JPEG和后续点击通过。来源与原journal字节/SHA在`round98-legacy97-j2-source.json`，结果`round98-legacy97-j2-qa.log`。
+
+最终3b＋f35随后通过round95原J1两组直接冷读和既有动画/正文提前点击四项，仍使用原XML/J1/ARC/hash，不先重存。完整冻结画面、JPEG、正文/回调交接和精确点击次数通过；阶段恢复确认原prefs、movie目录不存在及夹具清理。证据`round98-legacy95-qa.log`、`round98-animation-qa.log`。目前没有扩大到音频播放游标精确恢复，冷读语音仍按已有资源播放入口重新启动。
+
+既有普通callback T/W准备/冷读、PNA两组、timer与正文＋timer代表路径均在最终3b＋f35通过，未支持marker继续明确拒存。声像ON/OFF实际播放、图层关联与点击重播、构造P事件命令矩阵，以及CPU整图/硬件贴图采样（透明像素、局部和整图更新）通过。补充natural-marker准备/冷读通过：自然B结束后手动slot88与实际0x19自动slot201均空journal，PC2279/ordinal1，恢复T2307后下一发布正文3301，原记录不重复写入。证据`round98-journal-qa.log`、`round98-pna-qa.log`、`round98-timer-qa.log`、`round98-text-timer-qa.log`、`round98-pan-selected.log`、`round98-key-selected.log`和`round98-natural-marker-qa.log`。AUTOREMOVE、旋转、鼠标、完整OP及独立BGM长链本轮未新增设备复测，按既有轮次证据保留，不由本轮代表用例推导为全量重测。
+
+最终v2 ARM64产物已在专用设备实际执行：Probe34、native24、Lua35、VM86，全部0失败/0忽略；Probe与Lua存在重叠，不合计宣称独立测试数。使用`round98-arm-artifacts-v2-final.json`逐项SHA校验，未误用2cb阶段的旧VM85产物；执行证据`round98-arm-tests.log`，完整后链日志`round98-final-all-continue.log`。
+
+### round98 偶发长帧调查
+
+三对独立8秒prepare/cold窗口与菜单暂停/恢复、后台OFF冻结/ON继续、slot90冷读后单击到PC113302均通过功能验收。六窗中2-prepare发现一次104ms提交间隔，其余窗最大25–30ms；因此不能声称偶发卡顿已消除。测量窗口无周期dumpsys或全图hash干扰，均无GC记录。原长帧前后合成5627/4764µs、宿主apply6364/10664µs，不足以解释整个间隔。
+
+既有窗口末尾gfxinfo记录关联出两帧：IntendedVsync 10300.900350626s的FrameCompleted为123.621ms，SwapBuffers偏移24.795ms；后续10300.916910320s帧118.030ms，SyncQueued偏移15.683ms、SyncStart107.128ms，约91.445ms在同步队列等待。证据支持HWUI完成与RenderThread同步长等待，不能据此区分GPU驱动、guest线程调度或Windows宿主暂停，未把紧随其后的AudioFlinger日志当作原因。证据`round98-104ms-neighborhood.log`、`round98-104ms-gfx-analysis.json`。
+
+额外atrace在list_categories即失败255，错误为No trace folder found，尚未启动追踪。专用guest既无/sys/kernel/debug或tracing、/proc/filesystems亦未注册debugfs/tracefs，且ro.debuggable=0、无su；当前环境不能取得内核调度轨迹。本轮不修改模拟器内核或其他实例。失败及能力检查见`round98-atrace.log`、`round98-atrace-list-error.txt`、`round98-tracing-environment.json`、`round98-tracing-kernel-capability.json`；替代图形采样另记，不伪称atrace成功。
+
+三对原始窗口的提交速率58.905–60.048fps、提交间隔P95 19–20ms；共9个>25ms间隔，其中1个104ms，6窗无GC。合成中位4.609–5.258ms、apply中位4.790–5.497ms、逻辑/墙钟比0.9605–0.9721。原始结果`round98-free-pacing-summary.json`保留，未以新窗口覆盖。
+
+在同PC113045额外进行一次无窗口内轮询的8秒图形诊断：提交59.759fps、P95 20ms/max33ms，合成中位5.560ms、apply中位5.606ms；一次GC暂停5.731ms，没有>35ms提交间隔。结束后一次性获取gfxinfo与精确buffer层`org.advhd.probe/org.advhd.probe.MainActivity#0`的SurfaceFlinger环形记录。102个有效actualPresent时间戳仅覆盖尾部2.067秒，报告呈现48.871fps，间隔中位16.667ms、P95/max33.333ms。因此即便没有104ms复现，也不能声称稳定60fps；这些是模拟器合成器报告的呈现时间，不是物理屏幕测量。列顺序按AOSP Android 9 FrameTracker核对。首次替代诊断因同名父层与buffer层导致唯一性断言失败，原记录保留，修正精确层名后完成，不计作产品失败。证据`round98-gfx-sf-summary.json`及对应metadata/gfx/latency/instrumentation日志。
+
+性能剩余事项：104ms根因未定；尾部呈现节奏仍有33.333ms间隔。下一步需要支持Perfetto/内核调度追踪的Android真机或专用可追踪环境，把UI/RenderThread、GPU fence、SurfaceFlinger与宿主调度分离；不通过改变WS2时钟、丢弃等待或修改原动画语义来掩盖卡顿。
+
+### round98 清理与支持边界
+
+`round98-final-cleanup.json`确认原player_settings及opening_checkpoint_v1逐字节恢复，SHA256分别`ff56725254bc349db01f1c659a0a155253308e0d63f278fcda9a0f9d94797a8f`、`dc3d4a375ac9eb2ae7a7e41688bc3b0cb0d90d60154c2093e5185321c2de436b`；movie-checkpoints仍不存在，私有夹具、设备round98临时文件、测试包均移除。保留正式3b主包与原1280×720/density240，清理前主/test实装SHA见`round98-final-installed-apks.json`。初始2cb与最终3b阶段证据分别保存，测试失败和追踪限制未覆盖，原版程序与资源只留本机，未操作Neko。
+
+本轮已接通经原处理器验证的不同图层及同图层不同名称多动画同时中断、有限重播、timer吞手势保留正文/语音、混合B/T/W发布边界存读档和普通PC安全自然恢复。重复精确AnimationKey、空callback的输入PNA mode2混合选择、camera/特殊context及未验证window/parallel/transition/capture/shake组合仍显式拒绝；不把已支持的非空PNA callback一概标为未支持。已接受非正文输入后的自动marker日志终点仍未验证，继续拒存。恢复发布边界不等于任意帧相位或音频游标精确恢复，更不代表兼容商业原版存档。回想继续跳过。

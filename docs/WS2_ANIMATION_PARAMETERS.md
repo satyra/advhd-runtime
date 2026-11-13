@@ -334,3 +334,164 @@ round97 的纯动画点击入口进一步限定交叉上下文：先比较实际
 因此宿主点击时会得到明确上下文诊断。已自然完成且无等待的 shake 不在拒绝条件中。
 回归使用原52布局创建 mode2 PNA 等待，并逐项验证其他交叉上下文、过期 token 优先、
 拒绝前后位置/输入资格及等待不变；PNA 和位置轨道与独立 clone 的后续推进一致。
+
+## round98：多动画输入级联与 timer 消耗型输入
+
+固定原 EXE SHA256 沿用 round97。新增本机证据（均不包含商业资源）：
+`D:/codex/analysis/round98-multiple-input-oracle.py/json/log`、
+`round98-timer-pool-input-oracle.py/json/log` 和
+`round98-pna-disjoint-input-oracle.py/json/log`。
+前两组实际执行 `45F3B0/457380/51FFF0/520600/47283D/472767` 注册与输入调用方，
+以及 `490750/423C30/425080/423EE0/424050` 动画控制器。
+`43F910` 保留为环形队列追加边界替身，但追加的原事件布局由真实 `472767` 取出，
+持续运行真实事件循环直到 `473A6D` 队列空；不是对每条动画各伪造一次点击。
+普通图层查找映射到独立构造 layer，字符串、资源准备、分配与数学导入沿用既有边界。
+未执行 OS 窗口输入。第三组的真实 `460E90` 登记 PNA mode1，
+`4D5690` 播放准备为返回成功的替身，因此只证明 PNA 注册不抢输入及保留等待，
+不证明 PNA 像素时钟或 PNA mode2 输入清理。
+
+47 参数为直接 NUL layer/name、group1、curve0、mask0、四个 LE f32
+`[100,20,0,0]` 或 `[200,20,0,0]`、1000ms、repeat0、delay0。
+48 为对应名称、repeat_override0（另测 A 为2）、mode3 的首条与 mode2 的末条、
+flag0、空 callback。原输入为空名称 type0/context=-1；按 delta16+184ms 推进后点击。
+不同图层 A/a 与 B/b 的两个等待在一次手势中依登记顺序逐个选中：各调用
+`423EE0`、移到链尾并以 input_accept0 重入、各追加一个空 type0。
+点击时位置不变，下一帧分别由 `[20,4]`/`[40,4]` 到 `[100,20]`/`[200,20]`，
+生成精确命名 type5。反向登记则反向选择，但完成事件仍由实际 scene 更新顺序产生。
+A 有额外2次重播时只快进当前轮，B 完成而 A 后续按正常时钟运行。
+第二次点击不会再次选中这两条 input_accept0 登记。
+
+正文在两条动画之前时只清正文，两轨继续正常；正文在中间时仅先选 A、再消费正文，
+B 保留 input_accept1；正文在两轨后则先选两轨再消费正文。
+因此正文不是可跨越的中间登记，Rust 只选择最早正文之前的动画。
+2cb 阶段曾把同图层不同动画名的异常记作尚未确认的通道绑定现象，因而临时拒绝同层
+多候选。后续 wstring-v2 复核查明这是原码 harness 传参类型错误，不能据此推断真实引擎
+会替换通道。修正后同图层不同动画名（同 XY 或 XY/scale 不同组）与独立命名组模型一致，
+已经开放多候选输入。仅重复精确 AnimationKey（layer、animation、context 都相同）继续
+在修改控制器前拒绝：原一次完成只解除第一条登记，不能为同名多条等待伪造多次完成。
+以下 wstring-v2 节记录调用契约、原对象关联与修正前后结论范围。
+
+真实 timer pool 组恢复原 `4F6930` 创建、`4F6C30` 缩放、`4F7060` 查找、
+`4F6D70` 删除与 `4F6E90` 时钟。timer 名为直接 `timer`、持续2000ms；
+12 参数为直接名称、mode0 或1、空 callback，配置速度0。mode0 登记 input_accept0，
+不抢空 type0：即使夹在两个动画间，两轨都被选中，timer 节点和登记保留并正常计时。
+mode1 登记 input_accept1，是消耗型输入：选中时真实 `4F6D70` 删除池中节点并解除
+这一条登记，不生成 type2 完成事件，也不追加 type0。因此它之前的动画会被选中，
+之后的动画/正文留待下一次手势。timer 位于首/中/末均验证，池状态与全部事件顺序
+保存在 JSON。多条同名 timer 的完成仍只解除一条匹配登记，不改变原 FIFO 规则。
+
+VM 使用 `set_timer_input_enabled(bool)` 显式启用新增 timer 输入，默认 false。
+旧会话关闭能力时不发布 timer 候选、不让它吞正文或动画手势，既有 callback timer
+拒绝边界保留；宿主按日志版本选择能力，不能只屏蔽一个 UI 事件。
+启用后 `pending_animation_input` 同时返回最早 timer/动画候选的 opaque token，
+`interrupt_animation_waits` 在首个消耗型 timer 处停止级联并直接移除其池节点和登记。
+timer 登记只保存当时 `next_input_order`，不增加该值，等值时排在随后动画/正文之前；
+连续 timer 按登记 FIFO。独立 timer token 使用 `1<<62` 标签及独立递增序号，
+保持 Android 正 Long 范围，不改变原动画 B/AP token 或正文 id。
+自然 timer 完成会销毁其输入资格，旧 token 不能作用到后续动画。
+
+正文入口遇前置 timer 时返回 `TextAdvance::Retained { wait }`：不给宿主调用清页或
+停止语音，保留当前真实正文并重武装 fresh token；新 token 转移原登记序号，
+不会重排 `callback_text_waits`。普通 `StillWaiting` 仍表示消费旧正文后的原清页语义。
+`animation_input_generation` 现表示成功输入改变任一非正文等待（动画或 timer）的
+版本号；一次手势即使选多轨再消费 timer 也只增加1，空选择/过期输入不增加。
+VM/scene clone 保留能力开关、timer token/order、动画输入资格及该版本号。
+尚未验证的可输入 PNA 等待（空 callback mode2）与动画/timer 的混合选择，
+以及镜头、特殊 context、窗口、capture、transition/shake 交叉输入继续拒绝；
+这不改变已有 mode2 非空 callback 的异步登记与调度支持。
+PNA mode1 非输入登记可以与不同图层动画共同等待，其自然完成与动画事件分别消费。
+
+### round98 双轨重播的原始浮点增量
+
+额外原码夹具把 A 初始 X=-300、位移+40、duration8000ms、mode3，
+B 初始 X=300、位移-60、duration12000ms、mode2；二者 group1、curve0、mask0、
+其余三个 f32 值0、单段repeat0、delay0，48 repeat_override1、flag0、空callback。
+固定16ms更新，自然1500帧后二者均发type5。提前路径在60帧后输入，第61帧快进首轮，
+后续正常重播至第811帧后二者均发type5（第810帧 B 尚未完成，不能拿它作终局）。
+自然终局 A=-220.00619506835938（f32 bits `c35c0196`）、
+B=180.00521850585938（`43340156`）；提前终局
+A=-220.00064086914062（`c35c002a`）、B=179.9994354248047（`4333ffdb`）。
+这四个 f32 位模式在 `native_two_layer_replay_preserves_frame_rounding_instead_of_snapping`
+Rust 回归中逐位相等，没有引入容差或终点吸附。自然与提前的像素不应无条件强求相同，
+原引擎每帧 f32 增量写入本身就保留不同舍入路径。
+本机证据为 `round98-two-replay-float-oracle.json/log`（自然1500帧及提前810帧未完成观察）
+和 `round98-two-replay-float-early-complete-oracle.json/log`（提前811帧最终确认）；
+复现脚本 `round98-two-replay-float-oracle.py` 当前输出后者。
+
+timer1＋正文的补充原队列实验明确使用 A mode3、timer mode1、B mode3、正文的登记顺序。
+第一次输入不清正文，只选 A 并真正删除 timer；第二次才选 B 并清正文。
+mode0 的同顺序则第一次越过 timer，选 A/B 并清正文，timer 原池 elapsed 从200继续到216ms。
+两条 mode3 handler 返回0，并不自行结束调度批；真正正文提交后宿主须封批。
+这些结果分别对应 Retained 与普通 Resumed/StillWaiting，不能在 timer 吞手势时伪造一次正文消费。
+
+纯 timer 的同帧调度补证据：`round98-timer-immediate-dispatch-oracle.py/json/log`
+实际执行原471900。输入前 type2 的 blocking=1、PC12345；完整 selected caller
+删除池节点及登记后 blocking=0，PC仍12345。期间不调用任何帧/计时器更新，
+再次471900即执行09 marker到PC12346。因此没有其他等待时宿主应立即回调度循环，
+不能强加16ms；同时选中的动画仍有 type5 等待时则照常等下一帧。
+
+
+### round98 wstring-v2：修正原码调用契约与同层不同命名组
+
+该修正发生在阶段 APK `2cb6845d` 验收之后；旧命名日志完整保留，不能把后续结果
+冒称该阶段 APK 已支持同层多名称。新的本机脚本与输出一律使用 `-wstring-v2`
+后缀；原 `*.py/json/log` 保留修正前记录，并另存 `*-pre-wstring-fix.*` 拷贝。
+商用 EXE SHA256 不变，原资源仍只在本机。
+
+根因不是 stub comparator：原 `4279E0/427CE0` 名称树查找与比较保持真实指令。
+`490750` 的第1参数应是 24 字节 std::wstring 对象，旧 helper 却把 NUL wchar 数组
+传给它。SSO 的数据在+0，length在+0x10、capacity在+0x14；capacity<8为内联，
+否则+0为 heap wchar 指针。旧短名称 a/b 的 length/capacity 落到相邻新分配 controller
+字段内，实测 length=0；不同名称第二次插入走错比较位置，同 manager 出现两个 b 节点。
+把同一 helper 输入改为 `alloc(24); assign(name)` 后，不改 comparator、分配器或名称树
+代码，立即恢复两个有序 a/b 节点及各自两个 controller。
+
+调用契约审计同时修复 `424050` 的 layername 参数，不能只改登记入口：
+
+- `490750` 第1参、`425080` 第1参、`423EE0` 第1参均为 std::wstring 指针。
+  原47调用点 `45F268..45F26C` push 栈上 wstring 地址；`423CE0`、`4250CF`、
+  `423EFC` 读取 capacity 分支，名称树也读取 length。
+- `424050` 第12参 layername 也是 std::wstring 指针：`424101` 从[ebx+0x34]
+  取参，`424C55..424C62` 调用 `4036D0`，后者按+0x14 capacity返回 c_str。
+  v2 中注册、直接启动、finish、帧更新的对象参数均使用完整 wstring；原 handler 的
+  48启动/selected finish 本来就传完整对象，不需要替换其正确路径。
+- `4F6930/4F6C30/4F6D70/4F7060` timer 名称、`51FFF0` 的 layer/callback/animation
+  名称、`43F910` 的队列名称、`4974C0` 查询名称是 NUL wchar 指针，仍使用 strptr。
+  例如 `4F6DB0..4F6DC5` 扫描 wchar 后自行构造 wstring；`43F9A0..43F9B1` 同理。
+  `51FFF0` 自行从原 wchar 参数构造登记内字符串；prepared参数向量里的名称也仍是原
+  解码边界约定的 wchar 指针，不能把这些位置反向改错。
+- 交给 `520600/472767` 的消息对象中+4、+0x1C是完整 wstring 字段，由 assign 写入
+  正确 length/capacity。layer wrapper 查找从 node+0x28到wrapper+8确实到指定对象；
+  v2 同时覆盖短SSO及长layer/animation heap-backed名称，不靠两层各只有一个名称掩盖错误。
+
+`round98-same-layer-tree-oracle-wstring-v2.py/json/log` 记录每一步名称节点、内部 channel
+节点、controller 地址及17个原始dword。原管理器 name map 在manager+0x2C，name节点
+的字符串在+0x10、channel map在+0x28；channel节点的 channel id 在+0x10，controller
+指针在+0x14。同层先登记 A/B 再分别 start、A 先 start/运行后再登记 B，以及两者未start
+的组合，都保留各自不同的 controller 地址。`423EE0(A)` 只把 A 名下各controller首dword
+置1，B仍0；随后 `423EE0(B)` 才把B置1，没有“同层最后名称抢占全部通道”的行为。
+
+`round98-same-layer-input-oracle-wstring-v2.py/json/log` 进一步执行完整原 selected caller、
+真实 `472767` 消费环形转发队列、真实 `424050` 帧更新，以及 `520600` 完成匹配：
+
+- 同层 a/b 都为 XY、位移分别[100,20]/[200,20]，16+184ms后[60,8]；一次输入时位置
+  不变，两条均重入accept0；下一帧[300,40]，分别产生 a/b 两个type5并解除两条等待。
+- XY与scale不同组同样独立完成；a/b任一或两者有额外1次重播时，只快进当前轮，
+  后续各自恢复正常计时，最终各名称只产生一次完成。长layer与长动画名得到相同结果。
+- 重复精确(layer,name)的两个48登记会在同一手势中两次选中并各重入accept0，但原
+  controller只产生一个type5。真实520600匹配后还剩一条等待；不会自动解除两个登记。
+  VM保留该组合的提前输入拒绝，避免用户无意进入这个不可重入的剩余等待。
+
+受影响范围通过 v2 重跑逐场比较，不依靠推测：
+`round97-animation-input-oracle-wstring-v2` 的7组重播/多段/延迟/单段无限循环，其位置、
+事件及input_accept与旧记录完全一致；`round98-multiple-input-oracle-wstring-v2` 除同层
+不同名一组外，其余多层/正文顺序均不变；真实 timer pool 的6组（含mode3＋timer＋正文）
+完全不变；PNA登记组除同层XY/scale一组外不变。原先同层“替换/部分finish”的现象作废。
+`round98-two-replay-float-oracle-wstring-v2.py/json/log` 同时复核自然1500帧及提前811帧，
+四个最终 f32 位模式仍逐位为 `c35c0196/43340156` 与 `c35c002a/4333ffdb`，各轨均发完成。
+因此先前多层/timer/text/重播语义及浮点结论由修正契约后的原码再次确认，而不是沿用坏参数。
+
+Rust 把多候选 guard 从“同 layer”收窄为“重复精确 AnimationKey”，仍校验普通对象、
+context=-1、名称存在及既有交叉等待限制。定向回归覆盖同层同XY/不同通道、短/长名称、
+单方/双方replay、点击前后独立 VM/scene clone、每名称一次完成与重复key原状态拒绝。
+这项原码证据不等同于新APK验收；后续真实资源与设备结果应以新的候选版本另记。

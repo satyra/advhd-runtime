@@ -648,6 +648,8 @@ mod tests {
             .push_back(crate::timer_session::TimerWait {
                 name: vec![116],
                 accepts_input: true,
+                input_order: 0,
+                input_token: 1u64 << 62,
             });
         vm.parallel = Some(ParallelExecution {
             program: &program,
@@ -659,6 +661,8 @@ mod tests {
                 timer: std::collections::VecDeque::from([crate::timer_session::TimerWait {
                     name: vec![116],
                     accepts_input: false,
+                    input_order: 0,
+                    input_token: 1u64 << 62,
                 }]),
                 text: None,
             }),
@@ -722,10 +726,14 @@ mod tests {
             crate::timer_session::TimerWait {
                 name: vec![116],
                 accepts_input: false,
+                input_order: 0,
+                input_token: 1u64 << 62,
             },
             crate::timer_session::TimerWait {
                 name: vec![116],
                 accepts_input: true,
+                input_order: 0,
+                input_token: 1u64 << 62,
             },
         ]);
         let mut finished = schedule();

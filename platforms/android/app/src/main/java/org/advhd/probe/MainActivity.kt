@@ -1422,6 +1422,10 @@ class MainActivity : Activity() {
                         }
                         "F" -> stopAudio(event)
                         "H" -> dialogueHistory.add(event.substringAfter('\t'))
+                        "VC" -> {
+                            lastVoiceEvent = null
+                            messageMenu.invalidate()
+                        }
                         "I" -> {
                             dialogueHistory.clear()
                             currentSpeaker = ""
@@ -1807,7 +1811,6 @@ class MainActivity : Activity() {
                 animationWaitLegacy = false
                 invalidateJournalBoundary()
                 waitId = null
-                lastVoiceEvent = null
                 messageMenu.invalidate()
                 handler.removeCallbacks(automaticAdvance)
                 isClickable = false

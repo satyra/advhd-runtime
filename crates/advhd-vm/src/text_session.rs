@@ -115,6 +115,11 @@ pub enum TextAdvance {
     StillWaiting {
         wait: TextWait,
     },
+    /// A preceding input timer consumed this gesture. Keep the displayed page
+    /// and voice, and arm this fresh token without clearing its text.
+    Retained {
+        wait: TextWait,
+    },
     Resumed {
         pc: usize,
     },
@@ -168,6 +173,21 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         Ok(TextAdvance::Resumed {
             pc: self.control.pc,
         })
+    }
+
+    pub(crate) fn retain_text_after_nontext_input(&mut self, displayed: TextWait) -> TextAdvance {
+        let wait = TextWait {
+            id: self.next_text_id,
+            ..displayed
+        };
+        self.next_text_id += 1;
+        let order = self
+            .text_input_order
+            .remove(&displayed.id)
+            .expect("displayed text has a native input registration order");
+        self.text_input_order.insert(wait.id, order);
+        self.pending_text = Some(wait);
+        TextAdvance::Retained { wait }
     }
 
     /// Untranslated/unvoiced plain text with K and P. Other text modes remain

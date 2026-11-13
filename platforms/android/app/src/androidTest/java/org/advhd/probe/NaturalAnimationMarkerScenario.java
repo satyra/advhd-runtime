@@ -23,6 +23,7 @@ final class NaturalAnimationMarkerScenario {
         SharedPreferences settings=test.getTargetContext().getSharedPreferences("player_settings",0);
         Map<String,?> beforeSaves=new HashMap<>(saves.getAll()),beforeSettings=new HashMap<>(settings.getAll());
         boolean cold=args.getString("natural_marker_phase").equals("cold"),success=false;
+        String version=args.getString("natural_marker_journal_version","J2");
         File fixture=new File(test.getTargetContext().getFilesDir(),"round97-natural-marker-fixture");
         Activity activity=null;Bundle result=new Bundle();
         try {
@@ -40,9 +41,9 @@ final class NaturalAnimationMarkerScenario {
             else {
                 test.runOnMainSync(()->invoke(a,"startOpening",new Class<?>[]{Integer.class,String.class,String.class,int.class},null,"CO_01","",0));
                 await(test,a,()->Boolean.TRUE.equals(get(a,"animationWait"))&&Integer.valueOf(1301).equals(get(a,"currentPc"))&&get(a,"waitId")!=null,120000);
-                await(test,a,()->!Boolean.TRUE.equals(get(a,"animationWait"))&&Integer.valueOf(2278).equals(get(a,"currentPc"))&&get(a,"waitId")!=null&&((String)get(a,"checkpointJournal")).startsWith("J2;"),30000);
+                await(test,a,()->!Boolean.TRUE.equals(get(a,"animationWait"))&&Integer.valueOf(2278).equals(get(a,"currentPc"))&&get(a,"waitId")!=null&&((String)get(a,"checkpointJournal")).startsWith(version+";"),30000);
                 test.runOnMainSync(()->invoke(a,"saveCheckpoint",new Class<?>[]{int.class},88));
-                require(saves.getInt("slot_88_pc",-1)==2278&&saves.getString("slot_88_journal","missing").isEmpty(),"Natural B forced the following ordinary manual save into J2");
+                require(saves.getInt("slot_88_pc",-1)==2278&&saves.getString("slot_88_journal","missing").isEmpty(),"Natural B forced the following ordinary manual save into journal replay");
                 await(test,a,()->get(a,"textReveal")==null,30000);test.runOnMainSync(()->((TextView)get(a,"subtitle")).performClick());
             }
             await(test,a,()->Integer.valueOf(target).equals(get(a,"currentPc"))&&get(a,"waitId")!=null&&get(a,"restorePc")==null,120000);

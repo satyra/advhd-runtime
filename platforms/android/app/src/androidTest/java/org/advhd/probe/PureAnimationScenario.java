@@ -28,7 +28,7 @@ final class PureAnimationScenario {
         SharedPreferences settings=test.getTargetContext().getSharedPreferences("player_settings",0);
         SharedPreferences saves=test.getTargetContext().getSharedPreferences("opening_checkpoint_v1",0);
         Map<String,?> beforeSettings=new HashMap<>(settings.getAll()),beforeSaves=new HashMap<>(saves.getAll());
-        String phase=args.getString("pure_phase","prepare"),kind=args.getString("pure_kind");
+        String phase=args.getString("pure_phase","prepare"),kind=args.getString("pure_kind"),version=args.getString("pure_journal_version","J2");
         boolean cold=phase.equals("cold"),natural=phase.equals("natural"),success=false;
         File fixture=new File(test.getTargetContext().getFilesDir(),"round97-pure-"+kind+"-fixture");
         Activity activity=null;Bundle result=new Bundle();
@@ -50,9 +50,9 @@ final class PureAnimationScenario {
             else test.runOnMainSync(()->invoke(current,"startOpening",new Class<?>[]{Integer.class,String.class,String.class,int.class},null,"CO_01","",0));
             int activePc=Integer.parseInt(args.getString("pure_active_pc"));
             await(test,current,()->Boolean.TRUE.equals(get(current,"animationWait"))&&Integer.valueOf(activePc).equals(get(current,"currentPc"))&&get(current,"waitId")!=null&&ready(current),120000);
-            checkActive(current,activePc);
+            checkActive(current,activePc,version);
             if(cold)checkHash(current,saves,fixture,90);
-            else if(!natural)save(test,current,saves,fixture,90,"B:");
+            else if(!natural)save(test,current,saves,fixture,90,"B:",version);
             Object activeWait=get(current,"waitId");int frozen=hash((Bitmap)get(current,"checkpointImage"));
             int first=liveHash(test,current);Thread.sleep(160);int second=liveHash(test,current);
             require(first!=second,"Pure wait did not animate");
@@ -96,8 +96,8 @@ final class PureAnimationScenario {
             Object afterWait=get(current,"waitId");Thread.sleep(250);
             require(afterWait.equals(get(current,"waitId")),"Animation completion consumed the following text wait");
             if(!natural) {
-                require(((String)get(current,"checkpointJournal")).matches("(?s).*ap:[0-9]+=true.*"),"Completed J2 lost accepted animation input");
-                if(cold)checkHash(current,saves,fixture,89);else save(test,current,saves,fixture,89,"T:");
+                require(((String)get(current,"checkpointJournal")).matches("(?s).*ap:[0-9]+=true.*"),"Completed journal lost accepted animation input");
+                if(cold)checkHash(current,saves,fixture,89);else save(test,current,saves,fixture,89,"T:",version);
                 if(cold) {
                     test.runOnMainSync(()->{invoke(current,"clearOpening",new Class<?>[0]);invoke(current,"loadCheckpoint",new Class<?>[]{int.class},89);});
                     await(test,current,()->Integer.valueOf(afterPc).equals(get(current,"currentPc"))&&afterScript.equals(get(current,"currentScript"))&&get(current,"waitId")!=null&&ready(current),120000);
@@ -122,9 +122,9 @@ final class PureAnimationScenario {
         test.finish(result.containsKey("error")?Activity.RESULT_CANCELED:Activity.RESULT_OK,result);
     }
     private static boolean ready(Activity a){return !Boolean.TRUE.equals(get(a,"restoringJournal"))&&get(a,"checkpointImage")!=null&&!((String)get(a,"checkpointJournal")).isEmpty();}
-    private static void checkActive(Activity a,int pc){require(!Boolean.TRUE.equals(get(a,"animationWaitLegacy")),"New pure wait classified legacy");require(((TextView)get(a,"subtitle")).getVisibility()==View.INVISIBLE,"Pure wait showed text");require(((String)get(a,"checkpointJournal")).startsWith("J2"),"Pure boundary did not use J2");require(((String)get(a,"checkpointJournal")).contains("B:CO_01:"+pc+":"),"Pure J2 has no B boundary");}
-    private static void save(Instrumentation t,Activity a,SharedPreferences s,File f,int slot,String boundary)throws Exception{t.runOnMainSync(()->invoke(a,"saveCheckpoint",new Class<?>[]{int.class},slot));require(s.getInt("slot_"+slot+"_pc",-1)==(Integer)get(a,"currentPc"),"Pure save missing");String j=s.getString("slot_"+slot+"_journal","");require(j.startsWith("J2")&&j.contains(boundary),"Pure save journal boundary differs");Files.write(new File(f,"slot-"+slot+".hash").toPath(),Integer.toString(hash((Bitmap)get(a,"checkpointImage"))).getBytes(java.nio.charset.StandardCharsets.UTF_8));thumbnail(a,s,slot);}
-    private static void checkHash(Activity a,SharedPreferences s,File f,int slot)throws Exception{int expected=Integer.parseInt(new String(Files.readAllBytes(new File(f,"slot-"+slot+".hash").toPath()),java.nio.charset.StandardCharsets.UTF_8));require(hash((Bitmap)get(a,"checkpointImage"))==expected,"Pure restored full frame differs slot"+slot);thumbnail(a,s,slot);}
+    private static void checkActive(Activity a,int pc,String version){require(!Boolean.TRUE.equals(get(a,"animationWaitLegacy")),"New pure wait classified legacy");require(((TextView)get(a,"subtitle")).getVisibility()==View.INVISIBLE,"Pure wait showed text");CheckpointJournalAssertions.boundary((String)get(a,"checkpointJournal"),version,"B:CO_01:"+pc+":"+get(a,"waitId"));}
+    private static void save(Instrumentation t,Activity a,SharedPreferences s,File f,int slot,String boundary,String version)throws Exception{t.runOnMainSync(()->invoke(a,"saveCheckpoint",new Class<?>[]{int.class},slot));require(s.getInt("slot_"+slot+"_pc",-1)==(Integer)get(a,"currentPc"),"Pure save missing");String j=s.getString("slot_"+slot+"_journal","");CheckpointJournalAssertions.boundary(j,version,boundary+get(a,"currentScript")+":"+get(a,"currentPc")+":"+get(a,"waitId"));Files.write(new File(f,"slot-"+slot+".hash").toPath(),Integer.toString(hash((Bitmap)get(a,"checkpointImage"))).getBytes(java.nio.charset.StandardCharsets.UTF_8));thumbnail(a,s,slot);}
+    private static void checkHash(Activity a,SharedPreferences s,File f,int slot)throws Exception{int expected=Integer.parseInt(new String(Files.readAllBytes(new File(f,"slot-"+slot+".hash").toPath()),java.nio.charset.StandardCharsets.UTF_8));require(hash((Bitmap)get(a,"checkpointImage"))==expected,"Pure restored full frame differs slot"+slot);String savedVersion=s.getString("slot_"+slot+"_journal","").split(";",2)[0];require(((String)get(a,"checkpointJournal")).startsWith(savedVersion+";"),"Existing journal session changed version during replay or live continuation");thumbnail(a,s,slot);}
     private static void thumbnail(Activity a,SharedPreferences s,int slot){Bitmap scaled=Bitmap.createScaledBitmap((Bitmap)get(a,"checkpointImage"),160,90,true);ByteArrayOutputStream bytes=new ByteArrayOutputStream();require(scaled.compress(Bitmap.CompressFormat.JPEG,80,bytes),"JPEG compression failed");scaled.recycle();require(android.util.Base64.encodeToString(bytes.toByteArray(),android.util.Base64.NO_WRAP).equals(s.getString("slot_"+slot+"_thumbnail",null)),"Pure JPEG thumbnail differs");}
     private static int liveHash(Instrumentation t,Activity a){int[] h={0};t.runOnMainSync(()->h[0]=hash(((BitmapDrawable)((ImageView)get(a,"background")).getDrawable()).getBitmap()));return h[0];}
     private static boolean nonblack(Bitmap b){int[] p=new int[b.getWidth()*b.getHeight()];b.getPixels(p,0,b.getWidth(),0,0,b.getWidth(),b.getHeight());for(int c:p)if((c&0x00ffffff)!=0)return true;return false;}

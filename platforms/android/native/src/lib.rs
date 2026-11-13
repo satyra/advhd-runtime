@@ -10,3 +10,6 @@ mod movie_checkpoint;
 
 #[cfg(any(target_os = "android", test))]
 mod replay_journal;
+
+#[cfg(any(target_os = "android", test))]
+mod quiet_events;

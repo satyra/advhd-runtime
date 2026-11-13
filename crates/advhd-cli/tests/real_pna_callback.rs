@@ -583,7 +583,7 @@ fn run_text_callback_fixture(kind: FixtureKind) {
                         argb: vec![0xff123456u32 as i32; 1280 * 720],
                     });
                 }
-                SceneUpdate::PollParallelText { id, advance } => {
+                SceneUpdate::PollParallelText { id, advance, .. } => {
                     *advance = stage.get() == 2;
                     if *advance {
                         inputs.set(inputs.get() + 1);

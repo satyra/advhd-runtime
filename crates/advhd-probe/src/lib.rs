@@ -74,6 +74,8 @@ pub struct ProbeScope {
     /// The device host consumes AudioPlayback and owns decoding and playback.
     pub delegate_audio_playback: bool,
     pub transferred_text_limit: Option<usize>,
+    /// New input-timer selection is disabled when replaying J1/J2 sessions.
+    pub timer_input_enabled: bool,
 }
 impl ProbeScope {
     pub fn through_composited_transitions() -> Self {
@@ -286,6 +288,7 @@ impl ProbeScope {
             retain_history_checkpoints: true,
             delegate_audio_playback: false,
             transferred_text_limit: None,
+            timer_input_enabled: true,
         }
     }
 }
@@ -482,6 +485,9 @@ pub enum SceneUpdate<'a> {
     },
     PollParallelText {
         id: u64,
+        /// Ordinary PC-only restoration must not invent an input that changes
+        /// the original non-text wait timeline. Recorded/live inputs may do so.
+        can_auto_advance: bool,
         advance: &'a mut bool,
     },
     TextWaitRemaining {
@@ -503,6 +509,12 @@ pub enum SceneUpdate<'a> {
     AnimationWaitEnd {
         id: u64,
     },
+    /// A recorded text gesture also changed native animation waits. This is
+    /// derived runtime state, not an additional host input decision.
+    AnimationInputAccepted,
+    /// The VM actually consumed a message registration, rather than a timer
+    /// swallowing the gesture while retaining the displayed message.
+    TextPageConsumed,
     AnimationMotion {
         pc: usize,
         render: &'a dyn Fn() -> Frame,
@@ -648,6 +660,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         retain_history_checkpoints,
         delegate_audio_playback,
         transferred_text_limit,
+        timer_input_enabled,
     } = scope;
     assert!(
         !delegate_audio_playback || !retain_history_checkpoints,
@@ -1429,7 +1442,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 0x48 => {
                     let p = AnimationWaitParameters::parse(i.operands).unwrap();
                     assert!(p.repeat_override >= -1);
-                    assert!(matches!(p.wait_mode, 0 | 2));
+                    assert!(matches!(p.wait_mode, 0 | 2 | 3));
                     assert_eq!(p.flag, 0);
                     assert!(p.callback.is_empty());
                     counts[1] += 1;
@@ -1506,6 +1519,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             .unwrap(),
         8,
     );
+    vm.set_timer_input_enabled(timer_input_enabled);
     let mut audio = include_bgm.then(|| OpeningAudioFixture {
         archive: files.bgm.clone().expect("configured Bgm archive"),
         voice: None,
@@ -1899,6 +1913,14 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             ) {
                 return false;
             }
+            // Selected type-2 removes its registration immediately. With no
+            // remaining wait, native dispatch resumes without an extra frame.
+            if !vm.timer_wait_blocks_dispatch()
+                && !vm.pna_wait_blocks_dispatch()
+                && !vm.animation_wait_blocks_dispatch()
+            {
+                continue;
+            }
             timer_wait_ticks += 1;
             assert!(
                 timer_wait_ticks <= 1000 || vm.has_pending_animation_wait(),
@@ -1918,7 +1940,12 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             } else {
                 SceneUpdate::Tick(16)
             };
-            if (pacing_scene || callback_session) && !update(tick) {
+            let tick = if !pacing_scene && !callback_session && timer_input_enabled {
+                SceneUpdate::AnimationTick(16)
+            } else {
+                tick
+            };
+            if (pacing_scene || callback_session || timer_input_enabled) && !update(tick) {
                 return false;
             }
             if vm.advance_scene_shake(16) {
@@ -1993,6 +2020,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 let mut advance = true;
                 if !update(SceneUpdate::PollParallelText {
                     id: wait.id,
+                    can_auto_advance: !vm.text_input_changes_waits(wait),
                     advance: &mut advance,
                 }) {
                     return false;
@@ -2009,6 +2037,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
                         stop_voice,
                     };
+                    let input_generation = vm.animation_input_generation();
                     let result = vm
                         .advance_text_with_animations(&mut scene, wait, &mut advance_host)
                         .unwrap_or_else(|error| {
@@ -2017,6 +2046,18 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                                 vm.location()
                             )
                         });
+                    if vm.animation_input_generation() != input_generation
+                        && !update(SceneUpdate::AnimationInputAccepted)
+                    {
+                        return false;
+                    }
+                    if matches!(
+                        result,
+                        TextAdvance::Resumed { .. } | TextAdvance::StillWaiting { .. }
+                    ) && !update(SceneUpdate::TextPageConsumed)
+                    {
+                        return false;
+                    }
                     for event in advance_host.audio.playback.drain(..) {
                         on_audio(event);
                     }
@@ -2030,6 +2071,21 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                             }) || !update(SceneUpdate::TextWaitRemaining {
                                 id: wait.id,
                                 clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
+                                render: &|| {
+                                    render_scene(&scene, &noise_effects, &host, vm.location().pc)
+                                },
+                            }) {
+                                return false;
+                            }
+                        }
+                        TextAdvance::Retained { wait } => {
+                            parallel_text_wait = Some(wait);
+                            if !update(SceneUpdate::ParallelTextVisible {
+                                id: wait.id,
+                                parallel: false,
+                            }) || !update(SceneUpdate::TextWaitRemaining {
+                                id: wait.id,
+                                clear_page: false,
                                 render: &|| {
                                     render_scene(&scene, &noise_effects, &host, vm.location().pc)
                                 },
@@ -2166,7 +2222,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             assert!(
                 matches!(
                     location.opcode,
-                    Some(0x09 | 0x11 | 0x12 | 0x45 | 0x47 | 0x48 | 0x57)
+                    Some(0x09 | 0x11 | 0x12 | 0x14 | 0x45 | 0x47 | 0x48 | 0x57)
                 ),
                 "unverified animation batch boundary at {location:?}"
             );
@@ -2276,6 +2332,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
                 stop_voice,
             };
+            let input_generation = vm.animation_input_generation();
             let result = vm
                 .advance_text_with_animations(&mut scene, wait, &mut input_host)
                 .unwrap_or_else(|error| {
@@ -2284,18 +2341,31 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         vm.location()
                     )
                 });
+            if vm.animation_input_generation() != input_generation
+                && !update(SceneUpdate::AnimationInputAccepted)
+            {
+                return false;
+            }
+            if matches!(
+                result,
+                TextAdvance::Resumed { .. } | TextAdvance::StillWaiting { .. }
+            ) && !update(SceneUpdate::TextPageConsumed)
+            {
+                return false;
+            }
             for event in audio.as_mut().unwrap().playback.drain(..) {
                 on_audio(event);
             }
             delivered_input = Some(wait);
-            if let TextAdvance::StillWaiting { wait } = result {
+            if let TextAdvance::StillWaiting { wait } | TextAdvance::Retained { wait } = result {
                 parallel_text_wait = Some(wait);
                 if !update(SceneUpdate::ParallelTextVisible {
                     id: wait.id,
                     parallel: false,
                 }) || !update(SceneUpdate::TextWaitRemaining {
                     id: wait.id,
-                    clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
+                    clear_page: matches!(result, TextAdvance::StillWaiting { .. })
+                        && text_state.current.as_ref().unwrap().markup.page_marker,
                     render: &|| render_scene(&scene, &noise_effects, &host, vm.location().pc),
                 }) {
                     return false;
@@ -2388,6 +2458,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 continue;
             }
             assert!(matches!(result, ScriptStepOutcome::TextDispatched(_)));
+            if unsealed_animation_batch {
+                vm.end_animation_dispatch_batch();
+                unsealed_animation_batch = false;
+            }
             // A callback may publish text while the older animation still waits.
             // Retire the pure-input UI before the new text's S snapshot; doing
             // this on the next scheduler pass would invalidate that fresh save.

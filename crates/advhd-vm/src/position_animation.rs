@@ -358,6 +358,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_two_layer_replay_preserves_frame_rounding_instead_of_snapping() {
+        for (interrupt, frames, expected_bits) in [
+            (false, 1500, [0xc35c0196, 0x43340156]),
+            (true, 811, [0xc35c002a, 0x4333ffdb]),
+        ] {
+            let mut banks = [
+                PositionAnimationBank::default(),
+                PositionAnimationBank::default(),
+            ];
+            let mut positions = [[-300.0, 0.0, 0.0], [300.0, 0.0, 0.0]];
+            for (index, (dx, duration)) in [(40.0, 8000), (-60.0, 12000)].into_iter().enumerate() {
+                banks[index]
+                    .register_channels(vec![65], 1, &[dx, 0.0], AnimationCurve::Linear, duration, 0)
+                    .unwrap();
+                banks[index].start(&[65], 1).unwrap();
+            }
+            let mut notifications = [0; 2];
+            for frame in 0..frames {
+                if interrupt && frame == 60 {
+                    for bank in &mut banks {
+                        bank.interrupt(&[65]);
+                    }
+                }
+                for index in 0..2 {
+                    notifications[index] +=
+                        banks[index].advance(&mut positions[index], 16, 16).len();
+                }
+            }
+            assert_eq!(notifications, [1, 1]);
+            assert_eq!(
+                positions.map(|position| position[0].to_bits()),
+                expected_bits
+            );
+        }
+    }
+
+    #[test]
     fn requested_finish_applies_remainder_on_next_frame_even_during_delay_and_clones() {
         for delay in [0, 500] {
             let mut bank = PositionAnimationBank::default();

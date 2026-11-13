@@ -6,7 +6,7 @@ const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 /// Versioned host decisions, cut only at a published text/wait/animation boundary.
 /// Runs compress idle false polls without changing their ordering.
 pub(crate) struct Journal {
-    legacy: bool,
+    version: u8,
     accepted_animation_input: bool,
     runs: Vec<(usize, String)>,
     replay: VecDeque<(usize, String)>,
@@ -18,14 +18,15 @@ pub(crate) struct Journal {
 impl Journal {
     pub fn new(encoded: &str) -> Result<Self, String> {
         let mut replay = VecDeque::new();
-        let mut legacy = false;
+        let mut version = 3;
         let mut decoded_events = 0usize;
         let mut decoded_bytes = 0usize;
         if !encoded.is_empty() {
             let mut parts = encoded.split(';');
-            legacy = match parts.next() {
-                Some("J1") => true,
-                Some("J2") => false,
+            version = match parts.next() {
+                Some("J1") => 1,
+                Some("J2") => 2,
+                Some("J3") => 3,
                 _ => return Err("Unsupported checkpoint journal version".into()),
             };
             for part in parts {
@@ -71,13 +72,13 @@ impl Journal {
             if end.0 != 1
                 || !(end.1.starts_with("T:")
                     || end.1.starts_with("W:")
-                    || (!legacy && end.1.starts_with("B:")))
+                    || (version != 1 && end.1.starts_with("B:")))
             {
                 return Err("Journal must end at a text/wait boundary".into());
             }
         }
         Ok(Self {
-            legacy,
+            version,
             accepted_animation_input: false,
             runs: Vec::new(),
             restoring: !encoded.is_empty(),
@@ -91,7 +92,10 @@ impl Journal {
         self.available
     }
     pub fn legacy(&self) -> bool {
-        self.legacy
+        self.version == 1
+    }
+    pub fn timer_input_enabled(&self) -> bool {
+        self.version == 3
     }
     pub fn restoring(&self) -> bool {
         self.restoring
@@ -152,35 +156,46 @@ impl Journal {
         assert_eq!(self.exchange(identity, ""), "");
     }
     pub fn observe_animation_boundary(&mut self, script: &str, pc: usize, id: u64) {
-        assert!(!self.legacy, "J1 cannot record animation input boundaries");
+        assert!(
+            !self.legacy(),
+            "J1 cannot record animation input boundaries"
+        );
         self.observe(&format!("B:{script}:{pc}:{id}"));
     }
+    pub fn mark_animation_input_accepted(&mut self) {
+        self.accepted_animation_input = true;
+    }
+    pub fn requires_input_replay(&self) -> bool {
+        self.accepted_animation_input
+    }
     pub fn exchange_animation_input(&mut self, id: u64, live: bool) -> bool {
-        assert!(!self.legacy, "J1 cannot record animation input decisions");
+        assert!(!self.legacy(), "J1 cannot record animation input decisions");
         let advance: bool = self
             .exchange(&format!("ap:{id}"), &live.to_string())
             .parse()
             .expect("invalid journal animation poll decision");
-        self.accepted_animation_input |= advance;
+        if advance {
+            self.mark_animation_input_accepted();
+        }
         advance
     }
     pub fn unavailable_snapshot_event(&self) -> String {
-        format!("S\t-\t{}\t", self.accepted_animation_input)
+        format!("S\t-\t{}\t", self.requires_input_replay())
     }
     pub fn snapshot_event(&self, kind: &str) -> String {
         match self.snapshot() {
             Some(value) => format!(
                 "S\t{kind}\t{}\t{value}",
-                kind == "B" || self.accepted_animation_input
+                kind == "B" || self.requires_input_replay()
             ),
-            None => format!("S\t-\t{}\t", kind == "B" || self.accepted_animation_input),
+            None => format!("S\t-\t{}\t", kind == "B" || self.requires_input_replay()),
         }
     }
     pub fn snapshot(&self) -> Option<String> {
         if !self.available {
             return None;
         }
-        let mut encoded = vec![if self.legacy { "J1" } else { "J2" }.to_owned()];
+        let mut encoded = vec![format!("J{}", self.version)];
         let mut index = 0;
         while index < self.runs.len() {
             let mut repeated = None;
@@ -224,13 +239,114 @@ impl Journal {
 mod tests {
     use super::*;
     #[test]
+    fn pc_restore_text_polls_record_natural_wait_before_safe_consumption() {
+        let mut journal = Journal::new("").unwrap();
+        for safe in [false, false, true] {
+            journal.observe("poll:1");
+            journal.exchange("skip", "false");
+            assert_eq!(journal.exchange("p:1", &safe.to_string()), safe.to_string());
+            if !safe {
+                journal.observe("tick:16");
+                journal.exchange("skip", "true");
+            }
+        }
+        journal.observe("T:CO_01:2323:2");
+        let recorded = journal.snapshot().unwrap();
+        assert!(recorded.contains("p:1=false"));
+        assert!(recorded.contains("p:1=true"));
+        let mut restored = Journal::new(&recorded).unwrap();
+        for expected in [false, false, true] {
+            restored.observe("poll:1");
+            restored.exchange("skip", "false");
+            // Journal restores consume recorded decisions, regardless of the
+            // current host's opposite automatic/live input recommendation.
+            let actual: bool = restored
+                .exchange("p:1", &(!expected).to_string())
+                .parse()
+                .unwrap();
+            assert_eq!(actual, expected);
+            if !actual {
+                restored.observe("tick:16");
+                restored.exchange("skip", "false");
+            }
+        }
+        restored.observe("T:CO_01:2323:2");
+        assert!(restored.at_target());
+        assert_eq!(restored.snapshot().unwrap(), recorded);
+    }
+
+    #[test]
+    fn timer_input_capability_follows_the_preserved_journal_version() {
+        let mut fresh = Journal::new("").unwrap();
+        assert!(fresh.timer_input_enabled());
+        fresh.observe("T:CO_01:2278:1");
+        assert!(fresh.snapshot().unwrap().starts_with("J3;"));
+        for version in [1, 2, 3] {
+            let original = format!("J{version};1,T:CO_01:2278:1=");
+            let mut restored = Journal::new(&original).unwrap();
+            assert_eq!(restored.timer_input_enabled(), version == 3);
+            assert_eq!(restored.legacy(), version == 1);
+            restored.observe("T:CO_01:2278:1");
+            restored.finish_restore();
+            assert_eq!(restored.snapshot().unwrap(), original);
+            assert_eq!(restored.timer_input_enabled(), version == 3);
+        }
+    }
+
+    #[test]
+    fn old_j2_animation_input_replays_without_enabling_new_timer_input() {
+        let original = "J2;1,resources:abc=;1,B:CO_01:1301:1=;1,ap:1=true;1,T:CO_01:2278:1=";
+        let mut journal = Journal::new(original).unwrap();
+        assert!(!journal.timer_input_enabled());
+        assert!(!journal.legacy());
+        journal.observe("resources:abc");
+        journal.observe_animation_boundary("CO_01", 1301, 1);
+        assert!(journal.exchange_animation_input(1, false));
+        journal.observe("T:CO_01:2278:1");
+        assert!(journal.at_target());
+        journal.finish_restore();
+        assert_eq!(journal.snapshot().unwrap(), original);
+        assert!(!journal.timer_input_enabled());
+        assert!(journal.snapshot_event("T").starts_with("S\tT\ttrue\tJ2;"));
+    }
+
+    #[test]
+    fn recorded_text_input_can_require_full_replay_without_new_journal_tokens() {
+        for version in ["J1", "J2", "J3"] {
+            let original = format!(
+                "{version};1,resources:abc=;1,T:CO_01:2278:1=;1,a:1=true;1,T:CO_01:2323:2="
+            );
+            let mut journal = Journal::new(&original).unwrap();
+            journal.observe("resources:abc");
+            journal.observe("T:CO_01:2278:1");
+            assert!(!journal.requires_input_replay());
+            assert_eq!(journal.exchange("a:1", "false"), "true");
+            // The VM has applied the already recorded text decision and reports
+            // its actual animation side effect, without adding a host decision.
+            journal.mark_animation_input_accepted();
+            assert!(journal.requires_input_replay());
+            assert_eq!(journal.unavailable_snapshot_event(), "S\t-\ttrue\t");
+            journal.observe("T:CO_01:2323:2");
+            assert!(journal.at_target());
+            assert_eq!(journal.snapshot().unwrap(), original);
+            assert_eq!(
+                journal.snapshot_event("T"),
+                format!("S\tT\ttrue\t{original}")
+            );
+            journal.finish_restore();
+            journal.disable();
+            assert_eq!(journal.snapshot_event("T"), "S\t-\ttrue\t");
+        }
+    }
+
+    #[test]
     fn ordinary_and_callback_snapshots_do_not_require_accepted_animation_input() {
         let mut journal = Journal::new("").unwrap();
         journal.observe("checkpoint:false");
         journal.exchange("skip", "false");
         journal.observe("resources:abc");
         journal.observe("T:CO_01:2278:1");
-        assert!(journal.snapshot_event("T").starts_with("S\tT\tfalse\tJ2;"));
+        assert!(journal.snapshot_event("T").starts_with("S\tT\tfalse\tJ3;"));
         let mut restored = Journal::new(&journal.snapshot().unwrap()).unwrap();
         for identity in [
             "checkpoint:false",
@@ -245,7 +361,7 @@ mod tests {
         restored.observe("checkpoint:true");
         restored.exchange("skip", "false");
         restored.observe("T:CO_01:2323:2");
-        assert!(restored.snapshot_event("T").starts_with("S\tT\tfalse\tJ2;"));
+        assert!(restored.snapshot_event("T").starts_with("S\tT\tfalse\tJ3;"));
         // Ordinary PC/marker saves remain eligible after leaving the callback;
         // neither J2 nor a fingerprint implies animation input history.
         let legacy = Journal::new("J1;1,T:CO_01:2278:1=").unwrap();
@@ -257,12 +373,12 @@ mod tests {
         let mut journal = Journal::new("").unwrap();
         journal.observe("resources:abc");
         journal.observe_animation_boundary("CO_01", 1299, 1);
-        assert!(journal.snapshot_event("B").starts_with("S\tB\ttrue\tJ2;"));
+        assert!(journal.snapshot_event("B").starts_with("S\tB\ttrue\tJ3;"));
         assert!(!journal.exchange_animation_input(1, false));
         journal.observe("animation-end:1");
         assert_eq!(journal.unavailable_snapshot_event(), "S\t-\tfalse\t");
         journal.observe("T:CO_01:2278:1");
-        assert!(journal.snapshot_event("T").starts_with("S\tT\tfalse\tJ2;"));
+        assert!(journal.snapshot_event("T").starts_with("S\tT\tfalse\tJ3;"));
         let mut restored = Journal::new(&journal.snapshot().unwrap()).unwrap();
         restored.observe("resources:abc");
         restored.observe_animation_boundary("CO_01", 1299, 1);
@@ -270,11 +386,11 @@ mod tests {
         restored.observe("animation-end:1");
         restored.observe("T:CO_01:2278:1");
         assert!(restored.at_target());
-        assert!(restored.snapshot_event("T").starts_with("S\tT\tfalse\tJ2;"));
+        assert!(restored.snapshot_event("T").starts_with("S\tT\tfalse\tJ3;"));
     }
 
     #[test]
-    fn animation_boundary_and_decisions_replay_in_j2() {
+    fn animation_boundary_and_decisions_replay_in_j3() {
         let mut journal = Journal::new("").unwrap();
         assert!(!journal.legacy());
         journal.observe("animation-wait:CO_01:1299:1");
@@ -282,7 +398,7 @@ mod tests {
         journal.observe("resources:abc");
         journal.observe_animation_boundary("CO_01", 1299, 1);
         let boundary = journal.snapshot().unwrap();
-        assert!(boundary.starts_with("J2;"));
+        assert!(boundary.starts_with("J3;"));
         let mut restored = Journal::new(&boundary).unwrap();
         restored.observe("animation-wait:CO_01:1299:1");
         restored.exchange("skip", "true");
@@ -320,7 +436,7 @@ mod tests {
             }
         }
         assert!(replay.at_target());
-        assert!(replay.snapshot_event("T").starts_with("S\tT\ttrue\tJ2;"));
+        assert!(replay.snapshot_event("T").starts_with("S\tT\ttrue\tJ3;"));
         assert_eq!(replay.snapshot().unwrap(), continued);
     }
 
@@ -443,7 +559,7 @@ mod tests {
     #[test]
     fn rejects_versions_runs_and_nonboundary_endpoints() {
         for value in [
-            "J3;1,T:a=",
+            "J4;1,T:a=",
             "J1",
             "J1;0,T:a=",
             "J1;1,p:1=false",

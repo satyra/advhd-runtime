@@ -1,5 +1,6 @@
 use crate::choice_history::parse_replay_choices;
 use crate::frame_pacing::FramePacing;
+use crate::quiet_events::QuietEvents;
 use crate::replay_journal::Journal;
 use jni::{
     objects::{JIntArray, JObject, JString},
@@ -85,6 +86,7 @@ fn start(
         let scope = advhd_probe::ProbeScope {
             retain_history_checkpoints: false,
             delegate_audio_playback: true,
+            timer_input_enabled: journal.timer_input_enabled(),
             transferred_text_limit: has_movie.then_some(8344),
             extended_stop: if has_movie { 0x35b36 } else { 0x359d1 },
             ..advhd_probe::ProbeScope::through_composited_transitions()
@@ -294,6 +296,24 @@ fn start(
                     }
                 },
                 |update| {
+                    if matches!(&update, advhd_probe::SceneUpdate::TextPageConsumed) {
+                        // This deterministic text effect has no journal identity.
+                        return events.send(("VC".into(), None)).is_ok();
+                    }
+                    if matches!(&update, advhd_probe::SceneUpdate::AnimationInputAccepted) {
+                        // The text a:/p: decision is already in J1/J2. This is a
+                        // deterministic VM effect, not a new replay identity.
+                        ensure_fingerprint();
+                        journal.borrow_mut().mark_animation_input_accepted();
+                        let previous_credit = pacing.reset_for_input();
+                        native_progress(&format!(
+                            "text-derived animation input accepted previous_credit_us={} journal_restore={}",
+                            previous_credit.as_micros(), journal_restore.get()
+                        ));
+                        return events
+                            .send((journal.borrow().unavailable_snapshot_event(), None))
+                            .is_ok();
+                    }
                     let animation_event = matches!(
                         &update,
                         advhd_probe::SceneUpdate::AnimationWait { .. }
@@ -352,6 +372,12 @@ fn start(
                         return true;
                     }
                     match update {
+                        advhd_probe::SceneUpdate::TextPageConsumed => {
+                            unreachable!("text effect handled before journal observation")
+                        }
+                        advhd_probe::SceneUpdate::AnimationInputAccepted => {
+                            unreachable!("input effect handled before journal observation")
+                        }
                         advhd_probe::SceneUpdate::ClickVoice(value) => {
                             *value = journal
                                 .borrow_mut()
@@ -533,7 +559,9 @@ fn start(
                         }
                         advhd_probe::SceneUpdate::PollAnimationWait { id, advance } => {
                             if replaying.get() {
-                                *advance = true;
+                                // A PC-only restore records no accepted non-text input.
+                                // Advance its waits naturally on the original logical clock.
+                                *advance = false;
                             } else if !journal_restore.get() {
                                 loop {
                                     match input.try_recv() {
@@ -622,12 +650,20 @@ fn start(
                             }
                             sent
                         }
-                        advhd_probe::SceneUpdate::PollParallelText { id, advance } => {
+                        advhd_probe::SceneUpdate::PollParallelText {
+                            id,
+                            advance,
+                            can_auto_advance,
+                        } => {
                             if replaying.get() {
-                                *advance = true;
-                                journal.borrow_mut().exchange(&format!("p:{id}"), "true");
-                                idle_text_id.set(None);
-                                parallel_text_id.set(None);
+                                *advance = can_auto_advance;
+                                journal
+                                    .borrow_mut()
+                                    .exchange(&format!("p:{id}"), &advance.to_string());
+                                if *advance {
+                                    idle_text_id.set(None);
+                                    parallel_text_id.set(None);
+                                }
                                 return true;
                             }
                             if journal_restore.get() {
@@ -931,7 +967,7 @@ extern "C" {
         text: *const std::ffi::c_char,
     ) -> std::ffi::c_int;
 }
-fn native_progress(message: &str) {
+pub(crate) fn native_progress(message: &str) {
     let message = std::ffi::CString::new(message).expect("native progress log contains NUL");
     unsafe {
         __android_log_write(3, c"AdvHDNative".as_ptr(), message.as_ptr());
@@ -1003,35 +1039,6 @@ fn resource_fingerprint(
     Ok(format!("{:x}", hash.finalize()))
 }
 
-struct QuietEvents {
-    inner: mpsc::SyncSender<(String, Option<advhd_probe::Frame>)>,
-    quiet: Cell<bool>,
-}
-impl QuietEvents {
-    fn send(
-        &self,
-        event: (String, Option<advhd_probe::Frame>),
-    ) -> Result<(), mpsc::SendError<(String, Option<advhd_probe::Frame>)>> {
-        if self.quiet.get()
-            && matches!(
-                event.0.split('\t').next().unwrap(),
-                "T" | "W" | "C" | "M" | "V" | "J" | "B" | "K" | "R" | "S" | "O" | "Z" | "Z-"
-            )
-        {
-            return Ok(());
-        }
-        let kind = event.0.split('\t').next().unwrap().to_owned();
-        let result = self.inner.send(event);
-        if result.is_err() {
-            native_progress(&format!(
-                "event send failed kind={kind} quiet={} thread={:?}",
-                self.quiet.get(),
-                std::thread::current().id()
-            ));
-        }
-        result
-    }
-}
 fn send_snapshot(events: &QuietEvents, journal: &Journal, kind: &str) {
     let event = journal.snapshot_event(kind);
     let _ = events.send((event, None));
@@ -1039,6 +1046,8 @@ fn send_snapshot(events: &QuietEvents, journal: &Journal, kind: &str) {
 fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
     use advhd_probe::SceneUpdate::*;
     match update {
+        TextPageConsumed => unreachable!("text effect has no journal identity"),
+        AnimationInputAccepted => unreachable!("input effect has no journal identity"),
         Capture { .. } => "capture".into(),
         Picture { pc, .. } => format!("picture:{pc}"),
         Motion { pc, .. } => format!("motion:{pc}"),

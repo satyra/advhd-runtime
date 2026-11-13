@@ -19,6 +19,10 @@ public final class SaveRotationInstrumentation extends Instrumentation {
     @Override public void onCreate(Bundle arguments) { super.onCreate(arguments); this.arguments = arguments; start(); }
 
     @Override public void onStart() {
+        if (arguments != null && arguments.containsKey("natural_text_opening_archive")) { NaturalTextScenario.run(this,arguments); return; }
+        if (arguments != null && arguments.containsKey("timer_only_opening_archive")) { TimerOnlyInputScenario.run(this,arguments); return; }
+        if (arguments != null && arguments.containsKey("mixed_opening_archive")) { MixedAnimationTimerScenario.run(this,arguments); return; }
+        if (arguments != null && arguments.containsKey("multi_opening_archive")) { MultiAnimationScenario.run(this,arguments); return; }
         if (arguments != null && arguments.containsKey("natural_marker_opening_archive")) { NaturalAnimationMarkerScenario.run(this,arguments); return; }
         if (arguments != null && arguments.containsKey("pure_opening_archive")) { PureAnimationScenario.run(this,arguments); return; }
         if (arguments != null && arguments.containsKey("callback_opening_archive")) { CallbackInputScenario.run(this,arguments); return; }
