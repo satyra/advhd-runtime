@@ -14,6 +14,13 @@ import android.graphics.drawable.BitmapDrawable
 class SceneFrameDrawable(resources: Resources, pixels: IntArray) : BitmapDrawable(
     resources, Bitmap.createBitmap(pixels[0], pixels[1], Bitmap.Config.ARGB_8888)
 ) {
+    // Test-only opt-in; ordinary rendering does not read a clock or count tiles.
+    var diagnosticsEnabled = false
+    private val diagnostics = LongArray(9)
+
+    fun resetDiagnostics() { diagnostics.fill(0) }
+    fun diagnosticsSnapshot(): LongArray = diagnostics.copyOf()
+
     private class Tile(val x: Int, val y: Int, val width: Int, val height: Int,
                        val left: Int, val top: Int, val image: Bitmap) {
         val destination = RectF(left.toFloat(), top.toFloat(),
@@ -23,7 +30,7 @@ class SceneFrameDrawable(resources: Resources, pixels: IntArray) : BitmapDrawabl
         }
     }
 
-    private val previous = IntArray(bitmap.width * bitmap.height)
+    private val previous = IntArray(bitmap.width * bitmap.height + 2)
     private val tilePaint = Paint()
     private val tiles = buildList {
         for (y in 0 until bitmap.height step 256) for (x in 0 until bitmap.width step 256) {
@@ -43,7 +50,19 @@ class SceneFrameDrawable(resources: Resources, pixels: IntArray) : BitmapDrawabl
     fun update(pixels: IntArray) = update(pixels, false)
 
     private fun update(pixels: IntArray, initial: Boolean) {
+        val measured = diagnosticsEnabled
+        val started = if (measured) System.nanoTime() else 0L
         require(pixels[0] == bitmap.width && pixels[1] == bitmap.height)
+        // Repeated VM frames still count as updates, but need no tile scan,
+        // CPU image copy, or redraw when every source pixel is unchanged.
+        if (!initial && pixels.contentEquals(previous)) {
+            if (measured) {
+                diagnostics[0]++
+                diagnostics[1] += System.nanoTime() - started
+                diagnostics[8]++
+            }
+            return
+        }
         var left = bitmap.width
         var top = bitmap.height
         var right = 0
@@ -54,10 +73,14 @@ class SceneFrameDrawable(resources: Resources, pixels: IntArray) : BitmapDrawabl
                 if (changed) break
                 val start = row * bitmap.width + tile.left
                 for (offset in start until start + tile.image.width) {
-                    if (previous[offset] != pixels[offset + 2]) { changed = true; break }
+                    if (previous[offset + 2] != pixels[offset + 2]) { changed = true; break }
                 }
             }
             if (changed) {
+                if (measured) {
+                    diagnostics[4]++
+                    diagnostics[5] += tile.image.width.toLong() * tile.image.height * 4
+                }
                 tile.image.setPixels(pixels, 2 + tile.top * bitmap.width + tile.left,
                     bitmap.width, 0, 0, tile.image.width, tile.image.height)
                 left = minOf(left, tile.x)
@@ -70,17 +93,26 @@ class SceneFrameDrawable(resources: Resources, pixels: IntArray) : BitmapDrawabl
         // unchanged pixels need no repeated ARGB conversion or bitmap write.
         if (right > left) bitmap.setPixels(pixels, 2 + top * bitmap.width + left,
             bitmap.width, left, top, right - left, bottom - top)
-        System.arraycopy(pixels, 2, previous, 0, previous.size)
+        System.arraycopy(pixels, 0, previous, 0, previous.size)
         invalidateSelf()
+        if (measured) {
+            diagnostics[0]++
+            diagnostics[1] += System.nanoTime() - started
+            if (right > left) diagnostics[6] += (right - left).toLong() * (bottom - top) * 4
+            diagnostics[7] += previous.size.toLong() * 4
+        }
     }
 
     override fun draw(canvas: Canvas) {
+        val measured = diagnosticsEnabled
+        val started = if (measured) System.nanoTime() else 0L
         // Software rasterization quantizes translated bitmap sampling differently.
         // It has no GPU-upload cost to avoid; preserve the original full-image path.
         // At extreme minification a tile can also collapse below one output pixel.
         if (!canvas.isHardwareAccelerated || bounds.width() < (bitmap.width + 255) / 256 ||
             bounds.height() < (bitmap.height + 255) / 256) {
             super.draw(canvas)
+            if (measured) recordDraw(started)
             return
         }
         val checkpoint = canvas.save()
@@ -95,5 +127,11 @@ class SceneFrameDrawable(resources: Resources, pixels: IntArray) : BitmapDrawabl
             canvas.restoreToCount(clip)
         }
         canvas.restoreToCount(checkpoint)
+        if (measured) recordDraw(started)
+    }
+
+    private fun recordDraw(started: Long) {
+        diagnostics[2]++
+        diagnostics[3] += System.nanoTime() - started
     }
 }

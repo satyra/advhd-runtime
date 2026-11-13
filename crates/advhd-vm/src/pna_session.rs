@@ -26,6 +26,8 @@ pub(crate) struct PnaWait {
     registration: u64,
     event: PnaEvent,
     accepts_input: bool,
+    input_order: u64,
+    input_token: u64,
 }
 /// A nonempty 52 callback is a fixed native kind-2 registration, independent
 /// of the playback mode. Its target is already decoded in resource-string mode.
@@ -42,6 +44,7 @@ pub(crate) struct PnaSession {
     events: VecDeque<PnaEvent>,
     callbacks: Vec<PnaCallback>,
     next_registration: u64,
+    pub(crate) input_enabled: bool,
 }
 impl PnaSession {
     pub(crate) fn has_input_wait(&self) -> bool {
@@ -78,6 +81,48 @@ pub enum PnaPlaybackError<E> {
     NotPlayback { pc: usize },
 }
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
+    /// Opt new journals into native type-10 input selection and ordering.
+    pub fn set_pna_input_enabled(&mut self, enabled: bool) {
+        self.pna_session.input_enabled = enabled;
+    }
+
+    pub(crate) fn register_pna_wait(
+        &mut self,
+        layer: Vec<u16>,
+        animation: Vec<u16>,
+        accepts_input: bool,
+    ) {
+        self.pna_session.waiting.push_back(PnaWait {
+            registration: self.pna_session.next_registration,
+            event: PnaEvent { layer, animation },
+            accepts_input,
+            input_order: self.next_input_order,
+            input_token: (1u64 << 61) | self.pna_session.next_registration,
+        });
+        self.pna_session.next_registration += 1;
+        // Legacy journals retain their original animation and text identities.
+        if self.pna_session.input_enabled && accepts_input {
+            self.next_input_order += 1;
+        }
+    }
+
+    pub(crate) fn first_input_pna(&self) -> Option<(usize, u64, u64)> {
+        if !self.pna_session.input_enabled {
+            return None;
+        }
+        self.pna_session
+            .waiting
+            .iter()
+            .enumerate()
+            .find(|(_, wait)| wait.accepts_input)
+            .map(|(index, wait)| (index, wait.input_order, wait.input_token))
+    }
+
+    pub(crate) fn consume_input_pna(&mut self, index: usize) {
+        // The native selected caller has no type-10 playback cleanup.
+        self.pna_session.waiting.remove(index).unwrap();
+    }
+
     /// Nonnegative duration, non-repeating playback, modes 0 through 2 for
     /// empty callbacks or 0 through 3 for nonempty callbacks, and keys without
     /// per-key transitions. Other branches remain explicit errors. The renderer
@@ -186,12 +231,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 });
                 self.pna_session.next_registration += 1;
             } else if p.mode != 0 {
-                self.pna_session.waiting.push_back(PnaWait {
-                    registration: self.pna_session.next_registration,
-                    event: PnaEvent { layer, animation },
-                    accepts_input: p.mode == 2,
-                });
-                self.pna_session.next_registration += 1;
+                self.register_pna_wait(layer, animation, p.mode == 2);
                 self.finish_callback_batch();
                 self.control.pc = i.next_pc;
                 return Ok(ScriptStepOutcome::AnimationDispatched {
@@ -330,6 +370,8 @@ mod tests {
                     animation: vec![2],
                 },
                 accepts_input: true,
+                input_order: 0,
+                input_token: 1u64 << 61,
             });
             vm.pna_session.events.push_back(PnaEvent {
                 layer: vec![if v[0] == 1 { 1 } else { 3 }],
@@ -473,6 +515,8 @@ mod tests {
                 registration: u64::from(!wait_first),
                 event: event.clone(),
                 accepts_input: false,
+                input_order: 0,
+                input_token: 1u64 << 61,
             });
             vm.pna_session.callbacks.push(PnaCallback {
                 registration: u64::from(wait_first),
@@ -526,6 +570,8 @@ mod tests {
                         animation: vec![99],
                     },
                     accepts_input: false,
+                    input_order: 0,
+                    input_token: 1u64 << 61,
                 });
                 vm.timers
                     .waiting
@@ -630,6 +676,8 @@ mod tests {
                 registration,
                 event: event.clone(),
                 accepts_input: false,
+                input_order: 0,
+                input_token: 1u64 << 61,
             });
         }
         vm.pna_session.callbacks.push(PnaCallback {
@@ -675,6 +723,8 @@ mod tests {
                 registration,
                 event: event.clone(),
                 accepts_input: false,
+                input_order: 0,
+                input_token: 1u64 << 61,
             });
         }
         vm.pna_session.events.push_back(event.clone());
@@ -684,5 +734,66 @@ mod tests {
         vm.pna_session.events.push_back(event);
         vm.consume_pna_events();
         assert!(!vm.has_pending_pna_wait());
+    }
+    #[test]
+    fn enabled_pna_input_keeps_later_callback_for_natural_completion() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+        vm.set_pna_input_enabled(true);
+        vm.register_pna_wait(vec![1], vec![2], true);
+        vm.pna_session.callbacks.push(PnaCallback {
+            registration: 1,
+            event: PnaEvent {
+                layer: vec![1],
+                animation: vec![2],
+            },
+            target: vec![10],
+            ready: false,
+        });
+        let mut scene: SceneState<StandardGraphic<()>, ()> = SceneState::default();
+        let token = vm.pending_animation_input().unwrap();
+        assert!(vm.interrupt_animation_waits(&mut scene, token).unwrap());
+        assert!(!vm.has_pending_pna_wait());
+        assert!(vm.pending_pna_callback().is_none());
+        vm.pna_session.events.push_back(PnaEvent {
+            layer: vec![1],
+            animation: vec![2],
+        });
+        assert_eq!(vm.consume_pna_events(), 1);
+        assert_eq!(vm.pending_pna_callback().unwrap().0, [10]);
+        assert!(!vm.interrupt_animation_waits(&mut scene, token).unwrap());
+    }
+
+    #[test]
+    fn ready_callback_pna_input_requires_explicit_capability() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        for enabled in [false, true] {
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+            vm.set_pna_input_enabled(enabled);
+            vm.register_pna_wait(vec![1], vec![2], true);
+            vm.pna_session.callbacks.push(PnaCallback {
+                registration: 1,
+                event: PnaEvent {
+                    layer: vec![3],
+                    animation: vec![4],
+                },
+                target: vec![10],
+                ready: true,
+            });
+            if !enabled {
+                assert_eq!(
+                    vm.dispatch_ready_pna_callback(|_| panic!("capability guard before resolver")),
+                    Err(SessionError::UnsupportedCallbackContext { pc: 0 })
+                );
+                assert!(vm.pending_pna_callback().is_some());
+            } else {
+                assert!(matches!(
+                    vm.dispatch_ready_pna_callback(|_| Some(&program)).unwrap(),
+                    crate::PnaCallbackDispatch::Called { .. }
+                ));
+                assert!(vm.has_pending_pna_wait());
+                assert!(vm.pending_pna_callback().is_none());
+            }
+        }
     }
 }

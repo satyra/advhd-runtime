@@ -87,6 +87,7 @@ fn start(
             retain_history_checkpoints: false,
             delegate_audio_playback: true,
             timer_input_enabled: journal.timer_input_enabled(),
+            pna_input_enabled: journal.pna_input_enabled(),
             transferred_text_limit: has_movie.then_some(8344),
             extended_stop: if has_movie { 0x35b36 } else { 0x359d1 },
             ..advhd_probe::ProbeScope::through_composited_transitions()

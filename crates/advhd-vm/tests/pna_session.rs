@@ -1060,3 +1060,77 @@ fn callback_pna_parameter_guard_remains_after_a_wait_yield() {
     assert_eq!(host.prepares, prepares);
     assert_eq!(vm.location().pc, unsupported_pc);
 }
+#[test]
+fn opaque_pna_input_releases_wait_without_stopping_clock_and_survives_clone() {
+    let bytes = playback(b'a', 2, 0.24);
+    let program = NativeProgram::decode(&bytes, 10).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 2);
+    vm.set_pna_input_enabled(true);
+    let mut scene = scene(true);
+    vm.step_pna_playback(&mut scene, &mut Host::default(), LIMITS, 16)
+        .unwrap();
+    assert_eq!(vm.advance_pna_animations(&mut scene, 16), 0);
+    let token = vm.pending_animation_input().unwrap();
+    assert_eq!(token, 1u64 << 61);
+    let mut saved = vm.clone();
+    let mut saved_scene = scene.clone();
+    for (timeline, scene) in [(&mut vm, &mut scene), (&mut saved, &mut saved_scene)] {
+        let frame = scene
+            .layer(&[97])
+            .unwrap()
+            .payload
+            .pna
+            .as_ref()
+            .unwrap()
+            .visible_frame();
+        assert!(timeline.interrupt_animation_waits(scene, token).unwrap());
+        assert_eq!(
+            scene
+                .layer(&[97])
+                .unwrap()
+                .payload
+                .pna
+                .as_ref()
+                .unwrap()
+                .visible_frame(),
+            frame
+        );
+        assert!(!timeline.has_pending_pna_wait());
+        assert_eq!(timeline.pending_animation_input(), None);
+        assert_eq!(timeline.animation_input_generation(), 1);
+        assert!(!timeline.interrupt_animation_waits(scene, token).unwrap());
+        let mut selected_clone = timeline.clone();
+        let mut selected_scene = scene.clone();
+        assert_eq!(timeline.advance_pna_animations(scene, 224), 1);
+        assert_eq!(
+            selected_clone.advance_pna_animations(&mut selected_scene, 224),
+            1
+        );
+        assert_eq!(timeline.consume_pna_events(), 1);
+        assert_eq!(selected_clone.consume_pna_events(), 1);
+        assert_eq!(
+            scene
+                .layer(&[97])
+                .unwrap()
+                .payload
+                .pna
+                .as_ref()
+                .unwrap()
+                .visible_frame(),
+            Some(1)
+        );
+        assert_eq!(
+            selected_scene
+                .layer(&[97])
+                .unwrap()
+                .payload
+                .pna
+                .as_ref()
+                .unwrap()
+                .visible_frame(),
+            Some(1)
+        );
+        assert!(!timeline.has_pending_pna_wait());
+        assert!(!selected_clone.has_pending_pna_wait());
+    }
+}

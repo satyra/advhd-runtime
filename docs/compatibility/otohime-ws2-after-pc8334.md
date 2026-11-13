@@ -995,3 +995,61 @@ QuietEvents新VC消息在静默重放期间屏蔽，避免中间正文消费泄�
 `round98-final-cleanup.json`确认原player_settings及opening_checkpoint_v1逐字节恢复，SHA256分别`ff56725254bc349db01f1c659a0a155253308e0d63f278fcda9a0f9d94797a8f`、`dc3d4a375ac9eb2ae7a7e41688bc3b0cb0d90d60154c2093e5185321c2de436b`；movie-checkpoints仍不存在，私有夹具、设备round98临时文件、测试包均移除。保留正式3b主包与原1280×720/density240，清理前主/test实装SHA见`round98-final-installed-apks.json`。初始2cb与最终3b阶段证据分别保存，测试失败和追踪限制未覆盖，原版程序与资源只留本机，未操作Neko。
 
 本轮已接通经原处理器验证的不同图层及同图层不同名称多动画同时中断、有限重播、timer吞手势保留正文/语音、混合B/T/W发布边界存读档和普通PC安全自然恢复。重复精确AnimationKey、空callback的输入PNA mode2混合选择、camera/特殊context及未验证window/parallel/transition/capture/shake组合仍显式拒绝；不把已支持的非空PNA callback一概标为未支持。已接受非正文输入后的自动marker日志终点仍未验证，继续拒存。恢复发布边界不等于任意帧相位或音频游标精确恢复，更不代表兼容商业原版存档。回想继续跳过。
+
+## round99（2026-11-13）：呈现时间口径复核与PNA输入混合等待
+
+基线`705a619`。对round98原始SurfaceFlinger三列重新核对：127行全部为正有效值，没有重复整行；actualPresentTime仅103个唯一值，相邻间隔为78个16.667ms、24个33.333ms及24个0ms。先前报告的48.871fps由限定窗口后去重时间槽得到，不能直接当作每个buffer实际显示的帧率，更不能据此断言丢了多少帧。新分析保留原始顺序、三列、重复/无效统计，先按8秒窗口过滤，再用相同尾窗对齐CPU日志。证据`round99-old-sf-analysis.json`和`round99-pacing-analyze.py`。前述104ms长帧及HWUI长同步等待仍成立，不因统计口径修正而撤销。
+
+原AdvHDPerf在applyNativeFrame返回后写入，测得的是CPU图像更新完成，不能将其简称为已完成GPU提交或呈现。增加默认关闭的Drawable计数（update/draw耗时、变更瓦片与写入/复制字节）和测试端FrameMetrics原始记录；不增加逐瓦片时钟或逐帧诊断日志。独立测试比较真实PC113045以及ABBA顺序的同对象可变图片更新/两份预建图片切换，场外校验像素，窗口内不轮询设备，结束后一次获取SF尾部。该实验只隔离更新/上传路径整体成本，不凭改善推定某个互斥锁，更不未经完成fence直接改为生产双缓冲。
+
+PNA方面，原处理器10组wstring-v2实验验证：mode2空callback是消耗型type10登记，输入仅删一条等待、不终止播放、不转发空type0；前置动画可级联，后置动画/timer/正文留给下一输入；同名等待逐个消费，同名非空callback仍保留至自然type10 ready。参数与实验边界见[动画规格](../WS2_ANIMATION_PARAMETERS.md)round99段。新会话J4启用该输入能力，J1/J2/J3保持旧能力和登记身份；J4保留J3计时器输入。PNA token使用正Long的`1<<61`区域，正文保留返回Retained，实际非正文副作用只记一次generation，不新增伪造的用户决定。
+
+真实资源构造沿用ANA039A原4帧key（0/1/2/3、fraction0/.25/.5/.75、flagfalse）。root原st02在2秒提交callback，st03位置动画mode3后启动INPUT PNA10秒/mode2/空callback；callback提交st04动画和T51。第150tick点击只影响前置位置动画与PNA等待并保留正文/语音，第500tick第二次才消费正文和后置动画；repeat0/1分别501/1269tick回原CO_01 T2278，终帧hash1115733386/-1543400927。第200/400tick附近实际左半图不同，证明位置已停后PNA图片仍继续。CPU正向通过，证据`round99-pna-input-export.log`，4份新ARC只在本机round99-fixtures。
+
+开发中的失败保留：最初Probe拒绝mode3→52批次边界，依据原码证据只开放J4、mode2空callback并在实际产生阻塞后封批；随后夹具helper留下不同STILL轨触发已有MultipleTracks保护，修正夹具移除STILL，未放宽生产多PNA轨语义；图像断言最初只监听Motion而未监听IdleMotion，修正测试事件范围后通过。J4启用后版本拒绝单测的“未知J4”改为未知J5。最终设备结果及性能结论将在本节接续记录，不把CPU通过写成Android验收。
+
+### round99 补查、候选与CPU基线
+
+只读集成复核发现纯PNA无callback路径仍落入旧的仅推进PNA循环，未发布输入B、也未推进前置位置动画。已让J4空callback mode2转入统一等待调度，并只在该能力启用且有PNA等待时扩展全局等待检查，旧版本分流保持不变。新增纯PNA真实夹具B1296→原T2278：自然625tick；第60次poll提前输入后60tick到正文，覆盖位置动画完成所需的下一帧。此前带callback夹具无法覆盖此问题，新增用例后真实动画套件共11项全部通过。
+
+最终CPU基线435通过、0失败、92项外部样本测试默认忽略，结果块77；VM91、native25，真实动画11项与callback11项分别实跑通过，fmt与工作区all-target Clippy通过。首次全工作区因ProbeScope字面量重复新增字段编译失败，修掉重复后全套重跑，失败日志`round99-workspace.log`保留。最终证据`round99-workspace-final.log`、`round99-workspace-counts.json`、`round99-real-animation-all.log`、`round99-real-callback.log`和`round99-clippy.log`。
+
+探索性诊断基线为旧3b/J3 native加默认关闭计数的主包C7939BF8…，其测试v2为D06C8ABC…，与最终J4候选分开。真实场景初次8秒476次update/draw累计update1452.50ms、图像复制1.7547GB；changed_tiles合计258，不由此反推出准确无变化帧数。两轮ABBA中预建图明显降低CPU更新和command_issue，但总时延、SF尾部没有一致改善，一次预建图仍出现FrameMetrics total约405ms、swap约340ms；复跑未再出现该长阻塞。不能认定可变Bitmap就是104ms唯一原因，也不把预建双图直接作为生产方案。
+
+最小候选仅在源图像完全相等时跳过瓦片扫描、CPU图像复制及invalidate；保留含宽高头的previous数组并比较整数组，变更帧仍走原halo、CPU镜像与硬件瓦片路径。诊断第9字段单独记录unchanged_updates，旧8字段基线标为未提供而非0。额外整体比较对变更帧是否有收益需设备配对，真实帧数降低可能来自省去重复重绘，不能自动判为掉帧。含影片ARM64主APK `e2ffb0186db3db7cf9bc19e03fd493235343f5fcf3ceea2279deffb9d3741f57`已构建，原6份新ARC hash在`round99-fixture-manifest.json`，原4份冻结资源再次复核未改。ARM测试产物已构建34/25/35/91预期项，实际执行结果另列。
+
+### round99 PNA Android阶段验收
+
+最终主包E2FF配测试004D95FF…完成PNA repeat0/1准备与外部force-stop冷读4项。每组覆盖T90、W:false88、after89：保存原始完整冻结图/JPEG，精确J4边界，两个实际正文手势，原存档Map不改，继续一次到PC2323。首手势后charHIN实际仍播放，原text/voice引用保持；W期间固定保留8秒，左ROI出现3种画面，末750ms右ROI仍有6–7种画面，确认第二次手势前后置位置动画尚未自然结束。该采样证明期间PNA继续播放，不表示整个8秒始终有像素变化，PNA允许正常结束。
+
+repeat0第二手势后准备225ms、冷T249ms、直接冷W187ms到原T2278，完整终帧1115733386；repeat1分别12703/12705/12627ms，终帧-1543400927，仍使用11.5秒下限验证完整后续轮。每组结束原prefs逐字节恢复，movie目录仍不存在。证据`round99-pna-input-{0,1}-{prepare,cold}-instrumentation.log`和对应device日志、`round99-pna-input-cleanup.json`。004的结果按实际测试包保留，不改标为后续v4。
+
+后续纯PNA测试的静态复核修正了两种测试假设：点击后立即检查animationWait会与异步旧B消息竞态，改在已发布T及后续稳定期验证；自然End后的普通存档策略应为false、checkpointImage为null，不能用强制冻结图的ready条件等待。生产未因此修改。最终测试v4 SHA256 `6dc5b3b9d6d66b9314c45f57bad2ac48cff8dd4744cf7ebeb1c9fc254b09ef0d`，用于接续纯PNA、旧档和三组配对测量；v2/v3保留但不虚报设备通过。
+
+### round99 正式配对：减少重复更新，不把计数当呈现率
+
+固定测试v4，按基线C793/J3 native与候选E2FF/J4交替运行3组真实PC113045窗口。每窗原pref恢复，未改模拟器vsync=false、2vCPU、2048MB配置，也未据此归因。原始FrameMetrics、Drawable计数、SF三列与同尾窗CPU数据分别保存。探索性单real与两轮ABBA不并入正式配对。
+
+首组基线存在明显异常，实际8.376秒仅257次update，unknown delay max358.985ms、swap max500.610ms、total max789.403ms，不能将其与正常候选的差值全部算成算法收益。较正常的第2/3组，每update平均2.928→2.310ms、3.359→2.099ms；按实际窗口长度整图复制率220.7→120.6MB/s、215.0→118.4MB/s；changed_tiles260→262、260→257接近。三窗候选明确跳过216/217/223次完全相同的更新，updates479/479/480，实际draw263/262/257，与非空变化更新数相等。旧基线没有unchanged计数，标unknown而非0。按单次更新与复制量，有证据支持保留该小范围优化。
+
+候选已绘制帧FrameMetrics total中位10.053–11.274ms、P95 18.284–18.887ms、max21.749–23.584ms；这是只对实际绘制帧的统计，不是每次VM tick或固定60Hz采样，不能直接比较FrameMetrics n为fps。候选SF尾部最大间隔183.333ms，省去不变图像重绘后出现静态间隔是预期可能性，不将它当作确定丢帧；也不凭总数推定每个长间隔都已逐帧关联。第3基线另有total98.484ms/unknown_delay90.552ms，因此原偶发长帧问题仍未被证明根治。
+
+SF始终在end标记后对精确buffer层取一次尾部127行，按窗口ns过滤并保留重复时间戳。前5窗没有取证后的独立layer清单，且仪器结束后gfxinfo为空；FrameMetrics与原SF仍保留，但不虚报该补证据。第3组candidate额外确认取SF后精确layer仍存在，并获取即时gfx-window-end。证据`round99-paired-real-comparison.json/log`、`round99-paired-environment.json`及各窗口原始文件。
+
+E2FF＋v4的纯PNA natural/early两项通过：B1296→T2278自然10171ms；提前路径从B开始计1254ms（含点击前1秒等待），随后4.5秒左ROI有3种画面、冻结图不变、无B重武装，单击到PC2323。自然路径最终live图稳定、policyfalse且checkpointImage=null，未把普通档误要求为冻结日志档。证据`round99-final-pure-pna.log`。
+
+上轮3b原J3 mixed1-1已直接冷读通过，原XML/hash/voice属性/资源不先重存，T/W:false/after、正文语音、完整冻结图/JPEG与保存Map不变；`round99-legacy-j3-source.json`明确direct_cold_without_resave。原049的J2 single/replay两项也通过，余程244/6342ms、终帧558560017/140464674，仍保持J2。证据`round99-final-legacy-j3.log`、`round99-final-legacy97-j2.log`及各设备日志。
+
+E2FF＋v4继续通过round95原J1两类直接冷读（原正文交接回调、竞争动画等待），原记录/版本、完整冻结图/JPEG及点击次序保持。timer代表路径也通过，实际定时后进入CALLBACK_TEST PC41再回原CO_01 T2278。证据`round99-final-legacy95.log`、`round99-final-timer.log`；未把旧档重新prepare成J4后冒称兼容。
+
+自然marker准备/冷读一对通过：自然B1301结束后手动slot88及真实0x19自动slot201保持空journal、PC2279/ordinal1，恢复T2307后下一发布正文3301，原保存记录不重复写入。ARM四组在专用设备实际执行Probe34、native25、Lua35、VM91全部0失败/0忽略，二者Probe/Lua覆盖重叠不合计为独立测试总数。首次执行驱动在设备运行前因清单UTF-8 BOM解码失败，明确改读utf-8-sig后只重跑ARM步骤；原失败及修复后日志分别保留。证据`round99-final-natural-marker.log`、`round99-arm-results.json`、`round99-arm-execution.log`和本轮manifest。
+
+### round99 最终持续变化对照、清理与剩余边界
+
+最终E2FF＋v4完成ABBA四窗，每窗480个FrameMetrics样本。两次可变图窗口480次update且unchanged_updates=0，平均update4.756/5.456ms，total中位18.517/18.627ms、P95 19.101/19.251ms。旧诊断基线两组可变图平均update为5.980/5.914及7.010/5.225ms；未观察到持续变化路径明显退化，但本项不是交替配对实验，不据此宣称确定收益。预建不可变图仍有约18/35ms的阶段差异，不能据此宣称实际呈现率已修复。证据`round99-candidate-final-ab*`、`round99-abba-comparison.json`。
+
+最终设备验收限定LDPlayer index10 `advhd-runtime-qa-20261111`、ADB `emulator-5574`、serial `005e2fff`；Neko未操作。测试包卸载、六份新夹具及round99设备临时文件清空，性能JSON本地归档后删除。保留主包E2FF，原player_settings与opening_checkpoint_v1逐字节恢复，SHA256分别为`ff56725254bc349db01f1c659a0a155253308e0d63f278fcda9a0f9d94797a8f`和`dc3d4a375ac9eb2ae7a7e41688bc3b0cb0d90d60154c2093e5185321c2de436b`；movie-checkpoints目录仍不存在，1280×720/240及模拟器配置未改。证据`round99-final-cleanup.json/log`、`round99-final-installed-apks.json`、`round99-validation-final-results.json`。原BOM驱动失败与成功重试分别保留，不覆盖失败历史。
+
+104ms长帧底层原因仍未知：HWUI同步/提交边界与CPU更新可以区分，但当前无root且无可用tracefs/debugfs，无法继续分离驱动、guest调度与host暂停。后续需要可取完整trace的Android设备；不能调快VM时钟或根据SF重复时间槽伪报真实呈现帧率。本轮只确认重复图像更新优化和指定等待组合，不声称偶发卡顿消除。
+
+其余camera/special-context/window/parallel/transition/capture/shake等待交叉、重复AnimationKey等未验证组合继续明确拒绝；PNA负duration、非零delay、keytransition未新增原处理器验证，callback内52仍限定既有mode1。存档覆盖已发布B/T/W边界，不是任意动画相位/音频偏移或商业存档兼容；非正文输入自动marker日志终点尚未验证。timer/PNA排序有原处理器与VM测试，设备仅覆盖上述夹具。未重跑全量OP/BGM/设置/鼠标/旋转/自动删除或整条角色路线，沿用此前证据而不扩大本轮声明；回想继续跳过。原版资源与商业程序均只留本机。

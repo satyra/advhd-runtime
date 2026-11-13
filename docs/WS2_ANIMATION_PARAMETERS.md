@@ -495,3 +495,64 @@ Rust 把多候选 guard 从“同 layer”收窄为“重复精确 AnimationKey�
 context=-1、名称存在及既有交叉等待限制。定向回归覆盖同层同XY/不同通道、短/长名称、
 单方/双方replay、点击前后独立 VM/scene clone、每名称一次完成与重复key原状态拒绝。
 这项原码证据不等同于新APK验收；后续真实资源与设备结果应以新的候选版本另记。
+
+## round99：空 callback PNA mode2 的消耗型混合输入
+
+原 EXE SHA256 仍为 `f3826cfc878aec4fee75b624fd8b04245e5bd26b915f6ca78836dfa8ae9c59b1`。
+本机证据为 `D:/codex/analysis/round99-pna2-mixed-input-oracle-wstring-v2.py/json/log`，
+以及 `round99-pna-input-disasm.py/log`。复用 round98 修正后的完整 wstring 调用契约，
+实际执行原 `460E90/51FFF0/520600/47283D/472767`、动画控制器与 timer pool。
+`43F910` 仍仅替换为真实消费者可读取的环形队列追加，PNA `4D5690` 播放准备仍为
+返回成功的边界替身；最后显式送入 type10 只验证匹配，不冒称本轮原码夹具推进了
+PNA 像素或播放时钟。未执行 OS 窗口输入，原程序和资源均留本机。
+
+52 的布局为直接 NUL layer、直接 NUL animation、LE f32 duration、LE i16 repeats、
+LE f32 delay、u8 mode、直接 NUL callback。本轮原参数为 `P`、`pna`、
+`1.0f32`（bits `3F800000`）、0、`0.0f32`（bits `00000000`）、2、空串；
+另两组相同参数但 callback 为 `callback`，只核对既有异步登记不被输入删除。
+不存在间接数值掩码或额外 flag。47/48 沿用 group1、curve0、mask0、
+四个 f32 `[100,20,0,0]`/`[200,20,0,0]`、1000ms、单段 repeat0、delay0，
+48 repeat_override0、mode3、flag0、空 callback。timer 为直接 `timer`、2000ms，
+12 mode1、空 callback、配置速度0。输入为原空名称 type0/context=-1；先更新16+184ms，
+每次手势后再更新16ms。JSON 保留每次调用的原值、全部登记、池节点、位置和事件。
+
+10组原结果明确区分选择与等待释放：
+
+- PNA 单独或排在动画前时，首手势仅删除一条 input_accept1 的 type10 等待；
+  不调用动画 finish、不追加空 type0、不生成 type10。PC仍为12345，单独组 blocking 从1变0。
+- `A/PNA/B/正文` 首手势先选 A（finish、accept0重入、转发一次空 type0），
+  再删除 PNA 等待并结束级联。B 和正文保留；第二次才选 B 并清正文。
+  `A/B/PNA/正文` 则首手势选 A/B/PNA，正文留至下一次。
+- `A/正文/PNA/B` 首手势仅选 A 并清正文，第二次仅删 PNA，第三次才选 B。
+  因而正文与 PNA 都不能在同一转发链中被跨越。
+- `A/PNA/timer/B/正文` 首次选 A/PNA，真实 timer 池节点保留；第二次才删除 timer，
+  第三次选 B/正文。交换 timer/PNA 顺序，相应交换两次消耗。每次手势只消耗最早一个。
+- 两条完全同名 PNA 登记 `A/PNA/PNA/B/正文` 必须两次手势各删一条，随后第三次
+  才选 B/正文；没有重复动画 key 的 finish 重入问题。
+- 同名非空 callback 登记位于 wait 前或后时，点击只删空 callback wait，
+  callback 登记和 ready0 均保留；最后真实520600收到显式 type10才将其置ready1。
+
+selected caller 的原跳表进一步确认 type10 直接去 `472997` 的通用结束分支，
+没有 type2 timer 删除、type5 finish/重入/转发或正文清页分支。输入只解除等待，
+不要求停止 PNA 播放；Rust 真正 PNA bank 的单测继续推进到自然完成并消费一次事件。
+原码本轮未测重复/负持续、非零 delay、特殊 context、窗口、capture、transition/shake
+交叉选择，也未扩大 callback 内52的现有 mode1支持范围。
+
+VM 以 `set_pna_input_enabled(bool)` 显式启用新选择，默认false。
+启用后空 callback mode2等待记录全局 input_order，并使用独立标签 `1<<61` 加原PNA登记号
+形成正Long范围 opaque token；原登记号仍与 callback共用，完成匹配继续按原FIFO。
+PNA占用一次全局次序并递增；timer保留原先不递增规则，因此timer先登记与后续PNA
+同序时timer优先，PNA先登记则后续timer自然取得更大次序。PNA mode1不占输入次序。
+`pending_animation_input` 复用已有B候选通道发布最早动画/timer/PNA，
+`interrupt_animation_waits` 在最早消耗者前只finish已验证的动画，再删除恰好一条等待。
+过期token优先无效果；自然完成、图层删除、clone均携带或销毁对应元数据。
+
+正文前的PNA与timer一样返回 `TextAdvance::Retained`，不清页、不停止语音，fresh正文
+ID保留原登记次序；`text_input_changes_waits` 包含这类手势，一次手势的
+`animation_input_generation` 仅增加1。无剩余等待时宿主可立即继续调度，无需为了
+PNA输入人为增加16ms；尚存动画type5等待则继续等正常帧。
+
+新能力会增加PNA的B候选、改变后续animation/AP次序，以及在PNA吞输入时重武装正文ID。
+所以宿主须使用新J4能力边界；J1/J2/J3不启用PNA次序和候选，不能重解释旧决策。
+旧版本timer门槛仍保持原语义；J4同时启用既有timer输入。内存clone回归与落盘重放
+分别验收，原码登记实验不等于Android或持久化存档已经验证。

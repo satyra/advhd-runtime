@@ -890,6 +890,7 @@ fn opening_state_trace(
             delegate_audio_playback: false,
             transferred_text_limit: None,
             timer_input_enabled: true,
+            pna_input_enabled: true,
         },
         |_, _, can_continue| can_continue
     ));

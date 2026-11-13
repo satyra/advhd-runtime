@@ -22,7 +22,7 @@ import java.util.Properties;
 final class MixedAnimationTimerScenario {
     private static final String CALLBACK="CALLBACK_MIX";
     private static final int TEXT_PC=51,AFTER_PC=2278;
-    private static final class VoiceProbe {Object binding;String identity;long clickedAt;int remainingMs;}
+    static final class VoiceProbe {Object binding;String identity;long clickedAt;int remainingMs;}
     static void run(Instrumentation test,Bundle args) {
         SharedPreferences settings=test.getTargetContext().getSharedPreferences("player_settings",0),saves=test.getTargetContext().getSharedPreferences("opening_checkpoint_v1",0);
         Map<String,?> oldSettings=new HashMap<>(settings.getAll()),oldSaves=new HashMap<>(saves.getAll());
@@ -81,15 +81,15 @@ final class MixedAnimationTimerScenario {
         android.util.Log.i("AdvHDQA","mixed completion elapsedMs="+elapsed+" expected="+min+".."+max);
         require(elapsed>=min&&elapsed<=max,"Mixed natural remainder timing differs: "+elapsed+" expected "+min+".."+max);
     }
-    private static int textDecisionCount(String j){return CheckpointJournalAssertions.trueFamilyCount(j,"a")+CheckpointJournalAssertions.trueFamilyCount(j,"p");}
+    static int textDecisionCount(String j){return CheckpointJournalAssertions.trueFamilyCount(j,"a")+CheckpointJournalAssertions.trueFamilyCount(j,"p");}
     private static String voiceIdentity(Object value){if(value==null)return null;String[] fields=((String)value).split("\t");require(fields.length>=5,"Original voice event is incomplete");return String.join("\t",Arrays.copyOf(fields,5));}
-    private static Properties content(Activity a){Properties p=new Properties();p.setProperty("text",text(a,"subtitle"));p.setProperty("speaker",text(a,"speaker"));String v=voiceIdentity(get(a,"lastVoiceEvent"));require(v!=null&&v.startsWith("A\tcharHIN\tVoice.arc\t202373217\t"),"Fixture has no nonempty original charHIN voice identity");p.setProperty("voice",v);return p;}
-    private static void assertContent(Activity a,Properties p){require(text(a,"subtitle").equals(p.getProperty("text"))&&text(a,"speaker").equals(p.getProperty("speaker")),"Retained/restored callback text or speaker changed");require(Objects.equals(voiceIdentity(get(a,"lastVoiceEvent")),p.getProperty("voice")),"Retained/restored original voice identity changed");}
-    private static void writeContent(File dir,Properties p)throws Exception {try(FileOutputStream out=new FileOutputStream(new File(dir,"retained-content.properties"))){p.store(out,"Original published callback content");}}
-    private static Properties readContent(File dir)throws Exception {Properties p=new Properties();try(FileInputStream in=new FileInputStream(new File(dir,"retained-content.properties"))){p.load(in);}return p;}
+    static Properties content(Activity a){Properties p=new Properties();p.setProperty("text",text(a,"subtitle"));p.setProperty("speaker",text(a,"speaker"));String v=voiceIdentity(get(a,"lastVoiceEvent"));require(v!=null&&v.startsWith("A\tcharHIN\tVoice.arc\t202373217\t"),"Fixture has no nonempty original charHIN voice identity");p.setProperty("voice",v);return p;}
+    static void assertContent(Activity a,Properties p){require(text(a,"subtitle").equals(p.getProperty("text"))&&text(a,"speaker").equals(p.getProperty("speaker")),"Retained/restored callback text or speaker changed");require(Objects.equals(voiceIdentity(get(a,"lastVoiceEvent")),p.getProperty("voice")),"Retained/restored original voice identity changed");}
+    static void writeContent(File dir,Properties p)throws Exception {try(FileOutputStream out=new FileOutputStream(new File(dir,"retained-content.properties"))){p.store(out,"Original published callback content");}}
+    static Properties readContent(File dir)throws Exception {Properties p=new Properties();try(FileInputStream in=new FileInputStream(new File(dir,"retained-content.properties"))){p.load(in);}return p;}
     private static Object audioField(Object voice,String name){try{Field f=voice.getClass().getDeclaredField(name);f.setAccessible(true);return f.get(voice);}catch(ReflectiveOperationException e){throw new RuntimeException(e);}}
     private static Object liveVoice(Activity a){return ((Map<?,?>)get(a,"audioSlots")).get("charHIN");}
-    private static VoiceProbe playAndClick(Instrumentation t,Activity a)throws Exception {
+    static VoiceProbe playAndClick(Instrumentation t,Activity a)throws Exception {
         await(t,a,()->get(a,"textReveal")==null,30000);require(voiceIdentity(get(a,"lastVoiceEvent"))!=null,"No original voice is available for replay");
         t.runOnMainSync(()->invoke(a,"messageAction",new Class<?>[]{int.class},4));
         await(t,a,()->{Object v=liveVoice(a);return v!=null&&Boolean.TRUE.equals(audioField(v,"ready"))&&((MediaPlayer)audioField(v,"player")).isPlaying();},10000);
@@ -97,7 +97,7 @@ final class MixedAnimationTimerScenario {
         t.runOnMainSync(()->{sample.binding=liveVoice(a);MediaPlayer player=(MediaPlayer)audioField(sample.binding,"player");require(player.isPlaying(),"Original voice ended before the gesture");sample.remainingMs=player.getDuration()-player.getCurrentPosition();require(sample.remainingMs>0,"Original voice has no measurable remaining playback");sample.identity=voiceIdentity(get(a,"lastVoiceEvent"));sample.clickedAt=SystemClock.uptimeMillis();((TextView)get(a,"subtitle")).performClick();});
         return sample;
     }
-    private static void checkRetainedVoice(Instrumentation t,Activity a,VoiceProbe sample) {
+    static void checkRetainedVoice(Instrumentation t,Activity a,VoiceProbe sample) {
         t.runOnMainSync(()->{long elapsed=SystemClock.uptimeMillis()-sample.clickedAt;Object now=liveVoice(a);boolean playing=now==sample.binding&&((MediaPlayer)audioField(now,"player")).isPlaying();
             require(Objects.equals(voiceIdentity(get(a,"lastVoiceEvent")),sample.identity),"Retained gesture cleared the nonempty original replay voice");
             require(playing||elapsed>=sample.remainingMs,"Retained gesture stopped original live voice before its natural duration: remaining="+sample.remainingMs+" elapsed="+elapsed);

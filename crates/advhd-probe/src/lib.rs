@@ -76,6 +76,8 @@ pub struct ProbeScope {
     pub transferred_text_limit: Option<usize>,
     /// New input-timer selection is disabled when replaying J1/J2 sessions.
     pub timer_input_enabled: bool,
+    /// Empty-callback PNA input selection is enabled only for new J4 sessions.
+    pub pna_input_enabled: bool,
 }
 impl ProbeScope {
     pub fn through_composited_transitions() -> Self {
@@ -289,6 +291,7 @@ impl ProbeScope {
             delegate_audio_playback: false,
             transferred_text_limit: None,
             timer_input_enabled: true,
+            pna_input_enabled: true,
         }
     }
 }
@@ -661,6 +664,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         delegate_audio_playback,
         transferred_text_limit,
         timer_input_enabled,
+        pna_input_enabled,
     } = scope;
     assert!(
         !delegate_audio_playback || !retain_history_checkpoints,
@@ -1520,6 +1524,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         8,
     );
     vm.set_timer_input_enabled(timer_input_enabled);
+    vm.set_pna_input_enabled(pna_input_enabled);
     let mut audio = include_bgm.then(|| OpeningAudioFixture {
         archive: files.bgm.clone().expect("configured Bgm archive"),
         voice: None,
@@ -1891,7 +1896,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         // the old opcode-12-only wait loop.
         if extended_stop > 1207
             && (vm.timer_wait_blocks_dispatch()
-                || (callback_session
+                || ((callback_session || (pna_input_enabled && vm.has_pending_pna_wait()))
                     && (vm.pna_wait_blocks_dispatch() || vm.animation_wait_blocks_dispatch()))
                 || (timer_wait_ticks != 0 && vm.has_pending_animation_wait()))
             && !vm.callback_batch_active()
@@ -1913,7 +1918,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             ) {
                 return false;
             }
-            // Selected type-2 removes its registration immediately. With no
+            // Selected type-2/type-10 removes its registration immediately. With no
             // remaining wait, native dispatch resumes without an extra frame.
             if !vm.timer_wait_blocks_dispatch()
                 && !vm.pna_wait_blocks_dispatch()
@@ -1940,12 +1945,16 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             } else {
                 SceneUpdate::Tick(16)
             };
-            let tick = if !pacing_scene && !callback_session && timer_input_enabled {
-                SceneUpdate::AnimationTick(16)
-            } else {
-                tick
-            };
-            if (pacing_scene || callback_session || timer_input_enabled) && !update(tick) {
+            let tick =
+                if !pacing_scene && !callback_session && (timer_input_enabled || pna_input_enabled)
+                {
+                    SceneUpdate::AnimationTick(16)
+                } else {
+                    tick
+                };
+            if (pacing_scene || callback_session || timer_input_enabled || pna_input_enabled)
+                && !update(tick)
+            {
                 return false;
             }
             if vm.advance_scene_shake(16) {
@@ -2218,12 +2227,18 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             continue;
         }
         if unsealed_animation_batch {
-            // The verified mode-3 intervals end with mode 2 or a timer wait.
+            // Verified mode-3 intervals may also yield at an empty-callback PNA input wait.
             assert!(
                 matches!(
                     location.opcode,
                     Some(0x09 | 0x11 | 0x12 | 0x14 | 0x45 | 0x47 | 0x48 | 0x57)
-                ),
+                ) || (pna_input_enabled && location.opcode == Some(0x52) && {
+                    let p = advhd_script::native_pna::PnaPlayParameters::parse(
+                        vm.active_instruction().unwrap().unwrap().operands,
+                    )
+                    .unwrap();
+                    p.mode == 2 && p.callback.is_empty()
+                }),
                 "unverified animation batch boundary at {location:?}"
             );
         }
@@ -2814,6 +2829,10 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 .unwrap_or_else(|error| {
                     panic!("PNA playback at {location:?} operands={operands:02x?}: {error:?}")
                 });
+            if vm.pna_wait_blocks_dispatch() && unsealed_animation_batch {
+                vm.end_animation_dispatch_batch();
+                unsealed_animation_batch = false;
+            }
             executed.push(0x52);
             if matches!(
                 outcome,
@@ -2822,7 +2841,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 // Native mode 0 starts the clock without a script wait.
                 continue;
             }
-            if callback_session {
+            if callback_session || (pna_input_enabled && p.mode == 2 && p.callback.is_empty()) {
                 pna_wait_pc = location.pc;
                 timer_wait_ticks = 0;
                 if let Some(wait) = vm.pending_text() {

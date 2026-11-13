@@ -573,10 +573,18 @@ fn mixed_fixture(
     repeats: i16,
     animation_mode: u8,
 ) -> (OpeningFiles, Fixture, usize) {
+    mixed_fixture_named(timer_mode, repeats, animation_mode, "legacy")
+}
+fn mixed_fixture_named(
+    timer_mode: u8,
+    repeats: i16,
+    animation_mode: u8,
+    suffix: &str,
+) -> (OpeningFiles, Fixture, usize) {
     let (files, fixture, _) = fixture_named(
         false,
         0,
-        &format!("multi-mixed-{timer_mode}-{repeats}-{animation_mode}"),
+        &format!("multi-mixed-{timer_mode}-{repeats}-{animation_mode}-{suffix}"),
     );
     let mut bytes = fs::read(&files.opening).unwrap();
     let archive = WillV2Archive::parse(&bytes).unwrap();
@@ -929,4 +937,331 @@ fn ordinary_pc_replay_waits_before_consuming_text_with_active_animations() {
     assert_eq!(stage.get(), 2);
     assert_eq!(declined.get(), 768);
     assert_eq!(consumed.get(), 1);
+}
+
+fn pna_input_fixture(repeats: i16) -> (OpeningFiles, Fixture, usize) {
+    pna_input_fixture_named(repeats, "pna-input")
+}
+fn pna_input_fixture_named(repeats: i16, suffix: &str) -> (OpeningFiles, Fixture, usize) {
+    let (files, fixture, text_pc) = mixed_fixture_named(1, repeats, 3, suffix);
+    let mut bytes = fs::read(&files.opening).unwrap();
+    let archive = WillV2Archive::parse(&bytes).unwrap();
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name().eq_ignore_ascii_case("CO_01.ws2"))
+        .unwrap();
+    let offset = entry.payload_offset();
+    let mut body = decode(entry.raw_payload());
+    let mut playback = b"\x52st02\0st02_ANIME\0".to_vec();
+    playback.extend(2f32.to_le_bytes());
+    playback.extend(0i16.to_le_bytes());
+    playback.extend(0f32.to_le_bytes());
+    playback.push(2);
+    playback.extend(b"CALLBACK_MIX\0");
+    playback.extend(b"\x48st03\0PURE\0");
+    playback.extend(0i16.to_le_bytes());
+    playback.extend([3, 0, 0]);
+    playback.extend(b"\x52st03\0INPUT\0");
+    playback.extend(10f32.to_le_bytes());
+    playback.extend(0i16.to_le_bytes());
+    playback.extend(0f32.to_le_bytes());
+    playback.extend([2, 0]);
+    playback.push(6);
+    playback.extend(0x8acu32.to_le_bytes());
+    assert!(playback.len() <= 0x548 - 0x4e8);
+    body[0x4e8..0x548].fill(0);
+    body[0x4e8..0x4e8 + playback.len()].copy_from_slice(&playback);
+    for (out, b) in bytes[offset..offset + body.len()].iter_mut().zip(body) {
+        *out = b.rotate_left(2);
+    }
+    fs::write(&files.opening, &bytes).unwrap();
+    let calls = fs::read(&files.calls).unwrap();
+    let archive = WillV2Archive::parse(&calls).unwrap();
+    let mut entries: Vec<_> = archive
+        .entries()
+        .iter()
+        .map(|e| (e.name().to_owned(), e.raw_payload().to_vec()))
+        .collect();
+    let setup = entries
+        .iter_mut()
+        .find(|(name, _)| name.eq_ignore_ascii_case("ANA039A.ws2"))
+        .unwrap();
+    let mut setup_body = decode(&setup.1);
+    assert_eq!(&setup_body[setup_body.len() - 2..], &[5, 255]);
+    setup_body.truncate(setup_body.len() - 2);
+    // This fixture starts INPUT directly. Do not leave the helper's distinct
+    // STILL track active on this same layer: that combination is unsupported.
+    let mut decoder =
+        advhd_script::Decoder::new(&setup_body, advhd_script::Profile::AdvHd19910Candidate);
+    let mut filtered = Vec::new();
+    let mut previous_pc = 0;
+    while let Some(instruction) = decoder.next_instruction().unwrap() {
+        let omit = match instruction.opcode {
+            0x51 => {
+                let p = advhd_script::native_pna::PnaKeyParameters::parse(instruction.operands)
+                    .unwrap();
+                p.layer == b"st03" && p.animation == b"STILL"
+            }
+            0x52 => {
+                let p = advhd_script::native_pna::PnaPlayParameters::parse(instruction.operands)
+                    .unwrap();
+                p.layer == b"st03" && p.animation == b"STILL"
+            }
+            _ => false,
+        };
+        if !omit {
+            filtered.extend_from_slice(&setup_body[previous_pc..instruction.next_pc]);
+        }
+        previous_pc = instruction.next_pc;
+    }
+    setup_body = filtered;
+
+    // Original ANA039A keys, verified by the existing real PNA callback fixture.
+    for (frame, fraction) in [(0i16, 0f32), (1, 0.25), (2, 0.5), (3, 0.75)] {
+        setup_body.extend(b"\x51st03\0INPUT\0");
+        setup_body.extend(frame.to_le_bytes());
+        setup_body.extend(fraction.to_le_bytes());
+        setup_body.push(0);
+    }
+    setup_body.extend([5, 255]);
+    setup.1 = encode(&setup_body);
+    let calls = pack(&entries);
+    fs::write(&files.calls, &calls).unwrap();
+    if let Some(dir) = std::env::var_os("ADVHD_CALLBACK_FIXTURE_DIR") {
+        let dir = PathBuf::from(dir);
+        fs::write(
+            dir.join(format!("round99-pna-input-{repeats}-opening.arc")),
+            bytes,
+        )
+        .unwrap();
+        fs::write(
+            dir.join(format!("round99-pna-input-{repeats}-calls.arc")),
+            calls,
+        )
+        .unwrap();
+    }
+    (files, fixture, text_pc)
+}
+
+#[test]
+#[ignore = "requires licensed original archives"]
+fn pna_input_consumes_one_gesture_without_stopping_playback_or_callback_text() {
+    for repeats in [0, 1] {
+        let (files, _fixture, text_pc) = pna_input_fixture(repeats);
+        let stage = Cell::new(0);
+        let ticks = Cell::new(0u32);
+        let inputs = Cell::new(0);
+        let retained = Cell::new(0);
+        let effects = Cell::new(0);
+        let consumed = Cell::new(0);
+        let active = Cell::new(false);
+        let pna_frames = RefCell::new(Vec::new());
+        let voice_played = Cell::new(false);
+        let voice_stops = Cell::new(0);
+        assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+            &files,
+            ProbeScope {
+                retain_history_checkpoints: false,
+                delegate_audio_playback: true,
+                ..ProbeScope::through_composited_transitions()
+            },
+            |text, wait, can_continue, render| {
+                let script = String::from_utf16(&text.script).unwrap();
+                if stage.get() == 0 {
+                    assert_eq!((script.as_str(), wait.next_pc), ("CALLBACK_MIX", text_pc));
+                    stage.set(1);
+                    can_continue
+                } else {
+                    assert_eq!((script.as_str(), wait.next_pc), ("CO_01", 2278));
+                    println!("PNA_INPUT repeats={repeats} callback_pc={text_pc} ticks={} inputs={} retained={} effects={} consumed={}", ticks.get(), inputs.get(), retained.get(), effects.get(), consumed.get());
+                    let frame = render();
+                    let hash = frame
+                        .argb
+                        .iter()
+                        .fold(1i32, |h, p| h.wrapping_mul(31).wrapping_add(*p));
+                    println!("PNA_INPUT_FINAL repeats={repeats} hash={hash}");
+                    stage.set(2);
+                    false
+                }
+            },
+            |event| match event {
+                advhd_probe::AudioEvent::Play(track) if track.slot == "charHIN" => {
+                    assert_eq!(track.offset, 202373217);
+                    voice_played.set(true);
+                }
+                advhd_probe::AudioEvent::Stop { slot, .. }
+                    if slot == "charHIN" && voice_played.get() =>
+                {
+                    assert_eq!(inputs.get(), 2);
+                    voice_stops.set(voice_stops.get() + 1);
+                }
+                _ => {}
+            },
+            |event| {
+                match event {
+                    SceneUpdate::AnimationWait { script, pc, .. }
+                        if script == "CO_01" && pc > 1256 =>
+                    {
+                        active.set(true)
+                    }
+                    SceneUpdate::Tick(_)
+                    | SceneUpdate::EffectTick(_)
+                    | SceneUpdate::AnimationTick(_)
+                        if active.get() =>
+                    {
+                        ticks.set(ticks.get() + 1);
+                        assert!(ticks.get() < 1500);
+                    }
+                    SceneUpdate::PollParallelText { advance, .. } => {
+                        *advance = stage.get() == 1
+                            && ((inputs.get() == 0 && ticks.get() == 150)
+                                || (inputs.get() == 1 && ticks.get() == 500));
+                        if *advance {
+                            inputs.set(inputs.get() + 1);
+                        }
+                    }
+                    SceneUpdate::IdleMotion { render, .. }
+                    | SceneUpdate::Motion { render, .. }
+                    | SceneUpdate::AnimationMotion { render, .. }
+                        if inputs.get() == 1
+                            && (((200..210).contains(&ticks.get())
+                                && pna_frames.borrow().is_empty())
+                                || ((400..410).contains(&ticks.get())
+                                    && pna_frames.borrow().len() == 1)) =>
+                    {
+                        let frame = render();
+                        let half: Vec<_> = frame
+                            .argb
+                            .chunks(frame.width as usize)
+                            .flat_map(|row| row[..frame.width as usize / 2].iter().copied())
+                            .collect();
+                        pna_frames.borrow_mut().push(half);
+                    }
+                    SceneUpdate::TextWaitRemaining { clear_page, .. } => {
+                        assert!(!clear_page);
+                        retained.set(retained.get() + 1);
+                    }
+                    SceneUpdate::AnimationInputAccepted => effects.set(effects.get() + 1),
+                    SceneUpdate::TextPageConsumed if stage.get() == 1 => {
+                        consumed.set(consumed.get() + 1)
+                    }
+                    _ => {}
+                }
+                true
+            }
+        ));
+        assert_eq!(
+            (
+                stage.get(),
+                inputs.get(),
+                retained.get(),
+                effects.get(),
+                consumed.get(),
+                voice_stops.get()
+            ),
+            (2, 2, 1, 2, 1, 1)
+        );
+        assert_eq!(ticks.get(), 501 + 768 * repeats as u32);
+        let frames = pna_frames.into_inner();
+        assert_eq!(frames.len(), 2);
+        assert_ne!(frames[0], frames[1], "selected PNA wait must leave its playback running after the positional animation stopped");
+    }
+}
+
+#[test]
+#[ignore = "requires licensed original archives"]
+fn pure_pna_input_without_callbacks_advances_all_clocks_and_resumes_immediately() {
+    for early in [false, true] {
+        let (files, fixture, _) = pna_input_fixture_named(0, "pure-pna-input");
+        let mut bytes = fs::read(&files.opening).unwrap();
+        let archive = WillV2Archive::parse(&bytes).unwrap();
+        let entry = archive
+            .entries()
+            .iter()
+            .find(|e| e.name().eq_ignore_ascii_case("CO_01.ws2"))
+            .unwrap();
+        let offset = entry.payload_offset();
+        let mut body = decode(entry.raw_payload());
+        // Remove the separate nonempty callback and start only A followed by PNA.
+        let mut sequence = b"\x48st03\0PURE\0".to_vec();
+        sequence.extend(0i16.to_le_bytes());
+        sequence.extend([3, 0, 0]);
+        sequence.extend(b"\x52st03\0INPUT\0");
+        sequence.extend(10f32.to_le_bytes());
+        sequence.extend(0i16.to_le_bytes());
+        sequence.extend(0f32.to_le_bytes());
+        sequence.extend([2, 0]);
+        sequence.push(6);
+        sequence.extend(0x8acu32.to_le_bytes());
+        body[0x4e8..0x548].fill(0);
+        body[0x4e8..0x4e8 + sequence.len()].copy_from_slice(&sequence);
+        for (out, b) in bytes[offset..offset + body.len()].iter_mut().zip(body) {
+            *out = b.rotate_left(2);
+        }
+        fs::write(&files.opening, &bytes).unwrap();
+        if early {
+            if let Some(dir) = std::env::var_os("ADVHD_CALLBACK_FIXTURE_DIR") {
+                let dir = PathBuf::from(dir);
+                fs::write(dir.join("round99-pure-pna-opening.arc"), &bytes).unwrap();
+                fs::copy(&files.calls, dir.join("round99-pure-pna-calls.arc")).unwrap();
+            }
+        }
+        let active = Cell::new(false);
+        let ticks = Cell::new(0u32);
+        let inputs = Cell::new(0);
+        let polls = Cell::new(0u32);
+        let seen = Cell::new(false);
+        assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+            &files,
+            ProbeScope {
+                retain_history_checkpoints: false,
+                delegate_audio_playback: true,
+                ..ProbeScope::through_composited_transitions()
+            },
+            |text, wait, _, _| {
+                assert_eq!(String::from_utf16(&text.script).unwrap(), "CO_01");
+                assert_eq!(wait.next_pc, 2278);
+                seen.set(true);
+                false
+            },
+            |_| {},
+            |event| {
+                match event {
+                    SceneUpdate::AnimationWait { script, pc, .. }
+                        if script == "CO_01" && pc > 1256 =>
+                    {
+                        println!("PURE_PNA_B pc={pc}");
+                        active.set(true)
+                    }
+                    SceneUpdate::PollAnimationWait { advance, .. } if active.get() => {
+                        polls.set(polls.get() + 1);
+                        *advance = early && polls.get() == 60;
+                        if *advance {
+                            inputs.set(inputs.get() + 1);
+                        }
+                    }
+                    SceneUpdate::Tick(_)
+                    | SceneUpdate::EffectTick(_)
+                    | SceneUpdate::AnimationTick(_)
+                        if active.get() =>
+                    {
+                        ticks.set(ticks.get() + 1);
+                        assert!(ticks.get() < 1000);
+                    }
+                    _ => {}
+                }
+                true
+            }
+        ));
+        assert!(seen.get());
+        assert_eq!(inputs.get(), u32::from(early));
+        assert_eq!(ticks.get(), if early { 60 } else { 625 });
+        println!(
+            "PURE_PNA early={early} ticks={} polls={}",
+            ticks.get(),
+            polls.get()
+        );
+        drop(fixture);
+    }
 }
