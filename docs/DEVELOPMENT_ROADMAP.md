@@ -1,8 +1,10 @@
 # AdvHD Cross-Platform Runtime 开发路线
 
-更新于 2026-11-13。Android 为首个交付平台，跨平台为核心架构约束。最小迁移的实施结果见 [迁移记录](MIGRATION_EXECUTION.md)。
+更新于 2026-11-14。Android 为首个交付平台，跨平台为核心架构约束。最小迁移的实施结果见 [迁移记录](MIGRATION_EXECUTION.md)。
 
 ## 1. 当前开发进度
+
+round109：按原处理器接通限定E6子流callback同批/跨yield与原Lua窗口独立时钟；新增J6保存轨迹能力并保留旧J1–J5契约。原Lua在共享Rust中实际生成三层opacity计划，Android应用解释后的状态；窗口不再被当作全局脚本等待。原码与验收范围见[交叉调度及窗口记录](E6_CALLBACK_AND_LUA_WINDOW.md)。
 
 round108：按20组原处理器交叉实验限定开放callback的68 00，结束当前震动周期而不封批、不伪造完成或消耗旧正文；非零仍拒绝。两个原资源构造场景以精确8秒引擎轨迹验证等待/回调返回，工作区463及真实callback16项通过。Android验收与剩余边界见[回调停止震动](CALLBACK_SHAKE_STOP.md)。
 

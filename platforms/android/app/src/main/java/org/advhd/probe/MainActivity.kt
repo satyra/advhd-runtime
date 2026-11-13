@@ -128,6 +128,9 @@ class MainActivity : Activity() {
     private var storyResources = ""
     private var choiceHistory = ""
     private var choiceDialog: AlertDialog? = null
+    private var windowEffectAlphas = floatArrayOf(1f, 1f, 1f, 1f, 1f)
+    private var windowEffectActive = false
+    private var windowEffectOpen = false
     private var dialogueHidden = false
     private var dataActionsDisabled = false
     private var parallelTextDisplayed = false
@@ -779,7 +782,7 @@ class MainActivity : Activity() {
         }
         val alpha = settings.getInt("dialogue_alpha", 204)
         subtitle.setBackgroundColor(if (originalMessageBackground) Color.TRANSPARENT else Color.argb(alpha, 22, 26, 35))
-        if (originalMessageBackground) messageBackground.alpha = alpha / 255f
+        if (originalMessageBackground) messageBackground.alpha = alpha / 255f * windowEffectAlphas[0]
     }
 
     private fun showMessageBackground(visible: Boolean) {
@@ -1149,6 +1152,13 @@ class MainActivity : Activity() {
         sessionRequiresJournal = false
         currentPc = null
         dialogueHidden = false
+        windowEffectAlphas.fill(1f)
+        windowEffectActive = false
+        windowEffectOpen = false
+        subtitle.alpha = 1f
+        speaker.alpha = 1f
+        messageMenu.alpha = 1f
+        messageMenu.isEnabled = true
         dataActionsDisabled = false
         parallelTextDisplayed = false
         callbackCheckpointBlocked = false
@@ -1526,10 +1536,28 @@ class MainActivity : Activity() {
                 hadEvent = event.isNotEmpty()
                 if (hadEvent) {
                     when (event.substringBefore('\t')) {
+                        "WF" -> {
+                            val values = event.split('\t')
+                            windowEffectOpen = values[1].toBooleanStrict()
+                            windowEffectActive = values[2].toBooleanStrict()
+                            for (i in 0..4) windowEffectAlphas[i] = values[4 + i].toFloat()
+                            messageBackground.alpha = settings.getInt("dialogue_alpha", 204) / 255f * windowEffectAlphas[0]
+                            messageMenu.alpha = windowEffectAlphas[1]
+                            messageMenu.isEnabled = windowEffectOpen
+                            subtitle.alpha = windowEffectAlphas[2]
+                            speaker.alpha = windowEffectAlphas[3]
+                            if (!dialogueHidden) {
+                                showMessageBackground(true)
+                                subtitle.visibility = android.view.View.VISIBLE
+                            }
+                            if (values[3].toBooleanStrict()) speaker.visibility = android.view.View.INVISIBLE
+                            android.util.Log.d("AdvHDWindow", event)
+                        }
                         "A" -> playAudio(event)
                         "P" -> updateAudioPan(event)
                         "N" -> {
                             currentSpeaker = event.substringAfter('\t')
+                            speaker.alpha = 1f
                             if (restorePc == null) {
                                 speaker.text = currentSpeaker
                                 speaker.visibility = if (dialogueHidden || currentSpeaker.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE

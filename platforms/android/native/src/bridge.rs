@@ -93,6 +93,8 @@ fn start(
             delegate_audio_playback: true,
             timer_input_enabled: journal.timer_input_enabled(),
             pna_input_enabled: journal.pna_input_enabled(),
+            window_effects_enabled: journal.window_effects_enabled(),
+            parallel_callbacks_enabled: journal.window_effects_enabled(),
             transferred_text_limit: has_movie.then_some(8344),
             extended_stop: if has_movie { 0x35b36 } else { 0x359d1 },
             ..advhd_probe::ProbeScope::through_composited_transitions()
@@ -105,6 +107,7 @@ fn start(
             inner: events,
             quiet: Cell::new(journal_restore.get()),
         };
+        let window_command = RefCell::new(None::<String>);
         let last_text = RefCell::new(None::<String>);
         let replay_history_page = RefCell::new(None::<String>);
         let current_speaker = RefCell::new(String::new());
@@ -208,6 +211,9 @@ fn start(
                     ));
                     if target {
                         events.quiet.set(false);
+                        if let Some(command) = window_command.borrow().as_ref() {
+                            let _ = events.send((command.clone(), None));
+                        }
                     }
                     let parallel_text = parallel_text_id.get() == Some(wait.id);
                     let body = String::from_utf16(&text.markup.text).expect("validated text");
@@ -319,6 +325,22 @@ fn start(
                     }
                 },
                 |update| {
+                    if let advhd_probe::SceneUpdate::WindowOpacity {
+                        alphas,
+                        open,
+                        active,
+                        close_name,
+                    } = &update
+                    {
+                        *window_command.borrow_mut() = Some(format!(
+                            "WF\t{open}\t{active}\t{close_name}\t{}",
+                            alphas
+                                .iter()
+                                .map(|a| a.to_string())
+                                .collect::<Vec<_>>()
+                                .join("\t")
+                        ));
+                    }
                     if let advhd_probe::SceneUpdate::GalleryFlags { flags } = &update {
                         let value = flags
                             .iter()
@@ -403,6 +425,9 @@ fn start(
                         return true;
                     }
                     match update {
+                        advhd_probe::SceneUpdate::WindowOpacity { .. } => events
+                            .send((window_command.borrow().as_ref().unwrap().clone(), None))
+                            .is_ok(),
                         advhd_probe::SceneUpdate::TextPageConsumed => {
                             unreachable!("text effect handled before journal observation")
                         }
@@ -564,6 +589,9 @@ fn start(
                             let target = journal.borrow().at_target();
                             if target {
                                 events.quiet.set(false);
+                                if let Some(command) = window_command.borrow().as_ref() {
+                                    let _ = events.send((command.clone(), None));
+                                }
                             }
                             let sent = events
                                 .send((
@@ -663,6 +691,9 @@ fn start(
                             let target = journal.borrow().at_target();
                             if target {
                                 events.quiet.set(false);
+                                if let Some(command) = window_command.borrow().as_ref() {
+                                    let _ = events.send((command.clone(), None));
+                                }
                                 let _ = events.send((
                                     last_text.borrow().clone().expect("W requires published T"),
                                     Some(render()),
@@ -792,6 +823,9 @@ fn start(
                                     "autosave journal marker identity changed"
                                 );
                                 events.quiet.set(false);
+                                if let Some(command) = window_command.borrow().as_ref() {
+                                    let _ = events.send((command.clone(), None));
+                                }
                             }
                             // The marker frame and its exact journal cut travel atomically.
                             let boundary = if journal.borrow().marker_boundary_enabled() {
@@ -1116,6 +1150,19 @@ fn send_snapshot(events: &QuietEvents, journal: &Journal, kind: &str) {
 fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
     use advhd_probe::SceneUpdate::*;
     match update {
+        WindowOpacity {
+            alphas,
+            open,
+            active,
+            close_name,
+        } => format!(
+            "window:{open}:{active}:{close_name}:{}",
+            alphas
+                .iter()
+                .map(|a| a.to_bits().to_string())
+                .collect::<Vec<_>>()
+                .join("/")
+        ),
         GalleryFlags { .. } => unreachable!("gallery progress has no journal identity"),
         TextPageConsumed => unreachable!("text effect has no journal identity"),
         AnimationInputAccepted => unreachable!("input effect has no journal identity"),

@@ -137,7 +137,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         };
         let pc = self.control.pc;
         if self.callback_batch
-            || self.parallel.is_some()
+            || (self.parallel.is_some() && !self.parallel_child_dispatch_active())
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
             || (!self.pna_session.input_enabled && self.pna_session.has_input_wait())

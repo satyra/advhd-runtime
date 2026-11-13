@@ -189,7 +189,7 @@ impl ParallelDispatch {
         if !observation.on_registered_script {
             return Err(ParallelError::DifferentChildProgram);
         }
-        let mut next = self.pending;
+        let next = self.pending;
         if !(next.start_pc..=next.end_pc).contains(&observation.pc) {
             return Err(ParallelError::ChildPcOutsideRange {
                 pc: observation.pc,
@@ -197,17 +197,39 @@ impl ParallelDispatch {
                 end_pc: next.end_pc,
             });
         }
-        next.child_pc = observation.pc;
+        Ok(self.observe_pc(observation.pc, observation.child_wait_pending))
+    }
+
+    /// Native phase checks use the active callback's numeric PC, even when
+    /// that callback has yielded in another script body.
+    fn observe_callback(
+        self,
+        pc: u32,
+        child_wait_pending: bool,
+    ) -> Result<ParallelSchedule, ParallelError> {
+        if pc > i32::MAX as u32 {
+            return Err(ParallelError::ChildPcOutsideRange {
+                pc,
+                start_pc: 0,
+                end_pc: i32::MAX as u32,
+            });
+        }
+        Ok(self.observe_pc(pc, child_wait_pending))
+    }
+
+    fn observe_pc(self, pc: u32, child_wait_pending: bool) -> ParallelSchedule {
+        let mut next = self.pending;
+        next.child_pc = pc;
         if next.phase == ParallelPhase::RunPrefix && next.child_pc >= next.split_pc {
             next.phase = ParallelPhase::AwaitPrefixEvents;
         }
         if next.phase == ParallelPhase::RunTail && next.child_pc >= next.end_pc {
             next.phase = ParallelPhase::AwaitTailEvents;
         }
-        if next.phase == ParallelPhase::AwaitPrefixEvents && !observation.child_wait_pending {
+        if next.phase == ParallelPhase::AwaitPrefixEvents && !child_wait_pending {
             next.phase = ParallelPhase::RunTail;
         }
-        Ok(next)
+        next
     }
 }
 
@@ -294,6 +316,13 @@ impl crate::NativeScriptVm<'_, '_> {
         self.parallel.is_some()
     }
 
+    /// Context 1 has been selected and its dispatch has not yet been observed.
+    pub fn parallel_child_dispatch_active(&self) -> bool {
+        self.parallel
+            .as_ref()
+            .is_some_and(|parallel| parallel.dispatch.is_some())
+    }
+
     /// A root message can complete while a child owns the active cursor.
     pub fn advance_parallel_root_text<H: crate::TextAdvanceHost>(
         &mut self,
@@ -332,24 +361,27 @@ impl crate::NativeScriptVm<'_, '_> {
         self.parallel
             .as_ref()
             .and_then(|parallel| parallel.dispatch)
-            .is_some_and(|dispatch| {
-                self.frames.is_empty() && self.control.pc == dispatch.stop_at() as usize
-            })
+            .is_some_and(|dispatch| self.control.pc == dispatch.stop_at() as usize)
     }
 
     /// End the current dispatch batch before advancing any clocks for the next update.
     pub fn observe_parallel_batch(&mut self) -> Result<(), ParallelExecutionError> {
         let child_wait_pending = self.parallel_wait_pending();
+        let callback_active = self.callback_active_context();
         let Some(parallel) = &mut self.parallel else {
             return Ok(());
         };
         if let Some(dispatch) = parallel.dispatch {
-            parallel.schedule = dispatch
-                .observe(ParallelChildObservation {
-                    on_registered_script: std::ptr::eq(self.control.program, parallel.program),
-                    pc: self.control.pc as u32,
-                    child_wait_pending,
-                })
+            parallel.schedule =
+                if callback_active && !std::ptr::eq(self.control.program, parallel.program) {
+                    dispatch.observe_callback(self.control.pc as u32, child_wait_pending)
+                } else {
+                    dispatch.observe(ParallelChildObservation {
+                        on_registered_script: std::ptr::eq(self.control.program, parallel.program),
+                        pc: self.control.pc as u32,
+                        child_wait_pending,
+                    })
+                }
                 .map_err(ParallelExecutionError::Schedule)?;
             parallel.dispatch = None;
         }
@@ -365,6 +397,7 @@ impl crate::NativeScriptVm<'_, '_> {
     ) -> Result<bool, ParallelExecutionError> {
         let pc = self.control.pc;
         let child_wait = self.parallel_wait_pending();
+        let callback_ready = self.pending_pna_callback().is_some();
         let unsupported_cancel_wait = self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
@@ -413,6 +446,19 @@ impl crate::NativeScriptVm<'_, '_> {
                     || self.animations.waiting.is_some()
                     || !self.pna_session.waiting.is_empty()
                     || self.transition.waiting;
+                if dispatch.cancel_child_events
+                    && !std::ptr::eq(self.control.program, parallel.program)
+                {
+                    // 471FA5 writes split into the current callback body. Do
+                    // not silently restore the original E6 body instead.
+                    for target in [dispatch.pc(), dispatch.stop_at()] {
+                        self.control
+                            .program
+                            .index(target as usize)
+                            .map_err(ParallelExecutionError::InvalidInstruction)?;
+                    }
+                    return Err(ParallelExecutionError::UnsupportedContext { pc });
+                }
                 if first && unsupported_first_wait
                     || dispatch.cancel_child_events && unsupported_cancel_wait
                     || dispatch.cancel_child_events && !self.frames.is_empty()
@@ -440,9 +486,10 @@ impl crate::NativeScriptVm<'_, '_> {
                 if dispatch.clear_active_transition {
                     self.cancel_parallel_transition(host);
                 }
-                Ok(!self.parallel_wait_pending()
-                    && !self.parallel_child_at_bound()
-                    && (!dispatch.requires_call_frame() || !self.frames.is_empty()))
+                Ok(callback_ready
+                    || (!self.parallel_wait_pending()
+                        && !self.parallel_child_at_bound()
+                        && (!dispatch.requires_call_frame() || !self.frames.is_empty())))
             }
         }
     }
@@ -481,6 +528,22 @@ mod tests {
         ParallelTickInput {
             root_wait_pending: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn callback_observation_uses_native_numeric_phase_checks_across_bodies() {
+        // round109-e6-callback-waits-oracle: callback PC 1 remains in phase1;
+        // PC equal to split or end enters phase2 despite the foreign body.
+        for (pc, phase) in [
+            (1, ParallelPhase::RunPrefix),
+            (11190, ParallelPhase::AwaitPrefixEvents),
+            (11613, ParallelPhase::AwaitPrefixEvents),
+        ] {
+            let pending = dispatch(schedule(), root_wait());
+            let observed = pending.observe_callback(pc, true).unwrap();
+            assert_eq!(observed.child_pc(), pc);
+            assert_eq!(observed.phase(), phase);
         }
     }
 

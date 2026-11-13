@@ -1238,3 +1238,195 @@ fn callback_mode_two_pna_preserves_old_text_input_order() {
         assert_eq!((vm.depth(), vm.location().pc), (0, bytes.len()));
     }
 }
+
+struct ParallelNoTransition;
+impl TransitionCompletionHost for ParallelNoTransition {
+    fn clear_transition_capture(&mut self) {
+        panic!("unexpected transition")
+    }
+    fn has_mos(&mut self) -> bool {
+        false
+    }
+    fn notify_mos(&mut self, _: bool) {
+        panic!("unexpected transition")
+    }
+    fn reset_special_layers(&mut self) {
+        panic!("unexpected transition")
+    }
+}
+impl TransitionHost for ParallelNoTransition {
+    type Error = ();
+    fn prepare_transition_resources(&mut self) -> Result<(), ()> {
+        panic!("unexpected transition")
+    }
+    fn capture_present(&self) -> bool {
+        false
+    }
+    fn effect_available(&self, _: u16) -> bool {
+        false
+    }
+    fn select_transition(&mut self, _: u16, _: u8) -> Result<(), ()> {
+        panic!("unexpected transition")
+    }
+    fn clear_captured_layer(&mut self) {
+        panic!("unexpected transition")
+    }
+}
+
+#[test]
+fn parallel_child_callback_timer_yields_without_consuming_root_text_or_old_child_timer() {
+    // Original round109-e6-callback-waits-oracle: the callback gets context1,
+    // and its short new timer cannot release an older child timer registration.
+    let mut bytes = vec![0xe6; 9];
+    bytes.extend(callback_playback(b'a', 0, b"CB"));
+    bytes.extend(timer_create(b't', 4.0));
+    bytes.extend(timer_wait(b't'));
+    let split = bytes.len();
+    bytes.extend([0x0b, 0, 0, 1]);
+    let end = bytes.len();
+    bytes[1..5].copy_from_slice(&(split as u32).to_le_bytes());
+    bytes[5..9].copy_from_slice(&(end as u32).to_le_bytes());
+    bytes.extend(callback_text(b"Root%K%P"));
+    bytes.push(0xff);
+    let root = NativeProgram::decode(&bytes, 20).unwrap();
+    let mut cb = timer_create(b'c', 0.3);
+    cb.extend(timer_wait(b'c'));
+    cb.push(5);
+    let callback = NativeProgram::decode(&cb, 8).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&root, vec![false], 0).unwrap(), 3);
+    let mut scene = scene(true);
+    let mut graphics = Host::default();
+    let mut host = CallbackTextHost::default();
+    let mut text = TextState::default();
+    text.read_lines.insert(vec![83], ReadLines::new(1));
+    let settings = TimerSettings {
+        speed: 0,
+        fast: false,
+    };
+    let mut transition = ParallelNoTransition;
+    vm.begin_parallel().unwrap();
+    vm.step_text(&mut text, &mut host, &[83]).unwrap();
+    let old_root = vm.pending_text().unwrap();
+    assert!(vm.dispatch_parallel_batch(&mut transition).unwrap());
+    vm.step_pna_playback(&mut scene, &mut graphics, LIMITS, 16)
+        .unwrap();
+    vm.step_timer(wide, settings).unwrap();
+    vm.step_timer(wide, settings).unwrap();
+    vm.observe_parallel_batch().unwrap();
+    vm.advance_pna_animations(&mut scene, 16);
+    vm.advance_pna_animations(&mut scene, 224);
+    vm.consume_pna_events();
+    assert!(vm.dispatch_ready_pna_callback(|_| Some(&callback)).is_err());
+    assert!(vm.pending_pna_callback().is_some());
+    assert!(vm.dispatch_parallel_batch(&mut transition).unwrap());
+    assert!(vm.parallel_child_dispatch_active());
+    vm.dispatch_ready_pna_callback(|_| Some(&callback)).unwrap();
+    vm.step_timer(wide, settings).unwrap();
+    vm.step_timer(wide, settings).unwrap();
+    assert_eq!(vm.depth(), 1);
+    vm.observe_parallel_batch().unwrap();
+    let mut cancelled = vm.clone();
+    cancelled
+        .advance_parallel_root_text(old_root, &mut host)
+        .unwrap();
+    let callback_pc = cancelled.control().pc();
+    assert!(matches!(
+        cancelled.dispatch_parallel_batch(&mut transition),
+        Err(advhd_vm::parallel::ParallelExecutionError::InvalidInstruction(_))
+    ));
+    assert_eq!(cancelled.control().pc(), callback_pc);
+    assert_eq!(cancelled.depth(), 1);
+    assert!(cancelled.has_pending_timer_wait());
+    assert!(!cancelled.parallel_child_dispatch_active());
+    vm.advance_timers(300);
+    vm.consume_timer_events();
+    assert!(!vm.dispatch_parallel_batch(&mut transition).unwrap());
+    assert_eq!(vm.depth(), 1);
+    vm.observe_parallel_batch().unwrap();
+    vm.advance_timers(3700);
+    vm.consume_timer_events();
+    assert!(vm.dispatch_parallel_batch(&mut transition).unwrap());
+    assert!(matches!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::Returned { .. }
+    ));
+    vm.step(|_| None).unwrap();
+    assert!(vm.parallel_child_at_bound());
+    vm.finish_callback_batch();
+    vm.observe_parallel_batch().unwrap();
+    assert!(!vm.dispatch_parallel_batch(&mut transition).unwrap());
+    vm.observe_parallel_batch().unwrap();
+    assert!(!vm.dispatch_parallel_batch(&mut transition).unwrap());
+    assert!(!vm.parallel_active());
+    assert_eq!(vm.pending_text(), Some(old_root));
+    assert_eq!(vm.control().flags(), [true]);
+    assert_eq!(text.current.unwrap().markup.text, wide(b"Root").unwrap());
+}
+
+#[test]
+fn parallel_child_callback_text_retains_root_wait_and_reblocks_on_old_child_timer() {
+    let mut bytes = vec![0xe6; 9];
+    bytes.extend(callback_playback(b'a', 0, b"CB"));
+    bytes.extend(timer_create(b't', 4.0));
+    bytes.extend(timer_wait(b't'));
+    let split = bytes.len();
+    bytes.extend([0x0b, 0, 0, 1]);
+    let end = bytes.len();
+    bytes[1..5].copy_from_slice(&(split as u32).to_le_bytes());
+    bytes[5..9].copy_from_slice(&(end as u32).to_le_bytes());
+    bytes.extend(callback_text(b"Root%K%P"));
+    bytes.push(0xff);
+    let root = NativeProgram::decode(&bytes, 20).unwrap();
+    let mut cb = callback_text(b"Callback%K%P");
+    cb.push(5);
+    let callback = NativeProgram::decode(&cb, 8).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&root, vec![false], 0).unwrap(), 3);
+    let mut scene = scene(true);
+    let mut graphics = Host::default();
+    let mut host = CallbackTextHost::default();
+    let mut text = TextState::default();
+    text.read_lines.insert(vec![83], ReadLines::new(1));
+    let settings = TimerSettings {
+        speed: 0,
+        fast: false,
+    };
+    let mut transition = ParallelNoTransition;
+    vm.begin_parallel().unwrap();
+    vm.step_text(&mut text, &mut host, &[83]).unwrap();
+    let old_root = vm.pending_text().unwrap();
+    assert!(vm.dispatch_parallel_batch(&mut transition).unwrap());
+    vm.step_pna_playback(&mut scene, &mut graphics, LIMITS, 16)
+        .unwrap();
+    vm.step_timer(wide, settings).unwrap();
+    vm.step_timer(wide, settings).unwrap();
+    vm.observe_parallel_batch().unwrap();
+    vm.advance_pna_animations(&mut scene, 16);
+    vm.advance_pna_animations(&mut scene, 224);
+    vm.consume_pna_events();
+    assert!(vm.dispatch_parallel_batch(&mut transition).unwrap());
+    vm.dispatch_ready_pna_callback(|_| Some(&callback)).unwrap();
+    vm.step_text(&mut text, &mut host, &[83]).unwrap();
+    let callback_wait = vm.pending_text().unwrap();
+    assert_ne!(callback_wait, old_root);
+    vm.observe_parallel_batch().unwrap();
+    vm.advance_text(callback_wait, &mut host).unwrap();
+    assert!(!vm.dispatch_parallel_batch(&mut transition).unwrap());
+    assert_eq!(vm.depth(), 1);
+    vm.observe_parallel_batch().unwrap();
+    vm.advance_timers(4000);
+    vm.consume_timer_events();
+    assert!(vm.dispatch_parallel_batch(&mut transition).unwrap());
+    vm.step(|_| None).unwrap();
+    vm.step(|_| None).unwrap();
+    vm.finish_callback_batch();
+    vm.observe_parallel_batch().unwrap();
+    assert!(!vm.dispatch_parallel_batch(&mut transition).unwrap());
+    vm.observe_parallel_batch().unwrap();
+    assert!(!vm.dispatch_parallel_batch(&mut transition).unwrap());
+    assert_eq!(vm.pending_text(), Some(old_root));
+    // Native return restores the cursor, never the old text object.
+    assert_eq!(
+        text.current.unwrap().markup.text,
+        wide(b"Callback").unwrap()
+    );
+}

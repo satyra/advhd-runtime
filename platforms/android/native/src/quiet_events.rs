@@ -12,7 +12,20 @@ impl QuietEvents {
         if self.quiet.get()
             && matches!(
                 event.0.split('\t').next().unwrap(),
-                "T" | "W" | "C" | "M" | "V" | "J" | "B" | "K" | "R" | "S" | "O" | "Z" | "Z-" | "VC"
+                "WF" | "T"
+                    | "W"
+                    | "C"
+                    | "M"
+                    | "V"
+                    | "J"
+                    | "B"
+                    | "K"
+                    | "R"
+                    | "S"
+                    | "O"
+                    | "Z"
+                    | "Z-"
+                    | "VC"
             )
         {
             return Ok(());

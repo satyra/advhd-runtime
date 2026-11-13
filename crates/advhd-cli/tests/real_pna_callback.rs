@@ -135,6 +135,8 @@ enum FixtureKind {
     AnimationBeforeText,
     AnimationBeforeTextEarly,
     AnimationDuringTextEarly,
+    ParallelCallbackImmediate,
+    ParallelCallbackTimer,
     CrossOldShake,
     CrossStopShake,
     CrossStopShakeText,
@@ -345,14 +347,56 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
             assert_eq!(&playback[43..58], animation_wait(b"st03", b"OLD", 2));
         }
     }
+    if matches!(
+        timer,
+        FixtureKind::ParallelCallbackImmediate | FixtureKind::ParallelCallbackTimer
+    ) {
+        let mut child = playback[..playback.len() - 6].to_vec();
+        // Remove root marker and jump; the PNA's callback is registered in context 1.
+        assert_eq!(child.last(), Some(&0));
+        child.extend(timer_create(b"ec", 4.0));
+        child.extend(timer_wait(b"ec"));
+        let split = 0x4e8 + 9 + child.len();
+        // Executable proof, not a host-side claim that a ready callback ran.
+        // Probe initializes temporary flags below 1000 to false. The callback
+        // must set flag950 or this original 01 branch reaches an explicit trap.
+        child.extend([0x01, 2]);
+        child.extend(950u16.to_le_bytes());
+        child.extend(1.0f32.to_le_bytes());
+        child.extend(0x547u32.to_le_bytes());
+        child.extend(0u32.to_le_bytes());
+        child.extend([0x64, 0]);
+        child.push(0x06);
+        child.extend(0x8acu32.to_le_bytes());
+        playback = vec![0xe6];
+        playback.extend((split as u32).to_le_bytes());
+        playback.extend(0x8acu32.to_le_bytes());
+        playback.extend(child);
+        assert!(playback.len() < 0x547 - 0x4e8);
+        println!("round109 {timer:?} E6 pc={} child={} split={split} proof_flag=950 false_target={} end={} tail_capture={}",0x4e8,0x4e8+9,0x547,0x8ac,split+16);
+    }
     assert!(playback.len() <= 0x548 - 0x4e8);
     body[0x4e8..0x548].fill(0);
     body[0x4e8..0x4e8 + playback.len()].copy_from_slice(&playback);
+    if matches!(
+        timer,
+        FixtureKind::ParallelCallbackImmediate | FixtureKind::ParallelCallbackTimer
+    ) {
+        body[0x547] = 0xff;
+    }
     for (out, value) in bytes[offset..offset + body.len()].iter_mut().zip(body) {
         *out = value.rotate_left(2);
     }
 
     let mut callback = Vec::new();
+    if matches!(
+        timer,
+        FixtureKind::ParallelCallbackImmediate | FixtureKind::ParallelCallbackTimer
+    ) {
+        callback.push(0x0b);
+        callback.extend(950u16.to_le_bytes());
+        callback.push(1);
+    }
     if matches!(
         timer,
         FixtureKind::CrossStopShake | FixtureKind::CrossStopShakeText
@@ -414,11 +458,24 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         callback.extend(position_animation(b"st02", b"NEW", 80.0, 2.0));
         callback.extend(animation_wait(b"st02", b"NEW", 2));
     }
-    callback.push(0x14);
-    callback.extend(0u32.to_le_bytes());
-    callback.extend(b"char\0Callback%K%P\0\0");
+    if timer == FixtureKind::ParallelCallbackTimer {
+        callback.extend(timer_create(b"nested", 0.3));
+        callback.extend(timer_wait(b"nested"));
+    }
+    let parallel_callback = matches!(
+        timer,
+        FixtureKind::ParallelCallbackImmediate | FixtureKind::ParallelCallbackTimer
+    );
+    if !parallel_callback {
+        callback.push(0x14);
+        callback.extend(0u32.to_le_bytes());
+        callback.extend(b"char\0Callback%K%P\0\0");
+    }
     let callback_wait_pc = callback.len();
     callback.push(0x05);
+    if parallel_callback {
+        println!("round109 {timer:?} callback_flag_write_pc=0 callback_return_pc={callback_wait_pc} callback_bytes={callback:02x?}");
+    }
     let mut callback_payload: Vec<_> = callback.iter().map(|b| b.rotate_left(2)).collect();
     callback_payload.extend([0; 8]); // Constructed envelope, not an inferred commercial footer.
     let original_calls = fs::read(&files.calls).unwrap();
@@ -581,6 +638,8 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         // Early-input exports have their own namespace. Exporting round96 must
         // never replace the earlier nine fixtures used by prior evidence.
         let early_export = match timer {
+            FixtureKind::ParallelCallbackImmediate => Some("round109-e6-immediate"),
+            FixtureKind::ParallelCallbackTimer => Some("round109-e6-timer"),
             FixtureKind::CrossOldShake => Some("round107-old-shake"),
             FixtureKind::CrossStopShake => Some("round108-old-shake-stop"),
             FixtureKind::CrossStopShakeText => Some("round108-shake-stop-text"),
@@ -1873,5 +1932,81 @@ fn callback_stop_shake_preserves_cycle_and_restores_source() {
         ));
         assert!(boundary.get());
         assert_eq!(pages.get(), if with_text { 3 } else { 2 });
+    }
+}
+
+#[test]
+#[ignore = "original resource E6 child callback scheduling fixture"]
+fn parallel_child_callbacks_preserve_root_text_and_resume() {
+    for kind in [
+        FixtureKind::ParallelCallbackImmediate,
+        FixtureKind::ParallelCallbackTimer,
+    ] {
+        let (files, _fixture, _) = fixture_variant(false, kind);
+        let ticks = Cell::new(0u32);
+        let pages = Cell::new(0u32);
+        let input = Cell::new(false);
+        let proof_tail = Cell::new(false);
+        let root_tick = Cell::new(0u32);
+        assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+            &files,
+            ProbeScope {
+                delegate_audio_playback: true,
+                retain_history_checkpoints: false,
+                ..ProbeScope::through_composited_transitions()
+            },
+            |text, wait, can_continue, _| {
+                assert_eq!(String::from_utf16(&text.script).unwrap(), "CO_01");
+                println!("round109 {kind:?} T{} tick{}", wait.next_pc, ticks.get());
+                let n = pages.get();
+                pages.set(n + 1);
+                if n == 0 {
+                    assert_eq!(wait.next_pc, 2278);
+                    root_tick.set(ticks.get());
+                    can_continue
+                } else if n == 1 {
+                    assert_eq!(wait.next_pc, 2323);
+                    assert!(ticks.get() >= 400);
+                    assert!(proof_tail.get());
+                    can_continue
+                } else {
+                    assert_eq!(wait.next_pc, 3301);
+                    false
+                }
+            },
+            |_| {},
+            |event| {
+                match event {
+                    SceneUpdate::Tick(_) | SceneUpdate::EffectTick(_) => {
+                        ticks.set(ticks.get() + 1);
+                        assert!(ticks.get() < 1200);
+                    }
+                    SceneUpdate::PollParallelText { advance, .. } => {
+                        *advance = pages.get() >= 2 || (ticks.get() >= 400 && !input.get());
+                        if *advance {
+                            input.set(true);
+                        }
+                    }
+                    SceneUpdate::PollAnimationWait { advance, .. } => *advance = false,
+                    SceneUpdate::Capture { .. } if pages.get() == 1 && ticks.get() > 0 => {
+                        assert!(!proof_tail.replace(true));
+                        assert_eq!(
+                            ticks.get() - root_tick.get(),
+                            if kind == FixtureKind::ParallelCallbackImmediate {
+                                125
+                            } else {
+                                250
+                            }
+                        );
+                        println!("round109 {kind:?} proof tail capture PC1338 tick{}: original01 passed shared flag950 written only by CALLBACK_TEST; callback returned into child tail",ticks.get());
+                    }
+                    _ => {}
+                }
+                true
+            }
+        ));
+        assert_eq!(pages.get(), 3);
+        assert!(input.get());
+        assert!(proof_tail.get());
     }
 }

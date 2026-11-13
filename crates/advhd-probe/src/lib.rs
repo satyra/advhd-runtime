@@ -111,6 +111,9 @@ pub struct ProbeScope {
     pub timer_input_enabled: bool,
     /// Empty-callback PNA input selection is enabled only for new J4 sessions.
     pub pna_input_enabled: bool,
+    /// J6 original Lua window timelines; old journals keep their event contract.
+    pub window_effects_enabled: bool,
+    pub parallel_callbacks_enabled: bool,
 }
 impl ProbeScope {
     pub fn through_composited_transitions() -> Self {
@@ -325,6 +328,8 @@ impl ProbeScope {
             transferred_text_limit: None,
             timer_input_enabled: true,
             pna_input_enabled: true,
+            window_effects_enabled: false,
+            parallel_callbacks_enabled: true,
         }
     }
 }
@@ -472,6 +477,12 @@ pub fn run_opening_scene_probe_with_audio(
 /// Scene frames are composed only when requested by the host. Hosts may
 /// suppress intermediate pictures and pacing during checkpoint replay.
 pub enum SceneUpdate<'a> {
+    WindowOpacity {
+        alphas: [f32; 5],
+        open: bool,
+        active: bool,
+        close_name: bool,
+    },
     /// Current true permanent flags in the original range 1000..4000.
     /// The host retains discoveries across playthroughs and checkpoint replay.
     GalleryFlags {
@@ -811,11 +822,50 @@ pub fn run_scene_probe_with_lazy_frames(
         transferred_text_limit,
         timer_input_enabled,
         pna_input_enabled,
+        window_effects_enabled,
+        parallel_callbacks_enabled,
     } = scope;
     assert!(
         !delegate_audio_playback || !retain_history_checkpoints,
         "device playback checkpoints retain metadata rather than CPU PCM"
     );
+    #[cfg(feature = "lua-menu")]
+    let window = std::cell::RefCell::new(window_effects_enabled.then(|| {
+        window_runtime::WindowRuntime::load(files.calls.parent().unwrap())
+            .expect("verified original window Lua")
+    }));
+    #[cfg(not(feature = "lua-menu"))]
+    assert!(
+        !window_effects_enabled,
+        "Original window effects require lua-menu"
+    );
+    #[cfg(feature = "lua-menu")]
+    let mut update = |event: SceneUpdate<'_>| {
+        let delta = match &event {
+            SceneUpdate::Tick(d) | SceneUpdate::EffectTick(d) | SceneUpdate::AnimationTick(d) => {
+                Some(*d)
+            }
+            _ => None,
+        };
+        if !update(event) {
+            return false;
+        }
+        if let Some(delta) = delta {
+            if let Some(w) = window.borrow_mut().as_mut() {
+                if w.advance(delta)
+                    && !update(SceneUpdate::WindowOpacity {
+                        alphas: w.alphas,
+                        open: w.open,
+                        active: w.active(),
+                        close_name: w.close_name,
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    };
     let include_layer_order = extended_stop != 0;
     use advhd_script::native_graphics::GraphicsLoadParameters;
     use advhd_vm::*;
@@ -2097,7 +2147,8 @@ pub fn run_scene_probe_with_lazy_frames(
                 return false;
             }
         }
-        if !vm.callback_batch_active() && vm.pending_pna_callback().is_some() {
+        if !parallel_boundary && !vm.callback_batch_active() && vm.pending_pna_callback().is_some()
+        {
             if vm
                 .dispatch_ready_pna_autoremove(&mut scene)
                 .unwrap_or_else(|error| panic!("PNA AUTOREMOVE at {:?}: {error:?}", vm.location()))
@@ -2123,7 +2174,9 @@ pub fn run_scene_probe_with_lazy_frames(
                         panic!("PNA callback at {:?}: {error:?}", vm.location())
                     });
                 if matches!(dispatch, advhd_vm::PnaCallbackDispatch::Called { .. }) {
-                    parallel_text_wait = None;
+                    if !vm.parallel_active() {
+                        parallel_text_wait = None;
+                    }
                     queued_input = None;
                     if !update(SceneUpdate::CheckpointAvailability(false)) {
                         return false;
@@ -2447,18 +2500,36 @@ pub fn run_scene_probe_with_lazy_frames(
                 }
             }
         }
+        if vm.parallel_child_dispatch_active()
+            && !vm.callback_batch_active()
+            && vm.parallel_wait_pending()
+            && !parallel_boundary
+        {
+            parallel_boundary = true;
+        }
         // Host idle frames must not exhaust the bounded script dispatch budget.
         execution_passes += 1;
+
         if parallel_boundary {
             vm.observe_parallel_batch().unwrap();
             if parallel_ticks != 0 {
-                if pacing_scene && !update(SceneUpdate::Tick(16)) {
+                if (pacing_scene
+                    || (parallel_callbacks_enabled
+                        && (callback_session || parallel_text_wait.is_some())))
+                    && !update(SceneUpdate::Tick(16))
+                {
                     return false;
                 }
                 vm.advance_timers(16);
                 vm.consume_timer_events();
                 noise_effects.advance(16);
-                let finished = vm.advance_animations(&mut scene, 16, 16, -1);
+                let finished = vm.advance_animations(&mut scene, 16, 16, -1)
+                    + if parallel_callbacks_enabled {
+                        vm.advance_pna_animations(&mut scene, 16)
+                    } else {
+                        0
+                    };
+                vm.consume_pna_events();
                 update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
                 vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                     .unwrap();
@@ -2494,11 +2565,16 @@ pub fn run_scene_probe_with_lazy_frames(
             if !vm
                 .dispatch_parallel_batch(&mut host)
                 .unwrap_or_else(|error| panic!("parallel at {:?}: {error:?}", vm.location()))
-                || vm.parallel_wait_pending()
+                || (vm.parallel_wait_pending() && vm.pending_pna_callback().is_none())
             {
                 continue;
             }
             parallel_boundary = false;
+            if vm.parallel_child_dispatch_active() && vm.pending_pna_callback().is_some() {
+                // Original child dispatcher selects a ready callback before waits.
+                // Its cursor must not change until the previous batch is observed.
+                continue;
+            }
         }
         let location = vm.location();
         vm.validate_callback_instruction()
@@ -2506,6 +2582,58 @@ pub fn run_scene_probe_with_lazy_frames(
         if vm.parallel_child_at_bound() {
             parallel_boundary = true;
             continue;
+        }
+        #[cfg(feature = "lua-menu")]
+        if window_effects_enabled {
+            let opcode = location.opcode.unwrap_or(0xff);
+            let mut started = false;
+            {
+                let mut state = window.borrow_mut();
+                let w = state.as_mut().unwrap();
+                if matches!(opcode, 0x14 | 0x15) && !w.active() && !w.open {
+                    started = w.apply(true, false);
+                }
+            }
+            if started {
+                let state = window.borrow();
+                let w = state.as_ref().unwrap();
+                if !update(SceneUpdate::WindowOpacity {
+                    alphas: w.alphas,
+                    open: w.open,
+                    active: w.active(),
+                    close_name: w.close_name,
+                }) {
+                    return false;
+                }
+            }
+            if window.borrow().as_ref().unwrap().blocks(opcode) {
+                if !update(SceneUpdate::Tick(16)) {
+                    return false;
+                }
+                vm.advance_timers(16);
+                vm.consume_timer_events();
+                noise_effects.advance(16);
+                vm.advance_animations(&mut scene, 16, 16, -1);
+                vm.advance_pna_animations(&mut scene, 16);
+                vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                    .unwrap();
+                vm.consume_pna_events();
+                update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
+                if !advance_scene_transition(
+                    &mut vm,
+                    &mut host,
+                    &scene,
+                    &noise_effects,
+                    &mut async_scene_transition,
+                    &mut update,
+                ) {
+                    return false;
+                }
+                if vm.advance_scene_shake(16) {
+                    vm.consume_scene_shake_completion();
+                }
+                continue;
+            }
         }
         if unsealed_animation_batch {
             // Verified mode-3 intervals may also yield at an empty-callback PNA input wait.
@@ -4027,10 +4155,30 @@ pub fn run_scene_probe_with_lazy_frames(
                 });
             }
             Ok(ScriptStepOutcome::MessageWindowRequested(request)) => {
+                #[cfg(feature = "lua-menu")]
+                if window_effects_enabled && request.raw[0] != 255 {
+                    let changed = window
+                        .borrow_mut()
+                        .as_mut()
+                        .unwrap()
+                        .apply(request.raw[0] != 0, request.callback_argument);
+                    if changed {
+                        let state = window.borrow();
+                        let w = state.as_ref().unwrap();
+                        if !update(SceneUpdate::WindowOpacity {
+                            alphas: w.alphas,
+                            open: w.open,
+                            active: w.active(),
+                            close_name: w.close_name,
+                        }) {
+                            return false;
+                        }
+                    }
+                }
                 match request.raw {
                     [0, 0] | [0, 1] => {
-                        // This probe has no Lua window-effect controller. Applying
-                        // close is synchronous; do not fabricate an active effect.
+                        // J6 tracks WndDisp separately from the VM batch wait.
+                        // Older journals retain synchronous window application.
                         vm.message_window_applied(request.id, false).unwrap();
                     }
                     [0xff, 1] if location.origin == Some("TITLE") => {
@@ -5782,3 +5930,9 @@ mod sample_text_encoding_tests {
         assert!(SampleTextEncoding::OriginalCp932.decode(&[0x81]).is_err());
     }
 }
+
+#[cfg(feature = "lua-menu")]
+pub mod lua_window;
+
+#[cfg(feature = "lua-menu")]
+mod window_runtime;

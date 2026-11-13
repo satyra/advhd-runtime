@@ -891,6 +891,8 @@ fn opening_state_trace(
             transferred_text_limit: None,
             timer_input_enabled: true,
             pna_input_enabled: true,
+            window_effects_enabled: false,
+            parallel_callbacks_enabled: true,
         },
         |_, _, can_continue| can_continue
     ));
