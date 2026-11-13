@@ -49,12 +49,17 @@ fn start(
     initially_foreground: bool,
     journal: String,
     checkpoint_root: String,
+    entry: advhd_probe::StoryEntry,
+    expected_resources: String,
 ) -> Result<(), String> {
     if restore_to < 0 || restore_marker < 0 {
         return Err("Negative checkpoint PC or marker ordinal".into());
     }
     let replay_choices = parse_replay_choices(&choices)?;
     let journal = Journal::new(&journal)?;
+    entry.validate()?;
+    let entry_token = entry.encode();
+    let after = entry != advhd_probe::StoryEntry::Opening;
     let mut current = session().lock().map_err(|e| e.to_string())?;
     if current.is_some() {
         return Err("Session already running; close this activity before restarting".into());
@@ -151,6 +156,13 @@ fn start(
                 journal
                     .borrow_mut()
                     .observe(&format!("resources:{fingerprint}"));
+                if after {
+                    assert!(
+                        expected_resources.is_empty() || expected_resources == fingerprint,
+                        "AFTER checkpoint resources differ from the saved fingerprint"
+                    );
+                    let _ = events.send((format!("RESOURCE\t{fingerprint}"), None));
+                }
                 fingerprinted.set(true);
             }
         };
@@ -158,13 +170,20 @@ fn start(
         let mut masked_transition = None;
         let mut captured_transition = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if after {
+                journal
+                    .borrow_mut()
+                    .observe(&format!("entry:{entry_token}"));
+                ensure_fingerprint();
+            }
             native_progress(&format!(
                 "probe enter journal_restore={}",
                 journal_restore.get()
             ));
-            let completed = advhd_probe::run_opening_scene_probe_with_lazy_frames(
+            let completed = advhd_probe::run_scene_probe_with_lazy_frames(
                 &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
                 scope,
+                &entry,
                 |text, wait, can_continue, render| {
                     let script =
                         String::from_utf16(&text.script).expect("validated script identity");
@@ -1359,6 +1378,8 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
     foreground: jboolean,
     journal: JString,
     checkpoint_root: JString,
+    entry: JString,
+    expected_resources: JString,
 ) {
     native_progress("nativeStart entered");
     let result = (|| -> Result<(), String> {
@@ -1368,6 +1389,13 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
         let journal = String::from(env.get_string(&journal).map_err(|e| e.to_string())?);
         let checkpoint_root = String::from(
             env.get_string(&checkpoint_root)
+                .map_err(|e| e.to_string())?,
+        );
+        let entry = advhd_probe::StoryEntry::parse(&String::from(
+            env.get_string(&entry).map_err(|e| e.to_string())?,
+        ))?;
+        let expected_resources = String::from(
+            env.get_string(&expected_resources)
                 .map_err(|e| e.to_string())?,
         );
         native_progress(&format!(
@@ -1383,6 +1411,8 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
             foreground != 0,
             journal,
             checkpoint_root,
+            entry,
+            expected_resources,
         )
     })();
     if let Err(e) = result {

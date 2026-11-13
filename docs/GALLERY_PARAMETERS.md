@@ -52,3 +52,7 @@ LoadCg的自动适配分支在原Lua中被literal false禁用。初始比例1、
 ## round102 后续接入
 
 CG/BGM分层动画由共享Rust给出时长与透明度，Android保留原图位图并在vsync消费小型采样，不逐帧复制或重新合成完整画面。动画完成前同时拦截触摸、返回键、右键与滚轮；旧内容在完成后释放。AFTER原菜单/回调/启动计划已经独立解析并建立测试，但剧情执行和存档入口尚未接通，入口仍禁用；详见[后日谈规格](AFTER_GALLERY_PARAMETERS.md)。回想继续跳过。
+
+## round103 AFTER 接入
+
+AFTER入口按原flag1008..1012开放，已接原Sys_AfterSelect八按钮、五角色alpha命中、LU/RU返回及原500ms系统BGM淡出。五角色kind0每张hit含290个低于阈值像素，不能沿用普通鉴赏矩形等价判断。既有真实安娜通关记录按当前资源身份迁移为1008；测试种子解锁与真实通关分开记录。原MAINMENU前导由共享Rust执行，Android不直接猜测目标脚本。完整入口和设备结果见 [AFTER_RUNTIME_ENTRY](AFTER_RUNTIME_ENTRY.md)。回想仍未接入。

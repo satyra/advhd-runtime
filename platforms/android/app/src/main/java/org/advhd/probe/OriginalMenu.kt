@@ -19,10 +19,25 @@ internal class OriginalMenu(
     private var entries = emptyList<Entry>()
     private var pressed: Entry? = null
     private var inside = false
+    private data class HitMask(val width: Int, val height: Int, val pixels: IntArray)
+    private var hitMasks = emptyMap<Int, HitMask>()
     var inputEnabled = true
     var drawingActions: Set<Int>? = null
     var fadingActions: Set<Int> = emptySet()
     var contentAlpha: Float = 1f
+
+    fun setHitMasks(data: IntArray) {
+        var offset = 1
+        hitMasks = buildMap {
+            repeat(data[0]) {
+                val action = data[offset++]; val width = data[offset++]; val height = data[offset++]
+                val end = offset + width * height
+                put(action, HitMask(width, height, data.copyOfRange(offset, end)))
+                offset = end
+            }
+        }
+        check(offset == data.size)
+    }
 
     fun setArtwork(data: IntArray) {
         var offset = 1
@@ -74,7 +89,16 @@ internal class OriginalMenu(
     private fun hit(event: MotionEvent): Entry? {
         val x = (event.x - leftEdge) / scale
         val y = (event.y - topEdge) / scale
-        return entries.firstOrNull { it.hit.contains(x, y) }
+        return entries.firstOrNull {
+            if (!it.hit.contains(x, y)) false else {
+                val mask = hitMasks[it.action]
+                if (mask == null) true else {
+                    val mx = ((x - it.hit.left) * mask.width / it.hit.width()).toInt()
+                    val my = ((y - it.hit.top) * mask.height / it.hit.height()).toInt()
+                    mask.pixels[my * mask.width + mx] != 0
+                }
+            }
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {

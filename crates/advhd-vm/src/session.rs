@@ -158,6 +158,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             return Ok(ScriptStepOutcome::Control(StepOutcome::AtEndOfBody));
         };
         match instruction.opcode {
+            0xfd if self.control.program.origin.as_deref() == Some("MAINMENU") => {
+                self.control.pc = instruction.next_pc;
+                Ok(ScriptStepOutcome::NativeSnapshotResetRequested)
+            }
             0x19 => {
                 self.control.pc = instruction.next_pc;
                 Ok(ScriptStepOutcome::AutoSaveRequested {
@@ -298,6 +302,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptStepOutcome {
+    /// Original 46BEA0 clears native state17 and its string, then conditionally
+    /// clears the scene capture marker. Host must apply this reset explicitly.
+    NativeSnapshotResetRequested,
     AutoSaveRequested {
         from: usize,
         to: usize,
@@ -430,6 +437,92 @@ impl std::error::Error for SessionError {
 #[cfg(test)]
 mod lua_callback_tests {
     use super::*;
+
+    #[test]
+    fn native_snapshot_reset_requires_mainmenu_and_advances_once_per_timeline() {
+        let main = NativeProgram::decode(&[0xfd, 0x71], 2)
+            .unwrap()
+            .with_origin("MAINMENU".into());
+        let control = NativeControlVm::with_numbers(&main, vec![true], vec![42.0], 0).unwrap();
+        let mut vm = NativeScriptVm::new(control, 2);
+        let mut before = vm.clone();
+        assert_eq!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::NativeSnapshotResetRequested
+        );
+        assert_eq!(vm.location().pc, 1);
+        assert_eq!(before.location().pc, 0);
+        assert_eq!(vm.control().flags(), &[true]);
+        assert_eq!(vm.control().numbers(), &[42.0]);
+        let after = vm.clone();
+        assert!(matches!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::Control(StepOutcome::Advanced { opcode: 0x71, .. })
+        ));
+        assert_eq!(after.location().pc, 1);
+        assert_eq!(
+            before.step(|_| None).unwrap(),
+            ScriptStepOutcome::NativeSnapshotResetRequested
+        );
+        for origin in [None, Some("TITLE"), Some("ANNA_1_12")] {
+            let mut unrelated = NativeProgram::decode(&[0xfd], 1).unwrap();
+            if let Some(origin) = origin {
+                unrelated = unrelated.with_origin(origin.into());
+            }
+            let mut vm =
+                NativeScriptVm::new(NativeControlVm::new(&unrelated, vec![], 0).unwrap(), 2);
+            assert!(matches!(
+                vm.step(|_| None),
+                Err(SessionError::Control(VmError::UnsupportedOpcode {
+                    pc: 0,
+                    opcode: 0xfd
+                }))
+            ));
+            assert_eq!(vm.location().pc, 0);
+        }
+    }
+
+    #[test]
+    fn native_snapshot_reset_does_not_cross_pending_waits_or_mutate_their_clone() {
+        let main = NativeProgram::decode(&[0xfd, 0x71], 2)
+            .unwrap()
+            .with_origin("MAINMENU".into());
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&main, vec![], 0).unwrap(), 2);
+        let wait = crate::TextWait {
+            id: 7,
+            from: 0,
+            next_pc: 0,
+        };
+        vm.pending_text = Some(wait);
+        let saved = vm.clone();
+        assert_eq!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::WaitingForText(wait)
+        );
+        assert_eq!(vm.location().pc, 0);
+        vm.pending_text = None;
+        vm.transition.waiting = true;
+        assert_eq!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::WaitingForTransition
+        );
+        assert_eq!(vm.location().pc, 0);
+        vm.transition.waiting = false;
+        let capture = vm.begin_scene_capture(0, 0).unwrap();
+        assert_eq!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::WaitingForSceneCapture(capture)
+        );
+        assert_eq!(vm.location().pc, 0);
+        vm.scene_captured(capture.id).unwrap();
+        assert_eq!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::NativeSnapshotResetRequested
+        );
+        assert_eq!(vm.location().pc, 1);
+        assert_eq!(saved.pending_text, Some(wait));
+        assert_eq!(saved.location().pc, 0);
+    }
 
     #[test]
     fn autosave_marker_advances_without_operands_and_obeys_data_disable() {

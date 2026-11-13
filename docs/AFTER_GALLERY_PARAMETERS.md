@@ -1,6 +1,6 @@
 # AFTER 后日谈菜单：原版参数与接入边界
 
-本页针对当前原版样本的 AFTER（后日谈），不包含 Replay 回想。参数结构与原 Lua 行为已验证；本轮未把 AFTER 故事启动接入 Android。`after_gallery.rs` 提供可复用的原 Lua 菜单解析、回调解析和启动计划，不能据此声称后日谈已能播放。
+本页针对当前原版样本的 AFTER（后日谈），不包含 Replay 回想。主体保留round102的原参数、Lua行为和当时接入边界；round103已接故事入口，最新验收见末节及 [AFTER_RUNTIME_ENTRY](AFTER_RUNTIME_ENTRY.md)。菜单解析与结构扫描本身仍不能替代实际播放验证。
 
 ## 样本与可复现证据
 
@@ -97,7 +97,7 @@
 - riri_16：`f87c904eaa9c4047f5be1463ce418cb1d2ac1fd23e12232717f8e75db1818470`
 - grand_1_15：`c9efd9d40c6c4f2bed72d518079ae160b76f1c8a1bc7b66ff41a2fd522f2f4a8`
 
-## Rust API 与本轮未接入范围
+## Rust API 与 round102 调查边界
 
 - `after_gallery_metadata(root,[flag1008,..flag1012],menu_already_open)`：执行原root.140初始化，返回原八按钮、启用action、可见children、完整转场参数和变量99初值。
 - `after_gallery_action(root,action,input,mouse_enabled,disable_data)`：执行原root.140.1，返回原变量写入、菜单/BGM/snapshot/取消音/确认退出操作及结束后unpause约定；不直接修改活跃VM。
@@ -105,3 +105,7 @@
 - ignored原资源测试覆盖32种flag门控、五目的地及对应资源SHA、LU启动状态、RU返回、退出确认和mouse disabled。原Lua oracle额外覆盖真实结束回调及初始化音乐分支。
 
 现有Android故事入口仍与CO_01开场probe、固定前缀断言、重放与存档起点耦合。后续实际接通须让共享Rust Runtime执行mainmenu前导及重置、以选中脚本为entry继续运行、记录可恢复的真实起点，并在AdvHD专用模拟器验证五条启动/返回/重开链。当前没有把选择界面、脚本扫描或启动计划当作已播放成功。
+
+## round103 接入更新
+
+原 AFTER 菜单、透明命中、回调与共享故事入口现已接入 Android。五角色首文本及安娜连续14页、语音、冷启动读档已在专用模拟器验证；不等于五篇完整通关。上节“未接通”描述保留为round102历史边界，当前入口、资源要求和恢复契约以 [AFTER_RUNTIME_ENTRY](AFTER_RUNTIME_ENTRY.md) 为准。

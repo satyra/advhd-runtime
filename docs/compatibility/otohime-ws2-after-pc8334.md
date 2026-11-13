@@ -1109,3 +1109,16 @@ AFTER只完成原Lua菜单/回调和启动计划解析，**尚未在Android开�
 最终日志round102-settings-final-animation.log、round102-settings-final-cold.log，原ARM资源测试使用独立临时root的Script/Rio/Rio1，未把Rio1拷入用户game。截图/视频及其manifest在D:/codex/analysis/round102-settings-final-screens，均不入Git。
 
 清理核验：仅LD index10 advhd-runtime-qa-20261111 / emulator-5574 / 005e2fff，未触碰Neko。原两份prefs名称与字节恢复，私有files仍空，测试包卸载，49个本轮外部截图/JSON/视频与临时AFTER root/ARM binary清理，本机证据保留。设备主APK核验为cff539最终包。原ARC/CMV未改。真实game的本轮指纹缓存已在最初清理指令下删除，未额外重跑生成；下次触发资源校验需要完整建立一次，此后才可再次命中持久缓存。证据round102-final-cleanup.json。
+
+
+## round103：AFTER 原菜单、真实启动与存档入口
+
+按原Lua开放AFTER选择页：原Sys_AfterSelect、1008..1012解锁、透明hit、LU/RU与500ms系统音乐淡出。旧真实安娜通关记录按资源身份并入1008；测试其他角色使用明确的解锁种子，不声称五线真实通关。共享Rust执行MAINMENU 0x556真实白屏前导、FD、低旗标/数字区清零后尾跳Rio1；补WHITE.PNG的Graphic.arc路由、无capture的65推进和0x0D语义。没有生成替代剧情。
+
+新StoryEntry与完整永久旗标快照随存档、快速/自动轮转和历史回退保存。AFTER恢复校验完整资源内容指纹，旧缺entry存档仍使用Opening；原journal格式不改。原处理器、资源/编码及入口规格详见 [AFTER_RUNTIME_ENTRY](../AFTER_RUNTIME_ENTRY.md)。
+
+中间APK51850bee…实际通过五角色首文本、安娜14页及语音位置推进、槽90冷启恢复、旧opening槽103、CG/BGM鉴赏冷启与存档轮转。随后主代理截图复核发现Rio1日文被GBK误解，故中间包不能记为正文正确。测试新增原文UTF8摘要比对；最终修复包与重新验收结果追加于下，不覆盖此前失败证据。回想继续跳过；完整五篇后日谈、其他引擎版本与真机性能不在本轮已验证范围。
+
+最终APK `82cd35a7adb127f0e0138241742267faa394cedf5178195d0c2618cfdb911de1` 修正按实际脚本来源选择GBK/CP932，正文与姓名共同处理。五首句及安娜14页精确UTF8摘要、姓名、语音、冷读与重开通过；旧Opening原slot103中文摘要和原鉴赏冷启CG/BGM回归通过。主代理复核最终page0/page13原画面与文字正常。最新ARM五入口摘要用例1/1通过；workspace448通过、0失败、92 ignored，workspace/ARM all-target Clippy通过。不把源码可解码或先前乱码包当作文字正确证据。
+
+最终设备8个阶段全部通过，原资源Rust独立用例共5项通过。原两份prefs与普通存档逐字节恢复，私有files为空，测试root/二进制/测试包及46个外置测试产物清理；本机证据保留。18个原封包名称、大小、日期与权限未变，真实root新指纹缓存保留（SHA256 172d74dc2852cec6365fe9d0c2e473bfd6a02df166032e8b169b9303832c49e3），最终82cd APK保留；Neko未触碰。清理证据：D:/codex/analysis/round103-final-cleanup.json。

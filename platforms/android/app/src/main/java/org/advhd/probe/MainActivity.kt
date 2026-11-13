@@ -39,7 +39,7 @@ import kotlin.math.roundToInt
  */
 class MainActivity : Activity() {
     companion object { init { System.loadLibrary("advhd_android_probe") } }
-    private external fun nativeStart(root: String, script: String, restoreTo: Int, restoreMarker: Int, choices: String, foreground: Boolean, journal: String, checkpointRoot: String)
+    private external fun nativeStart(root: String, script: String, restoreTo: Int, restoreMarker: Int, choices: String, foreground: Boolean, journal: String, checkpointRoot: String, entry: String, expectedResources: String)
     private external fun nativeChoose(pc: Int, id: Int)
     private external fun nativeForeground(foreground: Boolean)
     private external fun nativePoll(): String
@@ -83,6 +83,8 @@ class MainActivity : Activity() {
     private external fun nativeGalleryInfo(): String
     private external fun nativeGalleryLayers(): IntArray
     private external fun nativeGalleryFadeSample(duration: Int, elapsed: Int): IntArray
+    private external fun nativeGalleryHitMasks(): IntArray
+    private external fun nativeGalleryLegacyFlags(flags: String, completed: Boolean): String
     private external fun nativeGalleryClose()
 
     private val handler = Handler(Looper.getMainLooper())
@@ -122,6 +124,8 @@ class MainActivity : Activity() {
     private var currentPc: Int? = null
     private var currentScript = "CO_01"
     private var restoreScript = "CO_01"
+    private var storyEntry = "S1:opening"
+    private var storyResources = ""
     private var choiceHistory = ""
     private var choiceDialog: AlertDialog? = null
     private var dialogueHidden = false
@@ -494,7 +498,7 @@ class MainActivity : Activity() {
                                 val deleted = nativeDeleteAction(root, page, dataPage, 498, dataEditing, marked)
                                 val edit = saves.edit()
                                 for (index in deleted) {
-                                    for (field in listOf("pc", "script", "choices", "sample", "date", "preview", "thumbnail", "marker", "journal")) {
+                                    for (field in listOf("pc", "script", "choices", "sample", "date", "preview", "thumbnail", "marker", "journal", "entry")) {
                                         edit.remove(checkpointKey(index, field))
                                     }
                                 }
@@ -817,7 +821,9 @@ class MainActivity : Activity() {
         if (settingsOpen) return
         nativeEffectSpeed(settings.getInt("effect_speed", 0))
         val root = gameRoot.absolutePath
-        val flags = settings.getStringSet("gallery_flags_v1", emptySet()).orEmpty().sorted().joinToString(",")
+        val storedFlags = settings.getStringSet("gallery_flags_v1", emptySet()).orEmpty().sorted().joinToString(",")
+        val flags = nativeGalleryLegacyFlags(storedFlags, saves.getBoolean(annaCompletionKey(), false))
+        if (flags != storedFlags) check(settings.edit().putStringSet("gallery_flags_v1", flags.split(',').filter { it.isNotEmpty() }.toSet()).commit()) { "鉴赏记录保存失败" }
         val initial = try { nativeGalleryOpen(root, flags) } catch (e: IllegalStateException) {
             status.text = "鉴赏加载失败：${e.message}"
             return
@@ -825,6 +831,8 @@ class MainActivity : Activity() {
         val dialog = android.app.Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen)
         var closed = false
         var restartTitleMusic = true
+        var launchEntry: String? = null
+        var fadingMusic: AudioVoice? = null
         fun close() {
             if (!closed) { closed = true; dialog.dismiss() }
         }
@@ -834,12 +842,19 @@ class MainActivity : Activity() {
             for (event in result.lines()) when {
                 event.startsWith("CLOSE\t") -> { restartTitleMusic = event.substringAfter('\t').toBooleanStrict(); close() }
                 event == "QUIT" -> confirmAction(0, "退出游戏？", "退出", ::finish)
+                event.startsWith("START\t") -> {
+                    val fields = event.split('\t')
+                    launchEntry = fields[1]
+                    fadingMusic = audioSlots[fields[2]]
+                    stopAudio("F\t${fields[2]}\t${fields[3]}")
+                    close()
+                }
                 event.startsWith("F\t") -> stopAudio(event)
                 event.startsWith("A\t") -> playAudio(event)
                 event.startsWith("E\t") -> view.enter(nativeEffectDuration(event.substringAfter('\t').toLong()))
                 event.startsWith("TAB_FADE\t") -> tabFade = nativeEffectDuration(event.substringAfter('\t').toLong())
             }
-            if (!closed) view.refresh(nativeGalleryFrame(), nativeGalleryButtons(), nativeGalleryInfo(), nativeGalleryLayers(), tabFade)
+            if (!closed) view.refresh(nativeGalleryFrame(), nativeGalleryButtons(), nativeGalleryInfo(), nativeGalleryLayers(), nativeGalleryHitMasks(), tabFade)
         }
         fun action(value: Int) {
             if (!view.acceptsInput) return
@@ -852,7 +867,11 @@ class MainActivity : Activity() {
             }
         }
         view = OriginalGalleryView(this, ::action, ::nativeGalleryFadeSample) { kind, x, y ->
-            try { applyResult(nativeGalleryPointer(kind, x, y)) }
+            try {
+                val result = nativeGalleryPointer(kind, x, y)
+                if (kind == 1 && result.isNotEmpty()) playSystemCue("cancel")
+                applyResult(result)
+            }
             catch (e: IllegalStateException) {
                 android.util.Log.e("AdvHDGallery", "Gallery pointer failed", e)
                 status.text = "鉴赏操作失败：${e.message}"
@@ -867,9 +886,15 @@ class MainActivity : Activity() {
         dialog.setOnDismissListener {
             nativeGalleryClose()
             settingsOpen = false
-            if (restartTitleMusic) audioSlots["systembgm"]?.let(::releaseVoice)
-            showTitleWithMusic(restartTitleMusic)
-            android.util.Log.d("AdvHDGallery", "Closed to title")
+            val entry = launchEntry
+            if (entry != null) {
+                try { startStory(null, "", "", 0, "", entry, "", fadingMusic) }
+                catch (e: IllegalStateException) { showTitle(); status.text = "后日谈启动失败：${e.message}" }
+            } else {
+                if (restartTitleMusic) audioSlots["systembgm"]?.let(::releaseVoice)
+                showTitleWithMusic(restartTitleMusic)
+                android.util.Log.d("AdvHDGallery", "Closed to title")
+            }
         }
         settingsOpen = true
         applyResult(initial)
@@ -986,7 +1011,7 @@ class MainActivity : Activity() {
             edit.putInt(checkpointKey(destination, "pc"), previousPc)
             edit.putLong(checkpointKey(destination, "date"), saves.getLong(checkpointKey(source, "date"), 0L))
             edit.putInt(checkpointKey(destination, "marker"), saves.getInt(checkpointKey(source, "marker"), 0))
-            for (field in listOf("script", "choices", "sample", "preview", "thumbnail", "journal")) {
+            for (field in listOf("script", "choices", "sample", "preview", "thumbnail", "journal", "entry")) {
                 edit.putString(checkpointKey(destination, field), saves.getString(checkpointKey(source, field), null))
             }
         }
@@ -994,9 +1019,10 @@ class MainActivity : Activity() {
             .putInt(checkpointKey(slot, "pc"), pc)
             .putInt(checkpointKey(slot, "marker"), marker)
             .putString(checkpointKey(slot, "script"), script)
+            .putString(checkpointKey(slot, "entry"), storyEntry)
             .putString(checkpointKey(slot, "choices"), choiceHistory)
             .putString(checkpointKey(slot, "journal"), if (checkpointRequiresJournal) checkpointJournal else "")
-            .putString(checkpointKey(slot, "sample"), sampleIdentity(pc, script))
+            .putString(checkpointKey(slot, "sample"), if (storyEntry == "S1:opening") sampleIdentity(pc, script) else storyResources)
             .putLong(checkpointKey(slot, "date"), System.currentTimeMillis())
             .putString(checkpointKey(slot, "preview"), preview)
             .putString(checkpointKey(slot, "thumbnail"), Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP))
@@ -1014,18 +1040,20 @@ class MainActivity : Activity() {
         val pc = checkpointPc(slot) ?: return
         val script = saves.getString(checkpointKey(slot, "script"), "CO_01") ?: "CO_01"
         val savedSample = saves.getString(checkpointKey(slot, "sample"), null)
+        val entry = saves.getString(checkpointKey(slot, "entry"), "S1:opening")!!
         val journal = saves.getString(checkpointKey(slot, "journal"), "").orEmpty()
         val beforeRouteArchive = script.startsWith("CO_") || script in setOf("ANNA_1_01", "ANNA_1_02", "ANNA_1_03")
         val matchesAddedRouteArchive = beforeRouteArchive && savedSample == sampleIdentity(pc, script, missingRouteArchive = true)
         // Journal saves validate resource contents in Rust; copying identical files
         // can change their timestamps without changing the saved game.
-        if (journal.isEmpty() && savedSample != sampleIdentity(pc, script) && !matchesAddedRouteArchive) {
+        if (entry == "S1:opening" && journal.isEmpty() && savedSample != sampleIdentity(pc, script) && !matchesAddedRouteArchive) {
             status.text = "游戏资源与存档记录不匹配"
             return
         }
         try {
             val choices = saves.getString(checkpointKey(slot, "choices"), "").orEmpty()
-            startOpening(pc, script, choices, saves.getInt(checkpointKey(slot, "marker"), 0), journal)
+            if (entry != "S1:opening" && savedSample.isNullOrEmpty()) throw IllegalStateException("后日谈存档缺少资源指纹")
+            startStory(pc, script, choices, saves.getInt(checkpointKey(slot, "marker"), 0), journal, entry, if (entry == "S1:opening") "" else savedSample!!, null)
             playSystemCue("qload")
         } catch (e: IllegalStateException) {
             status.text = "读档失败：${e.message}"
@@ -1092,7 +1120,9 @@ class MainActivity : Activity() {
             .showWithMouse()
     }
 
-    private fun clearOpening() {
+    private fun clearOpening() = clearOpeningKeeping(null)
+
+    private fun clearOpeningKeeping(preservedAudio: AudioVoice?) {
         finishTextReveal()
         titleEntrance?.cancel()
         titleEntrance = null
@@ -1107,7 +1137,7 @@ class MainActivity : Activity() {
         movie?.stop()
         movie = null
         stopOwnedSession()
-        releaseAudio()
+        audioVoices.toList().filter { it !== preservedAudio }.forEach(::releaseVoice)
         running = false
         waitId = null
         animationWait = false
@@ -1146,14 +1176,19 @@ class MainActivity : Activity() {
         startOpening(target, script, choices, marker, "")
     }
 
-    private fun startOpening(target: Int?, script: String, choices: String, marker: Int, journal: String) {
-        clearOpening()
+    private fun startOpening(target: Int?, script: String, choices: String, marker: Int, journal: String) =
+        startStory(target, script, choices, marker, journal, "S1:opening", "", null)
+
+    private fun startStory(target: Int?, script: String, choices: String, marker: Int, journal: String, entry: String, expectedResources: String, preservedAudio: AudioVoice?) {
+        clearOpeningKeeping(preservedAudio)
+        storyEntry = entry
+        storyResources = ""
         restoringJournal = journal.isNotEmpty()
         background.contentDescription = "Rust 虚拟机当前场景"
         restorePc = target
         restoreMarker = marker
         restoreScript = script
-        currentScript = "CO_01"
+        currentScript = script
         choiceHistory = choices
         seenIdentity = sampleIdentity(9435)
         seenPages = if (settings.getString("seen_identity", "") == seenIdentity) {
@@ -1163,7 +1198,7 @@ class MainActivity : Activity() {
         }
         nativeEffectSpeed(settings.getInt("effect_speed", 0))
         nativeClickVoice(settings.getBoolean("click_voice", false))
-        nativeStart(gameRoot.absolutePath, script, target ?: 0, marker, choices, foreground, journal, File(filesDir, "movie-checkpoints").absolutePath)
+        nativeStart(gameRoot.absolutePath, script, target ?: 0, marker, choices, foreground, journal, File(filesDir, "movie-checkpoints").absolutePath, entry, expectedResources)
         ownsNativeSession = true
         running = true
         status.text = if (target == null) "正在开始游戏…" else "正在恢复存档…"
@@ -1473,7 +1508,7 @@ class MainActivity : Activity() {
         val pc = choice.getOrNull(1)?.toIntOrNull() ?: return
         val script = choice[0]
         confirmAction(3, "返回上一个剧情选项？", "返回") {
-            startOpening(pc, script, history.dropLast(1).joinToString("\n"))
+            startStory(pc, script, history.dropLast(1).joinToString("\n"), 0, "", storyEntry, storyResources, null)
         }
     }
 
@@ -1669,6 +1704,7 @@ class MainActivity : Activity() {
                                 status.text = "正在继续演出…"
                             }
                         }
+                        "RESOURCE" -> storyResources = event.substringAfter('\t')
                         "GAL" -> {
                             val flags = settings.getStringSet("gallery_flags_v1", emptySet()).orEmpty().toMutableSet()
                             val changed = flags.addAll(event.substringAfter('\t').split(',').filter { it.isNotEmpty() })

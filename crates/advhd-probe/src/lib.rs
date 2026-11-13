@@ -3,6 +3,8 @@
 #[cfg(feature = "lua-menu")]
 pub mod after_gallery;
 mod blur;
+pub mod story_entry;
+pub use story_entry::StoryEntry;
 #[cfg(feature = "lua-menu")]
 pub mod cg_browser;
 mod frame;
@@ -39,6 +41,26 @@ use std::{
     path::{Path, PathBuf},
 };
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Encoding is a source-archive contract for this licensed sample, never guessed
+/// from bytes: the AdvHD.cmv translation patch is GBK; Rio/Rio1 originals CP932.
+#[derive(Clone, Copy)]
+enum SampleTextEncoding {
+    PatchGbk,
+    OriginalCp932,
+}
+impl SampleTextEncoding {
+    fn decode(self, bytes: &[u8]) -> Result<Vec<u16>, &'static str> {
+        let (encoding, error) = match self {
+            Self::PatchGbk => (encoding_rs::GBK, "invalid GBK translation-patch text"),
+            Self::OriginalCp932 => (encoding_rs::SHIFT_JIS, "invalid CP932 original-script text"),
+        };
+        encoding
+            .decode_without_bom_handling_and_without_replacement(bytes)
+            .ok_or(error)
+            .map(|text| text.encode_utf16().collect())
+    }
+}
 
 pub struct OpeningFiles {
     pub opening: PathBuf,
@@ -450,7 +472,7 @@ pub fn run_opening_scene_probe_with_audio(
 /// Scene frames are composed only when requested by the host. Hosts may
 /// suppress intermediate pictures and pacing during checkpoint replay.
 pub enum SceneUpdate<'a> {
-    /// Current true flags queried by the original CG/music gallery and CG_PAGE.
+    /// Current true permanent flags in the original range 1000..4000.
     /// The host retains discoveries across playthroughs and checkpoint replay.
     GalleryFlags {
         flags: &'a [u16],
@@ -580,9 +602,9 @@ pub enum SceneUpdate<'a> {
     AnimationTick(u32),
 }
 
-// Original menu_gallery GetBgmFlag/GetCgFlag and Rio/CG_PAGE.ws2 respectively.
-const GALLERY_FLAG_RANGES: [(usize, usize); 3] = [(1030, 1052), (1500, 1586), (1620, 2224)];
-const GALLERY_FLAG_COUNT: usize = 22 + 86 + 604;
+// Original VariableSize.lua persistent flag range; also contains route completion flags.
+const GALLERY_FLAG_RANGES: [(usize, usize); 1] = [(1000, 4000)];
+const GALLERY_FLAG_COUNT: usize = 3000;
 
 fn gallery_flags_changed(flags: &[bool], previous: &[bool; GALLERY_FLAG_COUNT]) -> bool {
     let mut offset = 0;
@@ -617,13 +639,15 @@ mod gallery_flag_tests {
     use super::*;
 
     #[test]
-    fn script_flag_writes_report_only_original_gallery_queries() {
+    fn script_flag_writes_report_all_permanent_flags() {
         let body = [
             0x0b, 0x06, 0x04, 1, // BGM01: 1030.
             0x0b, 0xdc, 0x05, 1, // EV_CO01 group: 1500.
             0x0e, 0x60, 0x06, 2, 0, 1, // CG differences: 1632..1634.
             0x0b, 0xe7, 0x03, 1, // Message skip 999 is unrelated.
             0x0b, 0x06, 0x04, 0, // A subsequent clear remains observable.
+            0x0b, 0xf0, 0x03, 1, // Route completion 1008.
+            0x0b, 0x9f, 0x0f, 1, // Last permanent flag 3999.
         ];
         let program = advhd_vm::NativeProgram::decode(&body, 8).unwrap();
         let mut vm = advhd_vm::NativeControlVm::new(&program, vec![false; 4000], 0).unwrap();
@@ -642,6 +666,16 @@ mod gallery_flag_tests {
         assert_eq!(
             capture_gallery_flags(vm.flags(), &mut previous),
             [1500, 1632, 1633]
+        );
+        vm.step().unwrap();
+        assert_eq!(
+            capture_gallery_flags(vm.flags(), &mut previous),
+            [1008, 1500, 1632, 1633]
+        );
+        vm.step().unwrap();
+        assert_eq!(
+            capture_gallery_flags(vm.flags(), &mut previous),
+            [1008, 1500, 1632, 1633, 3999]
         );
     }
 }
@@ -725,6 +759,24 @@ pub fn run_opening_scene_probe_with_updates(
 pub fn run_opening_scene_probe_with_lazy_frames(
     files: &OpeningFiles,
     scope: ProbeScope,
+    present: impl FnMut(&advhd_vm::TextSubmission, advhd_vm::TextWait, bool, &dyn Fn() -> Frame) -> bool,
+    on_audio: impl FnMut(AudioEvent),
+    update: impl FnMut(SceneUpdate<'_>) -> bool,
+) -> bool {
+    run_scene_probe_with_lazy_frames(
+        files,
+        scope,
+        &StoryEntry::Opening,
+        present,
+        on_audio,
+        update,
+    )
+}
+
+pub fn run_scene_probe_with_lazy_frames(
+    files: &OpeningFiles,
+    scope: ProbeScope,
+    entry: &StoryEntry,
     mut present: impl FnMut(
         &advhd_vm::TextSubmission,
         advhd_vm::TextWait,
@@ -734,6 +786,18 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     mut on_audio: impl FnMut(AudioEvent),
     mut update: impl FnMut(SceneUpdate<'_>) -> bool,
 ) -> bool {
+    entry.validate().expect("valid story entry");
+    let is_opening = matches!(entry, StoryEntry::Opening);
+    #[cfg(feature = "lua-menu")]
+    if let StoryEntry::After { selection, .. } = entry {
+        after_gallery::after_gallery_launch_plan(files.calls.parent().unwrap(), *selection)
+            .expect("verified AFTER original scripts");
+    }
+    #[cfg(not(feature = "lua-menu"))]
+    assert!(
+        is_opening,
+        "AFTER requires lua-menu original-sample validation"
+    );
     let ProbeScope {
         include_transition,
         include_next_layer,
@@ -932,6 +996,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         special_resets: usize,
         next_archive: Option<PathBuf>,
         anna_archive: PathBuf,
+        iyo_archive: PathBuf,
+        general_graphics_archive: PathBuf,
         patch_graphics_archive: PathBuf,
         sd_archive: PathBuf,
         background_archive: PathBuf,
@@ -949,6 +1015,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 Some(&self.character_archive),
                 Some(&self.sd_archive),
                 Some(&self.anna_archive),
+                Some(&self.iyo_archive),
+                Some(&self.general_graphics_archive),
                 Some(&self.patch_graphics_archive),
                 self.next_archive.as_ref(),
             ]
@@ -984,7 +1052,15 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         ) -> Result<ResolvedGraphic, String> {
             let resource = String::from_utf16(resource_name).map_err(|e| e.to_string())?;
             let resource_bytes = resource.as_bytes();
-            let archive_name = if resource_bytes
+            let archive_name = if resource.eq_ignore_ascii_case("WHITE.PNG") {
+                // Original ArcFileName.lua: MAINMENU bg01/WHITE.PNG uses Graphic.arc.
+                self.general_graphics_archive
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .collect()
+            } else if resource_bytes
                 .get(..4)
                 .is_some_and(|p| p.eq_ignore_ascii_case(b"ev_c"))
             {
@@ -998,7 +1074,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     .collect()
             } else if resource_bytes
                 .get(..4)
-                .is_some_and(|p| p.eq_ignore_ascii_case(b"ev_s"))
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"ev_s") || p.eq_ignore_ascii_case(b"ev_r"))
             {
                 // Original getGraphicsArcFileName routes ev_s to Chip9.arc.
                 self.sd_archive
@@ -1009,6 +1085,12 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     .collect()
             } else if let Some(path) = match resource_bytes.get(..4) {
                 Some(prefix) if prefix.eq_ignore_ascii_case(b"ev_a") => Some(&self.anna_archive),
+                Some(prefix)
+                    if prefix.eq_ignore_ascii_case(b"ev_i")
+                        || prefix.eq_ignore_ascii_case(b"ev_g") =>
+                {
+                    Some(&self.iyo_archive)
+                }
                 Some(prefix) if prefix.eq_ignore_ascii_case(b"cut_") => {
                     Some(&self.patch_graphics_archive)
                 }
@@ -1402,9 +1484,25 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let graphics_path = files.graphics.clone();
     let calls_path = files.calls.clone();
     let reference = files.entry.clone();
-    let opening_bytes = read_archive(&opening_path).unwrap();
+    let root_path = if is_opening {
+        opening_path.clone()
+    } else {
+        calls_path.with_file_name("Rio1.arc")
+    };
+    let opening_bytes = read_archive(&root_path).unwrap();
+    let initial_bytes = (!is_opening).then(|| read_archive(&calls_path).unwrap());
+    let initial_archive = initial_bytes
+        .as_ref()
+        .map(|bytes| WillV2Archive::parse(bytes).unwrap());
+    let reference = if is_opening {
+        reference
+    } else {
+        "mainmenu.ws2".into()
+    };
     let opening = WillV2Archive::parse(&opening_bytes).unwrap();
-    let entries: Vec<_> = opening
+    let entries: Vec<_> = initial_archive
+        .as_ref()
+        .unwrap_or(&opening)
         .entries()
         .iter()
         .filter(|e| e.name().eq_ignore_ascii_case(&reference))
@@ -1504,14 +1602,18 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     }
     let root_scripts = ScriptArchive::new(&opening);
     let mut decoder = Decoder::new(&body, Profile::AdvHd19910Candidate);
-    let call_name = loop {
-        let i = decoder.next_instruction().unwrap().unwrap();
-        if i.opcode == 4 {
-            break i.operands[..i.operands.len() - 1].to_vec();
+    let call_name = if !is_opening {
+        b"LAYER_ORDER".to_vec()
+    } else {
+        loop {
+            let i = decoder.next_instruction().unwrap().unwrap();
+            if i.opcode == 4 {
+                break i.operands[..i.operands.len() - 1].to_vec();
+            }
         }
     };
     let mut scan = Decoder::new(&body, Profile::AdvHd19910Candidate);
-    if include_next_layer {
+    if is_opening && include_next_layer {
         use advhd_script::native_animation::{AnimationParameters, AnimationWaitParameters};
         let mut animation_scan = Decoder::new(&body, Profile::AdvHd19910Candidate);
         let mut counts = [0; 2];
@@ -1557,12 +1659,37 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let call_scripts = ScriptArchive::new(&calls);
     // Callback programs need their own source identity for text/read tracking.
     let callback_scripts = ScriptArchive::new(&calls);
-    let system_roots = transferred_text_limit.map(|_| ScriptArchive::new(&calls));
+    let system_roots = Some(ScriptArchive::new(&calls));
     let transfer_scripts = |name: &[u8]| {
         // Verified getRioArcFileName routes for the sample's system scripts.
         match name {
             b"TITLE" | b"MAINMENU" | b"EVRET" => system_roots.as_ref().unwrap(),
             _ => &root_scripts,
+        }
+    };
+
+    let root_text_encoding = if is_opening {
+        SampleTextEncoding::PatchGbk
+    } else {
+        SampleTextEncoding::OriginalCp932
+    };
+    let initial_text_encoding = if is_opening {
+        SampleTextEncoding::PatchGbk
+    } else {
+        SampleTextEncoding::OriginalCp932
+    };
+    let text_encoding_for = |active: &NativeProgram<'_>| {
+        if std::ptr::eq(active, &program) {
+            initial_text_encoding
+        } else if root_scripts.identity(active).is_some() {
+            root_text_encoding
+        } else if call_scripts.identity(active).is_some()
+            || callback_scripts.identity(active).is_some()
+            || system_roots.as_ref().unwrap().identity(active).is_some()
+        {
+            SampleTextEncoding::OriginalCp932
+        } else {
+            panic!("text program has no verified archive source");
         }
     };
 
@@ -1587,6 +1714,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         },
         sd_archive: graphics_path.with_file_name("Chip9.arc"),
         anna_archive: graphics_path.with_file_name("Chip6.arc"),
+        iyo_archive: graphics_path.with_file_name("Chip8.arc"),
+        general_graphics_archive: graphics_path.with_file_name("Graphic.arc"),
         patch_graphics_archive: files.opening.clone(),
         mask_archive: graphics_path.with_file_name("Chip1.arc"),
         face_archive: graphics_path.with_file_name("Chip5.arc"),
@@ -1600,9 +1729,26 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     // Explicit initial-state fixture, not a save-state importer. The observed
     // prefix writes its numeric inputs before using them. Capture is injected.
     // This profile follows the four original getVariableSize return values.
+    let mut initial_flags = vec![false; 4000];
+    // Original 46C900 -> 486CB0 -> 40F240 grows the empty numeric vector
+    // and explicitly memset-zeroes all 300 floats, including system 200..300.
+    // MAINMENU then clears only 0..200 on the selected AFTER branch.
+    let mut initial_numbers = vec![0.0; 300];
+    let entry_pc = match entry {
+        StoryEntry::Opening => 0,
+        StoryEntry::After {
+            selection,
+            permanent_flags,
+        } => {
+            for &flag in permanent_flags {
+                initial_flags[usize::from(flag)] = true;
+            }
+            initial_numbers[99] = f32::from(*selection);
+            0x556
+        }
+    };
     let mut vm = NativeScriptVm::new(
-        NativeControlVm::with_numbers(&program, vec![false; 1000 + 3000], vec![0.0; 200 + 100], 0)
-            .unwrap(),
+        NativeControlVm::with_numbers(&program, initial_flags, initial_numbers, entry_pc).unwrap(),
         8,
     );
     vm.set_timer_input_enabled(timer_input_enabled);
@@ -1639,6 +1785,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     }
     #[derive(Clone)]
     struct NameFixture {
+        encoding: SampleTextEncoding,
         text: Vec<u16>,
         visible: bool,
         calls: Vec<&'static str>,
@@ -1649,10 +1796,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             false
         }
         fn decode_name(&self, bytes: &[u8]) -> Result<Vec<u16>, ()> {
-            encoding_rs::GBK
-                .decode_without_bom_handling_and_without_replacement(bytes)
-                .map(|name| name.encode_utf16().collect())
-                .ok_or(())
+            self.encoding.decode(bytes).map_err(|_| ())
         }
         fn show_name_component(
             &mut self,
@@ -1677,6 +1821,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     }
     // Explicit CPU fixture, not a loaded UI component or an executed Lua callback.
     let mut name_host = NameFixture {
+        encoding: initial_text_encoding,
         text: vec![65],
         visible: true,
         calls: vec![],
@@ -1707,6 +1852,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         special_resets: usize,
     }
     struct MessageHost<'a> {
+        encoding: SampleTextEncoding,
         retain_history_checkpoints: bool,
         script: &'a str,
         scene: &'a SceneState<StandardGraphic<ImagePayload>, ()>,
@@ -1755,10 +1901,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             true
         }
         fn decode_text(&self, bytes: &[u8]) -> Result<Vec<u16>, Self::Error> {
-            encoding_rs::GBK
-                .decode_without_bom_handling_and_without_replacement(bytes)
-                .ok_or("invalid GBK text")
-                .map(|s| s.encode_utf16().collect())
+            self.encoding.decode(bytes)
         }
         fn prepare_unvoiced_text(
             &self,
@@ -1903,7 +2046,8 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let mut idle_effect_ticks = 0_u32;
     let mut parallel_text_wait: Option<advhd_vm::TextWait> = None;
     let mut pacing_scene = false;
-    let mut transferred = false;
+    let mut transferred = !is_opening;
+    let mut after_prelude_reset = false;
     let mut transferred_texts = 0;
     let mut async_scene_transition = None;
     let mut shake_random_state = 1u32;
@@ -2357,9 +2501,42 @@ pub fn run_opening_scene_probe_with_lazy_frames(
         {
             break;
         }
-        if matches!(location.opcode, Some(0x07 | 0x0f)) && transferred_text_limit.is_some() {
+        if matches!(location.opcode, Some(0x07 | 0x0f))
+            && (transferred_text_limit.is_some() || !is_opening)
+        {
             let target = if location.opcode == Some(0x07) {
                 let operands = vm.active_instruction().unwrap().unwrap().operands;
+                if let StoryEntry::After {
+                    selection,
+                    permanent_flags,
+                } = entry
+                {
+                    if location.origin == Some("MAINMENU") {
+                        assert!(
+                            after_prelude_reset,
+                            "AFTER launch missed original FD boundary"
+                        );
+                        let expected = match selection {
+                            1 => b"ANNA_1_12".as_slice(),
+                            2 => b"IYO_14",
+                            3 => b"CLAIRE_13",
+                            4 => b"RIRI_16",
+                            5 => b"GRAND_1_15",
+                            _ => unreachable!(),
+                        };
+                        assert_eq!(
+                            operands[..operands.len() - 1].to_ascii_uppercase(),
+                            expected
+                        );
+                        assert!(vm.control().flags()[..1000].iter().all(|flag| !flag));
+                        assert!(vm.control().numbers()[..200]
+                            .iter()
+                            .all(|value| *value == 0.0));
+                        assert!(permanent_flags
+                            .iter()
+                            .all(|flag| vm.control().flags()[usize::from(*flag)]));
+                    }
+                }
                 vm.step(|name| transfer_scripts(name).program(name, true))
                     .unwrap_or_else(|error| panic!("script transfer at {location:?}: {error:?}"));
                 &operands[..operands.len() - 1]
@@ -2528,6 +2705,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 );
             }
             let mut text_host = MessageHost {
+                encoding: text_encoding_for(vm.active_program()),
                 retain_history_checkpoints,
                 script: active_script,
                 scene: &scene,
@@ -2584,7 +2762,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             let wait = vm.pending_text().unwrap();
             let can_continue = if transferred {
                 transferred_texts += 1;
-                transferred_texts < transferred_text_limit.unwrap()
+                transferred_text_limit.is_none_or(|limit| transferred_texts < limit)
             } else {
                 wait.next_pc < extended_stop
             };
@@ -2699,6 +2877,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             continue;
         }
         if location.opcode == Some(0x15) {
+            name_host.encoding = text_encoding_for(vm.active_program());
             vm.step_speaker(&mut name_host).unwrap();
             on_audio(AudioEvent::Speaker {
                 name: String::from_utf16(&name_host.text).unwrap(),
@@ -2998,16 +3177,16 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 assert_eq!(vm.consume_pna_events(), 0);
             }
             assert!(completed, "PNA clock exceeded frame budget");
-            if location.pc < 3301 {
+            if is_opening && !transferred && location.pc < 3301 {
                 assert_eq!(selected, [0, 1, 2, 3]);
             }
-            if location.pc == 3497 {
+            if is_opening && !transferred && location.pc == 3497 {
                 assert_eq!(selected, [0, 1, 2]);
             }
-            if location.pc == 5771 {
+            if is_opening && !transferred && location.pc == 5771 {
                 assert_eq!(selected, [0, 1, 2]);
             }
-            if location.pc == 7678 {
+            if is_opening && !transferred && location.pc == 7678 {
                 assert_eq!(selected, [0, 1, 2, 3, 4]);
             }
             assert!(!selected.is_empty());
@@ -3486,6 +3665,23 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 }
             }
 
+            if !is_opening
+                && matches!(
+                    result,
+                    ScriptStepOutcome::TransitionDispatched {
+                        started: false,
+                        batch_end: false,
+                        ..
+                    }
+                )
+            {
+                // Original 65 dispatch with no capture advances without starting
+                // a controller or registering a wait (MAINMENU FD clears it).
+                assert!(!host.capture_present());
+                eprintln!("NATIVE_TRANSITION_NO_CAPTURE location={location:?} parameters={transition_parameters:?}");
+                executed.push(0x65);
+                continue;
+            }
             if vm.parallel_active() {
                 assert!(matches!(
                     result,
@@ -3610,7 +3806,9 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     transition_parameters.style
                 ))
             );
-            assert!(host.injected_capture); // normal completion does not clear capture
+            if is_opening {
+                assert!(host.injected_capture);
+            } // opening capture diagnostic
             assert_eq!(host.special_resets, previous_resets + 1);
             executed.push(0x65);
             continue;
@@ -3704,6 +3902,18 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             },
         );
         match outcome {
+            Ok(ScriptStepOutcome::NativeSnapshotResetRequested) => {
+                // Original MAINMENU FD clears state17 and its snapshot name. This
+                // entry has never enabled either (0xFB remains unsupported). The
+                // native handler clears the capture marker only when present;
+                // it does not release the captured image or scene layer data.
+                if host.capture_present() {
+                    host.clear_captured_layer();
+                }
+                after_prelude_reset = true;
+                eprintln!("NATIVE_SNAPSHOT_RESET script={:?} pc=0x{:x} state17=false snapshot_name_empty=true", location.origin, location.pc);
+                executed.push(0xfd);
+            }
             Ok(ScriptStepOutcome::AutoSaveRequested { to, enabled, .. }) => {
                 autosave_ordinal += 1;
                 if !update(SceneUpdate::AutoSave {
@@ -3778,6 +3988,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 vm.scene_captured(request.id).unwrap(); // test-only injected completion
                 executed.push(0x64);
             }
+            Ok(ScriptStepOutcome::Control(StepOutcome::AtEndOfBody)) if !is_opening => return true,
             Ok(result) => {
                 assert!(
                     !transferred || vm.location() != location,
@@ -3790,7 +4001,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                     pc: 67,
                     opcode: 0x65,
                 },
-            ))) if !transferred => break,
+            ))) if is_opening && !transferred => break,
             other => panic!("unexpected opening result at {location:?}: {other:?}"),
         }
     }
@@ -5201,7 +5412,7 @@ fn decode_sample_png(bytes: &[u8]) -> Result<advhd_image::DecodedImage, String> 
     let (image, tail) = advhd_image::decode_embedded_png_rgba8(
         bytes,
         advhd_image::PngDecodeLimits {
-            // Chip4.arc's ST02_MV_O.png (4712 × 5170) needs 97,444,160 bytes.
+            // Chip4.arc's ST02_MV_O.png (4712 脳 5170) needs 97,444,160 bytes.
             max_output_bytes: 96 * 1024 * 1024,
             ..Default::default()
         },
@@ -5248,5 +5459,112 @@ mod sample_image_tests {
         let mut corrupt = png;
         corrupt[29] ^= 1;
         assert!(decode_sample_png(&corrupt).is_err());
+    }
+}
+#[cfg(all(test, feature = "lua-menu"))]
+mod after_story_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires licensed original archives; runs all five actual AFTER starts"]
+    fn original_five_after_starts_execute_mainmenu_then_story_text() {
+        for (selection, expected, first_pc, first_utf8_sha256) in [
+            (
+                1,
+                "ANNA_1_12",
+                0x2f3,
+                "317403152e26db128b4f901c0dd1e53effd8354ebbfb201e1ce0eacd91f1c2e0",
+            ),
+            (
+                2,
+                "IYO_14",
+                0x21b,
+                "718556259faefbbbb9bb316989c5624aa7bf88936e6817be0baf87e1153e5f44",
+            ),
+            (
+                3,
+                "CLAIRE_13",
+                0x3fb,
+                "4c9e0cf81aa364af341e9b15227f3b78ac22824e8b631c2758fe0af67cba6507",
+            ),
+            (
+                4,
+                "RIRI_16",
+                0x208,
+                "c044ec1b757d5442b7fcd9724c3efaa7bd166b40f79e5a1596c5d73eaf8d0cac",
+            ),
+            (
+                5,
+                "GRAND_1_15",
+                0x1ea,
+                "a259f10466a0fc20926eadfe756401f69aa9add043dbb55602358ece2b32d3f2",
+            ),
+        ] {
+            let mut scope = ProbeScope::through_composited_transitions();
+            scope.retain_history_checkpoints = false;
+            scope.delegate_audio_playback = true;
+            scope.transferred_text_limit = Some(2);
+            let flags = vec![1008, 1009, 1010, 1011, 1012, 3999];
+            let entry = StoryEntry::After {
+                selection,
+                permanent_flags: flags.clone(),
+            };
+            let mut texts = 0;
+            let mut flag_events = 0;
+            let result = run_scene_probe_with_lazy_frames(
+                &OpeningFiles::from_env(),
+                scope,
+                &entry,
+                |text, wait, can_continue, _| {
+                    assert_eq!(String::from_utf16(&text.script).unwrap(), expected);
+                    if texts == 0 {
+                        assert_eq!(wait.from, first_pc);
+                        assert_eq!(text.line_id, 0);
+                        use sha2::Digest;
+                        let visible = String::from_utf16(&text.markup.text).unwrap();
+                        assert_eq!(
+                            format!("{:x}", sha2::Sha256::digest(visible.as_bytes())),
+                            first_utf8_sha256
+                        );
+                    }
+                    texts += 1;
+                    can_continue
+                },
+                |_| {},
+                |event| {
+                    if let SceneUpdate::GalleryFlags { flags: observed } = event {
+                        assert!(flags.iter().all(|flag| observed.contains(flag)));
+                        flag_events += 1;
+                    }
+                    true
+                },
+            );
+            assert!(result);
+            assert_eq!(texts, 2);
+            assert!(flag_events >= 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod sample_text_encoding_tests {
+    use super::*;
+    #[test]
+    fn archive_encoding_contract_is_strict_and_preserves_patch_and_original_text() {
+        assert_eq!(
+            String::from_utf16(&SampleTextEncoding::PatchGbk.decode(&[0xd6, 0xd0]).unwrap())
+                .unwrap(),
+            "中"
+        );
+        assert_eq!(
+            String::from_utf16(
+                &SampleTextEncoding::OriginalCp932
+                    .decode(&[0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea])
+                    .unwrap()
+            )
+            .unwrap(),
+            "日本語"
+        );
+        assert!(SampleTextEncoding::PatchGbk.decode(&[0x81]).is_err());
+        assert!(SampleTextEncoding::OriginalCp932.decode(&[0x81]).is_err());
     }
 }

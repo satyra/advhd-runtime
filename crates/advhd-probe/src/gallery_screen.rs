@@ -1,6 +1,7 @@
 //! Presentation of the verified gallery menu. Game actions and unlock flags stay
 //! in the shared runtime; the host receives pixels and interpreted controls.
 use crate::{
+    after_gallery::AfterGalleryMetadata,
     gallery::{self, GalleryAction, GalleryButton, GalleryMetadata},
     menu::{MenuButton, MenuSprite},
     menu_layers::MenuLayer,
@@ -30,6 +31,9 @@ pub struct GalleryPresentation {
     /// CPU composition or bitmap transfer. Empty outside the tab menu.
     pub layers: Vec<Vec<MenuSprite>>,
     pub content_actions: Vec<i32>,
+    /// Original kind0 alpha hit tests, row-major 0/1, relative to button bounds.
+    /// A value of 1 means alpha >= 0.01; kind1 retains rectangular hit testing.
+    pub after_hit_masks: Vec<(i32, Vec<u8>, u32, u32)>,
 }
 
 impl GalleryScreen {
@@ -37,7 +41,7 @@ impl GalleryScreen {
         Ok(Self {
             root: root.into(),
             metadata: gallery::gallery_metadata(root)?,
-            title: gallery::gallery_title_metadata(root)?,
+            title: gallery::gallery_title_metadata(root, &flags)?,
             tab: 1,
             page: 1,
             playing: None,
@@ -51,6 +55,7 @@ impl GalleryScreen {
             let resource = match key {
                 "GalleryBase" => "SYS_GalleryBase.pna",
                 "GTitle01" => "Sys_Title.pna",
+                "CharSel01" => "Sys_AfterSelect.pna",
                 "GalleryCg" => "SYS_GalleryCg.pna",
                 "GalleryBgm" => "SYS_GalleryBGM.pna",
                 "CgBrowser01" => "SYS_GalleryBrowser.pna",
@@ -140,14 +145,13 @@ impl GalleryScreen {
         for def in self.title.buttons.clone() {
             buttons.push(self.button(&def, false)?);
         }
-        // Scene replay is excluded by the user; AFTER is a separate scenario
-        // selector, not yet connected. Neither is misrepresented as supported.
+        // Scene replay is excluded; AFTER keeps its original permanent-flag gate.
         let enabled = self
             .title
             .enabled
             .iter()
             .copied()
-            .filter(|id| matches!(id, -1 | 1 | 3))
+            .filter(|id| matches!(id, -1 | 1 | 3 | 4))
             .collect();
         Ok(GalleryPresentation {
             frame,
@@ -155,6 +159,42 @@ impl GalleryScreen {
             enabled,
             layers: vec![],
             content_actions: vec![],
+            after_hit_masks: vec![],
+        })
+    }
+
+    pub fn after_presentation(
+        &mut self,
+        metadata: &AfterGalleryMetadata,
+    ) -> Result<GalleryPresentation, String> {
+        let mut frame = Frame::black(1280, 720);
+        let mut children = metadata.visible_children.clone();
+        children.sort_unstable_by(|a, b| b.cmp(a));
+        for index in children {
+            self.draw_part(&mut frame, "CharSel01", index)?;
+        }
+        let mut buttons = Vec::new();
+        let mut after_hit_masks = Vec::new();
+        for def in &metadata.buttons {
+            let button = self.button(def, false)?;
+            if def.kind == 0 {
+                let hit = self.layer(&def.layer)?.part(def.hit as usize)?.bitmap();
+                let mask = hit
+                    .argb
+                    .iter()
+                    .map(|pixel| u8::from((*pixel as u32 >> 24) >= 3))
+                    .collect();
+                after_hit_masks.push((def.action, mask, hit.width, hit.height));
+            }
+            buttons.push(button);
+        }
+        Ok(GalleryPresentation {
+            frame,
+            buttons,
+            enabled: metadata.enabled.clone(),
+            layers: vec![],
+            content_actions: vec![],
+            after_hit_masks,
         })
     }
 
@@ -242,6 +282,7 @@ impl GalleryScreen {
             enabled,
             layers: vec![base, content, logo],
             content_actions,
+            after_hit_masks: vec![],
         })
     }
 
@@ -270,6 +311,7 @@ impl GalleryScreen {
             enabled: vec![99],
             layers: vec![],
             content_actions: vec![],
+            after_hit_masks: vec![],
         })
     }
 

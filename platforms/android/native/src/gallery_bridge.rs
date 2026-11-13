@@ -16,6 +16,17 @@ fn command_event(command: GalleryCommand) -> String {
         GalleryCommand::None => String::new(),
         GalleryCommand::Transition(ms) => format!("E\t{ms}"),
         GalleryCommand::TabFade(ms) => format!("TAB_FADE\t{ms}"),
+        GalleryCommand::StartAfter {
+            selection,
+            permanent_flags,
+            stop_fade_ms,
+        } => {
+            let entry = advhd_probe::StoryEntry::After {
+                selection,
+                permanent_flags: permanent_flags.into_iter().collect(),
+            };
+            format!("START\t{}\tsystembgm\t{stop_fade_ms}", entry.encode())
+        }
         GalleryCommand::ReturnToEntry {
             music,
             transition_ms,
@@ -55,6 +66,57 @@ fn string_result(env: &mut JNIEnv, result: Result<String, String>) -> jstring {
         Ok(value) => value,
         Err(error) => {
             throw(env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGalleryLegacyFlags(
+    mut env: JNIEnv,
+    _: JObject,
+    flags: JString,
+    completed: jni::sys::jboolean,
+) -> jstring {
+    let result = (|| {
+        let value: String = env.get_string(&flags).map_err(|e| e.to_string())?.into();
+        let mut flags = value
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<u16>().map_err(|e| e.to_string()))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        advhd_probe::after_gallery::merge_legacy_anna_completion(&mut flags, completed != 0);
+        Ok(flags
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(","))
+    })();
+    string_result(&mut env, result)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGalleryHitMasks(
+    mut env: JNIEnv,
+    _: JObject,
+) -> jintArray {
+    let result = with_gallery(|g| {
+        let mut values = vec![g.presentation.after_hit_masks.len() as i32];
+        for (action, bytes, width, height) in &g.presentation.after_hit_masks {
+            values.extend([*action, *width as i32, *height as i32]);
+            values.extend(bytes.iter().map(|&v| i32::from(v)));
+        }
+        let array = env
+            .new_int_array(values.len() as i32)
+            .map_err(|e| e.to_string())?;
+        env.set_int_array_region(&array, 0, &values)
+            .map_err(|e| e.to_string())?;
+        Ok(array.into_raw())
+    });
+    match result {
+        Ok(array) => array,
+        Err(error) => {
+            throw(&mut env, error);
             std::ptr::null_mut()
         }
     }
@@ -103,7 +165,7 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGalleryPointer(
     _y: jfloat,
 ) -> jstring {
     let result = with_gallery(|g| match kind {
-        1 => g.action(-1),
+        1 => g.right_release(true),
         2 => g.wheel(x),
         _ => Err(format!("Unknown gallery pointer event {kind}")),
     })

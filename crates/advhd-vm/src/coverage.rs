@@ -8,6 +8,7 @@ pub enum RuntimeRequirement {
     ReturnFrame,
     MessageWindowHost,
     SceneCaptureHost,
+    NativeSnapshotResetHost,
     AutoSaveHost,
     TransitionHost,
     TransitionMaskHost,
@@ -56,7 +57,8 @@ impl NativeProgram<'_> {
                 0x09 if instruction.operands[0] & 0x7f > 4 => {
                     UnsupportedArithmetic(instruction.operands[0])
                 }
-                0x01 | 0x02 | 0x06 | 0x09 | 0x0b | 0x0e => ControlState,
+                0x01 | 0x02 | 0x06 | 0x09 | 0x0b | 0x0d | 0x0e => ControlState,
+                0xfd if self.origin.as_deref() == Some("MAINMENU") => NativeSnapshotResetHost,
                 0x04 | 0x07 => ScriptResolver,
                 0x05 => ReturnFrame,
                 0x16 => MessageWindowHost,

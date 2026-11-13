@@ -2,7 +2,7 @@ use crate::{read_streamed_resource, AudioPlayback};
 use advhd_script::lua53::{normalize_environment_function, normalize_win32_chunk};
 use mlua::{ChunkMode, Function, Lua, LuaOptions, StdLib, Table};
 use sha2::{Digest, Sha256};
-use std::{cell::RefCell, path::Path};
+use std::{cell::RefCell, collections::BTreeSet, path::Path};
 const SHA: &str = "1cdf42d04942770393bd65b3da32a0ca4eb9c15172a90bf02c482151192f3f6c";
 #[derive(Debug, Clone)]
 pub struct GalleryButton {
@@ -50,6 +50,7 @@ pub struct GalleryMetadata {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum GalleryAction {
+    After,
     Tab(u8),
     CgPage(u8),
     OpenCg(u16),
@@ -429,12 +430,20 @@ fn verified_legacy(root: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 /// Execute openGalleryTitle and its real GalleryTitleInit, including Aft flag gating.
-pub fn gallery_title_metadata(root: &Path) -> Result<GalleryTitleMetadata, String> {
+pub fn gallery_title_metadata(
+    root: &Path,
+    flags: &BTreeSet<u16>,
+) -> Result<GalleryTitleMetadata, String> {
     let bytes = verified_legacy(root)?;
     let lua = Lua::new_with(StdLib::NONE, LuaOptions::default()).map_err(|e| e.to_string())?;
     let env = lua.globals();
     let values = lua.create_table().map_err(|e| e.to_string())?;
 
+    for flag in 1008..=1012 {
+        values
+            .set(flag, flags.contains(&flag))
+            .map_err(|e| e.to_string())?;
+    }
     env.set("flags", values).map_err(|e| e.to_string())?;
     lua.load(r#"
     calls={};visible={};active={}
@@ -517,7 +526,8 @@ pub fn gallery_title_action(root: &Path, action: i32) -> Result<GalleryAction, S
     match destination {
         1 | 3 => Ok(GalleryAction::Tab(destination as u8)),
         -1 => Ok(GalleryAction::Title),
-        2 | 4 => Err(format!(
+        4 => Ok(GalleryAction::After),
+        2 => Err(format!(
             "GalleryTitle destination {destination} is not connected"
         )),
         _ => Err(format!("Unverified GalleryTitle destination {destination}")),
@@ -531,7 +541,7 @@ mod title_tests {
     fn real_gallery_title_entry_and_destinations() {
         let archive = std::env::var_os("ADVHD_ARCHIVE_PATH").unwrap();
         let root = Path::new(&archive).parent().unwrap();
-        let m = gallery_title_metadata(root).unwrap();
+        let m = gallery_title_metadata(root, &BTreeSet::new()).unwrap();
         assert_eq!(m.visible_children, vec![0, 8, 87]);
         assert_eq!(m.transition_ms, 300);
         assert_eq!(m.buttons.len(), 5);
@@ -549,6 +559,13 @@ mod title_tests {
             GalleryAction::Title
         );
         assert!(gallery_title_action(root, 2).is_err());
-        assert!(gallery_title_action(root, 4).is_err());
+        assert_eq!(gallery_title_action(root, 4).unwrap(), GalleryAction::After);
+        for mask in 0..32 {
+            let flags = (1008..=1012)
+                .filter(|flag| mask & (1 << (flag - 1008)) != 0)
+                .collect();
+            let unlocked = gallery_title_metadata(root, &flags).unwrap();
+            assert_eq!(unlocked.enabled.contains(&4), mask != 0);
+        }
     }
 }

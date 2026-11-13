@@ -1,4 +1,5 @@
 use crate::{
+    after_gallery::{self, AfterGalleryAction, AfterGalleryInput, AfterGalleryMetadata},
     cg_browser::{self, CgVariant, CgViewport},
     gallery::{self, GalleryAction},
     gallery_screen::{GalleryPresentation, GalleryScreen},
@@ -17,6 +18,13 @@ impl Default for GalleryPosition {
 
 pub enum GalleryCommand {
     None,
+    /// Host stops systembgm with the original 500ms fade, then starts the
+    /// original mainmenu AFTER branch with these permanent flags.
+    StartAfter {
+        selection: u8,
+        permanent_flags: BTreeSet<u16>,
+        stop_fade_ms: u32,
+    },
     Transition(u32),
     TabFade(u32),
     ReturnToEntry {
@@ -48,6 +56,7 @@ pub struct GalleryRuntime {
     pub presentation: GalleryPresentation,
     browser: Option<Browser>,
     entry: bool,
+    after: Option<AfterGalleryMetadata>,
 }
 
 impl GalleryRuntime {
@@ -72,6 +81,7 @@ impl GalleryRuntime {
                 presentation,
                 browser: None,
                 entry: true,
+                after: None,
             },
             command,
         ))
@@ -92,6 +102,8 @@ impl GalleryRuntime {
     fn refresh(&mut self) -> Result<(), String> {
         self.presentation = if self.entry {
             self.screen.title_presentation()?
+        } else if let Some(after) = &self.after {
+            self.screen.after_presentation(after)?
         } else if let Some(browser) = &self.browser {
             self.screen
                 .browser_presentation(&browser.image, &browser.viewport)?
@@ -114,7 +126,21 @@ impl GalleryRuntime {
     pub fn action(&mut self, action: i32) -> Result<GalleryCommand, String> {
         let mut result = GalleryCommand::None;
         if self.entry {
+            if !self.presentation.enabled.contains(&action) {
+                return Err(format!(
+                    "Gallery title action {action} is locked or unavailable"
+                ));
+            }
             match gallery::gallery_title_action(&self.screen.root, action)? {
+                GalleryAction::After => {
+                    let flags =
+                        std::array::from_fn(|i| self.screen.flags.contains(&(1008 + i as u16)));
+                    let metadata =
+                        after_gallery::after_gallery_metadata(&self.screen.root, flags, true)?;
+                    result = GalleryCommand::Transition(metadata.transition_ms);
+                    self.after = Some(metadata);
+                    self.entry = false;
+                }
                 GalleryAction::Tab(tab) => {
                     self.entry = false;
                     self.screen.tab = tab;
@@ -132,10 +158,12 @@ impl GalleryRuntime {
                 GalleryAction::Title => {
                     return Ok(GalleryCommand::Close {
                         restart_title_music: self.screen.playing != Some(20),
-                    })
+                    });
                 }
                 _ => return Err("Unsupported gallery entry result".into()),
             }
+        } else if self.after.is_some() {
+            return self.after_action(action, AfterGalleryInput::LeftRelease, true);
         } else if self.browser.is_some() {
             match cg_browser::cg_browser_action(action, false, action == -1)? {
                 cg_browser::CgBrowserAction::None => {}
@@ -185,21 +213,90 @@ impl GalleryRuntime {
                 GalleryAction::Title => {
                     return Ok(GalleryCommand::Close {
                         restart_title_music: self.screen.playing != Some(20),
-                    })
+                    });
                 }
                 GalleryAction::Quit => return Ok(GalleryCommand::Quit),
                 GalleryAction::Tab(tab) if tab != previous_tab => {
                     result = GalleryCommand::TabFade(300);
                 }
                 GalleryAction::Tab(_) | GalleryAction::CgPage(_) | GalleryAction::None => {}
+                GalleryAction::After => {
+                    return Err("AFTER is only available from GalleryTitle".into());
+                }
             }
         }
         self.refresh()?;
         Ok(result)
     }
+    fn after_action(
+        &mut self,
+        action: i32,
+        input: AfterGalleryInput,
+        mouse_enabled: bool,
+    ) -> Result<GalleryCommand, String> {
+        if matches!(input, AfterGalleryInput::LeftRelease)
+            && action != 0
+            && !self.after.as_ref().unwrap().enabled.contains(&action)
+        {
+            return Err(format!("AFTER action {action} is locked or unavailable"));
+        }
+        let outcome = after_gallery::after_gallery_action(
+            &self.screen.root,
+            action,
+            input,
+            mouse_enabled,
+            false,
+        )?;
+        let command = match outcome.action {
+            AfterGalleryAction::None => GalleryCommand::None,
+            AfterGalleryAction::ConfirmQuit => GalleryCommand::Quit,
+            AfterGalleryAction::Start(selection) => {
+                // Reject missing/unsupported original scripts before closing the
+                // menu or stopping its music. No story state has changed yet.
+                after_gallery::after_gallery_launch_plan(&self.screen.root, selection)?;
+                crate::read_streamed_resource(&self.screen.root.join("Graphic.arc"), "WHITE.PNG")
+                    .map_err(|error| format!("AFTER Graphic.arc/WHITE.PNG: {error}"))?;
+                GalleryCommand::StartAfter {
+                    selection,
+                    permanent_flags: self.screen.flags.clone(),
+                    stop_fade_ms: outcome
+                        .stop_system_bgm_ms
+                        .ok_or("Original AFTER callback did not stop system BGM")?,
+                }
+            }
+            AfterGalleryAction::Back => {
+                self.after = None;
+                self.entry = true;
+                // mainmenu reopens GalleryTitle with argument 0. It preserves
+                // systembgm, unlike closeGallery's BGM restoration path.
+                GalleryCommand::ReturnToEntry {
+                    music: None,
+                    transition_ms: self.screen.title.transition_ms,
+                }
+            }
+            AfterGalleryAction::Title => GalleryCommand::Close {
+                restart_title_music: false,
+            },
+        };
+        self.refresh()?;
+        Ok(command)
+    }
+
+    /// An empty-background RU is a different original callback from LU Ret.
+    /// Hosts play the original cancel SE for a successful AFTER RU return.
+    pub fn right_release(&mut self, mouse_enabled: bool) -> Result<GalleryCommand, String> {
+        if self.after.is_some() {
+            self.after_action(0, AfterGalleryInput::RightRelease, mouse_enabled)
+        } else {
+            self.action(-1)
+        }
+    }
+
     pub fn info(&self) -> String {
         let (description, mode) = if self.entry {
             (String::from("原版鉴赏入口"), "title")
+        } else if self.after.is_some() {
+            (String::from("原版后日谈角色选择"), "after")
         } else if let Some(b) = &self.browser {
             (
                 format!(
@@ -236,5 +333,190 @@ impl GalleryRuntime {
                 .collect::<Vec<_>>()
                 .join(",")
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires original licensed gallery/AFTER resources"]
+    fn original_after_right_release_and_alpha_threshold() {
+        let archive = std::env::var_os("ADVHD_ARCHIVE_PATH").unwrap();
+        let root = Path::new(&archive).parent().unwrap();
+        let (mut runtime, _) =
+            GalleryRuntime::open(root, (1008..=1012).collect(), GalleryPosition::default())
+                .unwrap();
+        runtime.action(4).unwrap();
+        let (bytes, _) =
+            crate::read_streamed_resource(&root.join("SysGraphic.arc"), "Sys_AfterSelect.pna")
+                .unwrap();
+        let pna = advhd_image::Pna::parse(&bytes).unwrap();
+        for (action, mask, width, height) in &runtime.presentation.after_hit_masks {
+            let def = runtime
+                .after
+                .as_ref()
+                .unwrap()
+                .buttons
+                .iter()
+                .find(|button| button.action == *action)
+                .unwrap();
+            let record = &pna.records()[def.hit as usize];
+            assert_eq!(
+                f64::from_le_bytes(record.raw_record()[28..36].try_into().unwrap()),
+                1.0
+            );
+            let image =
+                advhd_image::decode_png_rgba8(record.payload(), Default::default()).unwrap();
+            assert_eq!((image.width(), image.height()), (*width, *height));
+            // Read raw PNG alpha independently of MenuPart/bitmap mask generation.
+            // Each original character hit contains all boundary alpha samples.
+            for alpha in [0, 1, 2, 3, 255] {
+                let index = image
+                    .rgba()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .position(|pixel| pixel[3] == alpha)
+                    .unwrap();
+                assert_eq!(
+                    mask[index],
+                    u8::from(f32::from(alpha) / 255.0 >= 0.01),
+                    "action={action}, alpha={alpha}, pixel={index}"
+                );
+            }
+        }
+        // The original RU handler accepts action0 only. RU on Ret(-1) must
+        // remain open; LU Ret explicitly ends the effect, whereas RU0 does not.
+        let ret_right = after_gallery::after_gallery_action(
+            root,
+            -1,
+            AfterGalleryInput::RightRelease,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ret_right.action, AfterGalleryAction::None);
+        assert!(ret_right.menu_enabled);
+        assert_eq!(ret_right.variable99, None);
+        assert_eq!(ret_right.close_transition_ms, None);
+        assert!(!ret_right.play_cancel_sound);
+        let ret_left = after_gallery::after_gallery_action(
+            root,
+            -1,
+            AfterGalleryInput::LeftRelease,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ret_left.action, AfterGalleryAction::Back);
+        assert_eq!(ret_left.close_transition_ms, Some(0));
+        assert!(!ret_left.play_cancel_sound);
+        let background_right = after_gallery::after_gallery_action(
+            root,
+            0,
+            AfterGalleryInput::RightRelease,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(background_right.action, AfterGalleryAction::Back);
+        assert_eq!(background_right.close_transition_ms, None);
+        assert!(background_right.play_cancel_sound);
+        assert!(matches!(
+            runtime.right_release(true).unwrap(),
+            GalleryCommand::ReturnToEntry {
+                music: None,
+                transition_ms: 300
+            }
+        ));
+        assert_eq!(runtime.info().lines().nth(1), Some("title"));
+    }
+
+    #[test]
+    #[ignore = "requires original licensed gallery/AFTER resources"]
+    fn original_after_presentation_and_dispatch() {
+        let archive = std::env::var_os("ADVHD_ARCHIVE_PATH").unwrap();
+        let root = Path::new(&archive).parent().unwrap();
+        let (mut locked, _) =
+            GalleryRuntime::open(root, BTreeSet::new(), GalleryPosition::default()).unwrap();
+        assert!(!locked.presentation.enabled.contains(&4));
+        assert!(locked.action(4).is_err());
+        for selection in 1..=5 {
+            let permanent_flags = BTreeSet::from([1007 + u16::from(selection), 1500]);
+            let (mut runtime, _) =
+                GalleryRuntime::open(root, permanent_flags.clone(), GalleryPosition::default())
+                    .unwrap();
+            assert!(runtime.presentation.enabled.contains(&4));
+            assert!(matches!(
+                runtime.action(4).unwrap(),
+                GalleryCommand::Transition(300)
+            ));
+            assert_eq!(runtime.info().lines().nth(1), Some("after"));
+            assert_eq!(runtime.presentation.buttons.len(), 8);
+            assert_eq!(
+                runtime.presentation.enabled,
+                vec![i32::from(selection), -1, -2, 999]
+            );
+            assert_eq!(runtime.presentation.after_hit_masks.len(), 5);
+            for (action, mask, width, height) in &runtime.presentation.after_hit_masks {
+                assert!((1..=5).contains(action));
+                assert_eq!((*width, *height), (220, 467));
+                assert_eq!(mask.len(), 220 * 467);
+                assert_eq!(mask.iter().filter(|pixel| **pixel == 0).count(), 290);
+                assert!(mask.iter().all(|pixel| *pixel <= 1));
+                let button = runtime
+                    .presentation
+                    .buttons
+                    .iter()
+                    .find(|button| button.action == *action)
+                    .unwrap();
+                assert_eq!(button.bounds, [71 + (action - 1) * 230, 111, 220, 467]);
+            }
+            assert!(runtime.action(i32::from(selection % 5 + 1)).is_err());
+            assert!(matches!(runtime.action(999).unwrap(), GalleryCommand::Quit));
+            assert_eq!(runtime.info().lines().nth(1), Some("after"));
+            assert!(matches!(
+                runtime.right_release(false).unwrap(),
+                GalleryCommand::None
+            ));
+            assert_eq!(runtime.info().lines().nth(1), Some("after"));
+            assert!(matches!(
+                runtime.action(-1).unwrap(),
+                GalleryCommand::ReturnToEntry {
+                    music: None,
+                    transition_ms: 300
+                }
+            ));
+            assert_eq!(runtime.info().lines().nth(1), Some("title"));
+            runtime.action(4).unwrap();
+            assert!(matches!(
+                runtime.right_release(true).unwrap(),
+                GalleryCommand::ReturnToEntry {
+                    music: None,
+                    transition_ms: 300
+                }
+            ));
+            runtime.action(4).unwrap();
+            assert!(matches!(
+                runtime.action(-2).unwrap(),
+                GalleryCommand::Close {
+                    restart_title_music: false
+                }
+            ));
+            match runtime.action(i32::from(selection)).unwrap() {
+                GalleryCommand::StartAfter {
+                    selection: actual,
+                    permanent_flags: actual_flags,
+                    stop_fade_ms,
+                } => {
+                    assert_eq!(actual, selection);
+                    assert_eq!(actual_flags, permanent_flags);
+                    assert_eq!(stop_fade_ms, 500);
+                }
+                _ => panic!("Expected original AFTER selection"),
+            }
+        }
     }
 }

@@ -203,6 +203,23 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
                     write = Some((start..end, args[4] != 0));
                 }
             }
+            0x0D => {
+                let count = i16::from_le_bytes(args[2..4].try_into().unwrap());
+                if count > 0 {
+                    let start = self.number_index(args)?;
+                    let end = start + count as usize;
+                    if end > self.numbers.len() {
+                        return Err(VmError::NumberRangeOutOfBounds {
+                            pc: self.pc,
+                            start,
+                            end,
+                            count: self.numbers.len(),
+                        });
+                    }
+                    let value = f32::from_le_bytes(args[4..8].try_into().unwrap());
+                    numeric_write = Some((start..end, value));
+                }
+            }
             0x09 => {
                 let config = args[0];
                 if config & 0x7f > 4 {
@@ -226,7 +243,7 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
                     4 => left / right,
                     _ => unreachable!(),
                 };
-                numeric_write = Some((index, value));
+                numeric_write = Some((index..index + 1, value));
             }
             0x01 => {
                 let config = args[0];
@@ -285,8 +302,8 @@ impl<'program, 'bytes> NativeControlVm<'program, 'bytes> {
         if let Some((range, value)) = write {
             self.flags[range].fill(value);
         }
-        if let Some((index, value)) = numeric_write {
-            self.numbers[index] = value;
+        if let Some((range, value)) = numeric_write {
+            self.numbers[range].fill(value);
         }
         let from = self.pc;
         self.pc = next;
@@ -412,6 +429,12 @@ pub enum VmError {
         index: i32,
         count: usize,
     },
+    NumberRangeOutOfBounds {
+        pc: usize,
+        start: usize,
+        end: usize,
+        count: usize,
+    },
     NumberIndexOutOfBounds {
         pc: usize,
         index: i16,
@@ -480,6 +503,15 @@ impl std::fmt::Display for VmError {
             Self::IndirectNumberIndexOutOfBounds { pc, index, count } => write!(
                 f,
                 "VM at 0x{pc:X}: indirect number index {index} outside count {count}"
+            ),
+            Self::NumberRangeOutOfBounds {
+                pc,
+                start,
+                end,
+                count,
+            } => write!(
+                f,
+                "VM at 0x{pc:X}: number range {start}..{end} outside count {count}"
             ),
             Self::NumberIndexOutOfBounds { pc, index, count } => write!(
                 f,

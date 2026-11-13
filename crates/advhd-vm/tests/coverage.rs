@@ -44,3 +44,29 @@ fn unsupported_parameter_variants_are_not_counted_as_control_support() {
         }
     }
 }
+
+#[test]
+fn numeric_range_and_source_limited_snapshot_reset_report_their_actual_requirements() {
+    let bytes = [0x0d, 0, 0, 1, 0, 0, 0, 0, 0, 0xfd];
+    let program = NativeProgram::decode(&bytes, 2).unwrap();
+    assert_eq!(
+        program
+            .runtime_requirements()
+            .map(|entry| entry.requirement)
+            .collect::<Vec<_>>(),
+        [
+            RuntimeRequirement::ControlState,
+            RuntimeRequirement::Unimplemented
+        ]
+    );
+    let main = program.with_origin("MAINMENU".into());
+    assert_eq!(
+        main.runtime_requirements()
+            .map(|entry| entry.requirement)
+            .collect::<Vec<_>>(),
+        [
+            RuntimeRequirement::ControlState,
+            RuntimeRequirement::NativeSnapshotResetHost
+        ]
+    );
+}

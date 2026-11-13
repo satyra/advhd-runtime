@@ -5,9 +5,18 @@ use crate::{gallery::GalleryButton, read_streamed_resource};
 use advhd_script::lua53::normalize_environment_function;
 use mlua::{ChunkMode, Function, Lua, LuaOptions, StdLib, Table};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 const LEGACY_SHA: &str = "9bbe3bc337e2f403787a4b674b121386e7780805da20f500ede54af400ed54ba";
+
+/// Merge the host's resource-identity-matched legacy ANNA completion evidence.
+/// That legacy value was captured from the original VM's permanent flag 1008;
+/// absence of evidence never revokes an already unlocked permanent flag.
+pub fn merge_legacy_anna_completion(flags: &mut BTreeSet<u16>, completed: bool) {
+    if completed {
+        flags.insert(1008);
+    }
+}
 
 #[derive(Debug)]
 pub struct AfterGalleryMetadata {
@@ -301,6 +310,20 @@ pub fn after_gallery_launch_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_anna_completion_only_merges_verified_unlock() {
+        let mut flags = BTreeSet::from([1009, 1012, 1500]);
+        let original = flags.clone();
+        merge_legacy_anna_completion(&mut flags, false);
+        assert_eq!(flags, original);
+        merge_legacy_anna_completion(&mut flags, true);
+        assert_eq!(flags, BTreeSet::from([1008, 1009, 1012, 1500]));
+        merge_legacy_anna_completion(&mut flags, false);
+        assert!(flags.contains(&1008));
+        merge_legacy_anna_completion(&mut flags, true);
+        assert_eq!(flags, BTreeSet::from([1008, 1009, 1012, 1500]));
+    }
 
     #[test]
     #[ignore = "requires original licensed Script.arc, Rio.arc and Rio1.arc"]

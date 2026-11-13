@@ -60,7 +60,7 @@ internal class OriginalGalleryView(
         }
     }
 
-    fun refresh(frame: IntArray, buttons: IntArray, info: String, layers: IntArray, fadeMs: Long?) {
+    fun refresh(frame: IntArray, buttons: IntArray, info: String, layers: IntArray, masks: IntArray, fadeMs: Long?) {
         tabTick?.let(::removeCallbacks)
         tabTick = null
         outgoing.removeAllViews()
@@ -101,6 +101,7 @@ internal class OriginalGalleryView(
         }
         buttonData = buttons
         controls.setArtwork(buttons)
+        controls.setHitMasks(masks)
         controls.fadingActions = contentActions
         content.alpha = 1f; logo.alpha = 1f; controls.contentAlpha = 1f
         listOf(base, content, logo, controls).forEach { it.invalidate() }
