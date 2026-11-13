@@ -282,3 +282,55 @@ parallel 根游标保存/恢复及 VM clone 直接携带同一记录类型，不
 保留下条输入属性，以及 parallel 根游标恢复和独立 clone 的元数据。
 
 round96 同步补齐取消路径的登记元数据：已验证的0x58名称删除同时移除匹配的已封批等待、批内等待及输入资格，仍保留已应用图层属性；parallel子任务取消清除子等待与输入登记，保留仍运行的scene轨道和已排队完成事件。后者回归验证取消后新正文点击不会误选旧轨道，后续轨道正常前进并自然完成。
+
+## round97：无正文动画输入、重播与多段快进
+
+本节扩展 round96 的单段输入范围。固定原 EXE SHA256 仍为
+`f3826cfc878aec4fee75b624fd8b04245e5bd26b915f6ca78836dfa8ae9c59b1`。
+本机 `D:/codex/analysis/round97-animation-input-oracle.py/json/log` 继承 round96
+harness，实际执行原 `490750/423C30/425080/45F3B0/47283D/423EE0/424050`；
+普通构造 layer/context=-1、空 type0 输入、不执行 OS 窗口，资源/字符串/分配器/
+数学导入和 `43F910` 排队记录边界同 round96。每次输入前后的全部注册、
+input_accept、位置、队列及调用轨迹保存在 JSON，未把原程序或资源放入仓库。
+
+每组 47 原参数为 NUL 直接名称 old/move、group1、curve0、indirect_mask0、
+四个 LE f32 `[100*(段序号+1),20,0,0]`，duration1000ms、i16 repeat0 或 -1、
+delay0 或500ms。48 原参数为相同直接名称、i16 repeat_override0/2/-1、
+u8 mode2、u8 flag0、空 callback。所有分支的输入都是空名称 type0/context=-1。
+开始后 delta16+184ms 再点击；后续 delta 及快照标签逐项记录。新增组合包括
+有限2次重播、无限整轮重播、三段、三段加2次重播、单段 repeat=-1、
+已进入第二段及延迟中的三段。没有测原非空 callback、非零 flag、镜头或特殊对象。
+
+原结果：普通单段 repeat_override2 在点击后下一帧先从 `[20,4]` 到 `[100,20]`，
+再下一帧正常增量到 `[101.6,20.32]`；最终三轮到 `[300,60]` 才生成一次 type5。
+repeat_override=-1 相同行为但后轮持续，没有 type5。三段点击后依次每次更新
+到 `[100,20]`、`[300,40]`、`[600,60]`，不在点击线程同步落终点，且每帧只完成一段。
+三段加有限2次重播仅快进当前整轮，后两轮恢复原时钟，最终 `[1800,180]` 生成一次 type5。
+第二段中点击的起点 `[140,24]`，随后两帧到 `[300,40]`、`[600,60]`；
+500ms延迟中点击起点为零，仍连续三帧完成三段。单段 repeat=-1 则在点击后
+下一帧到 `[100,20]` 并发一次 type5，停止单段循环。
+
+各组首次选中后同名注册重入 input_accept=0，第二次输入不再调用 finish，
+不改变剩余正常重播，也不产生第二个空 type0。Rust 因此把 finish_requested
+保留至当前排队段全部完成，每帧应用当前段剩余增量；整轮重新开始时清除该标志。
+单段无限循环先处理 finish，再运行通常循环时钟，以当前累计增量计算余量。
+48 的整轮 -1 与单段 repeat=-1 新增允许已实测 mode2；无限 mode3 仍明确拒绝。
+多条可输入动画同次手势、镜头/context!=-1等原有未确认组合继续在产生输入效果前报错。
+
+无正文宿主使用 `pending_animation_input() -> Option<u64>` 获取真实登记号，
+再用 `interrupt_animation_waits(scene, id)` 投递点击；不创建 TextWait 或正文 token。
+登记号过期返回 false，选中返回 true，此后 input_accept0 对应 None。
+返回 true 后等待仍存在，后续正常帧更新及 type5 消费才可能释放；无限整轮重播
+会一直等待，后续点击不能越过已经失去输入资格的注册。存在真实正文或 parallel
+上下文时该入口明确拒绝，正文继续走已有注册顺序级联入口。
+VM/scene clone 回归分别覆盖点击前、点击后下一帧前、过期点击和新登记隔离，
+并验证等待不随输入同步消失。该证据只表示内存复制；落盘重放及宿主结果另记。
+
+round97 的纯动画点击入口进一步限定交叉上下文：先比较实际登记 token，过期输入
+返回 false，保留所有状态；匹配 token 才检查真实正文、parallel、可输入 timer/PNA、
+窗口、capture、active/等待中的 transition、active/等待中的 shake。未验证交叉组合
+返回 `UnsupportedInputContext { pc, context }`，不改轨道、等待、登记号或其他状态。
+`pending_animation_input` 不因 timer/PNA/window/capture/transition/shake 而隐藏登记号，
+因此宿主点击时会得到明确上下文诊断。已自然完成且无等待的 shake 不在拒绝条件中。
+回归使用原52布局创建 mode2 PNA 等待，并逐项验证其他交叉上下文、过期 token 优先、
+拒绝前后位置/输入资格及等待不变；PNA 和位置轨道与独立 clone 的后续推进一致。

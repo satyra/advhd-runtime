@@ -45,6 +45,7 @@ class MainActivity : Activity() {
     private external fun nativePoll(): String
     private external fun nativeTakeFrame(): IntArray
     private external fun nativeAdvance(id: Long)
+    private external fun nativeAdvanceAnimation(id: Long)
     private external fun nativeStop()
     private external fun nativeMovieResult(pixels: IntArray?, error: String?)
     private external fun nativeSystemSound(root: String, cue: String): String
@@ -104,6 +105,10 @@ class MainActivity : Activity() {
     private lateinit var loadButton: Button
     private lateinit var hostMenuButton: Button
     private var waitId: Long? = null
+    private var animationWait = false
+    private var animationWaitLegacy = false
+    private var sessionRequiresJournal = false
+    private val checkpointRequiresJournal: Boolean get() = callbackRequiresJournal || animationWait || sessionRequiresJournal
     private var currentPc: Int? = null
     private var currentScript = "CO_01"
     private var restoreScript = "CO_01"
@@ -129,7 +134,7 @@ class MainActivity : Activity() {
     private fun invalidateJournalBoundary() {
         checkpointJournal = ""
         checkpointImage = null
-        callbackCheckpointBlocked = callbackRequiresJournal
+        callbackCheckpointBlocked = checkpointRequiresJournal
     }
     private var gesturesDisabled = false
     private var restorePc: Int? = null
@@ -181,7 +186,7 @@ class MainActivity : Activity() {
     private fun mayAdvanceAutomatically(): Boolean =
         playback != Playback.Manual && foreground && !settingsOpen &&
             (hasWindowFocus() || !activityResumed && playInBackground()) && textReveal == null &&
-            waitId != null && subtitle.visibility == android.view.View.VISIBLE &&
+            waitId != null && !animationWait && subtitle.visibility == android.view.View.VISIBLE &&
             (playback != Playback.ReadOnly || displayedWasSeen)
 
     private fun scheduleAutomaticAdvance() {
@@ -874,18 +879,18 @@ class MainActivity : Activity() {
     private fun saveCheckpoint(slot: Int) {
         if (restoringJournal || dataActionsDisabled || parallelTextDisplayed || callbackCheckpointBlocked) return
         val pc = currentPc ?: return
-        val name = speaker.text.toString()
-        val text = (if (textReveal != null) revealingText else subtitle.text).toString()
+        val name = if (animationWait) "" else speaker.text.toString()
+        val text = if (animationWait) "动画等待 · $currentScript PC$pc" else (if (textReveal != null) revealingText else subtitle.text).toString()
         val preview = if (name.isEmpty()) text else "$name　$text"
         writeCheckpoint(slot, pc, currentScript, preview, automatic = false)
     }
 
     private fun writeCheckpoint(slot: Int, pc: Int, script: String, preview: String, automatic: Boolean, marker: Int = 0) {
-        if (restoringJournal || callbackCheckpointBlocked || (callbackRequiresJournal && (marker != 0 || waitId == null || pc != currentPc || script != currentScript))) {
+        if (restoringJournal || callbackCheckpointBlocked || (checkpointRequiresJournal && (marker != 0 || waitId == null || pc != currentPc || script != currentScript))) {
             android.util.Log.d("AdvHDSave", "Checkpoint unavailable while callback replay is unsupported: slot=$slot script=$script pc=$pc")
             return
         }
-        val frame = if (callbackRequiresJournal) checkNotNull(checkpointImage) else (background.drawable as BitmapDrawable).bitmap
+        val frame = if (checkpointRequiresJournal) checkNotNull(checkpointImage) else (background.drawable as BitmapDrawable).bitmap
         val thumbnail = Bitmap.createScaledBitmap(frame, 160, 90, true)
         val jpeg = ByteArrayOutputStream()
         if (!thumbnail.compress(Bitmap.CompressFormat.JPEG, 80, jpeg)) {
@@ -915,7 +920,7 @@ class MainActivity : Activity() {
             .putInt(checkpointKey(slot, "marker"), marker)
             .putString(checkpointKey(slot, "script"), script)
             .putString(checkpointKey(slot, "choices"), choiceHistory)
-            .putString(checkpointKey(slot, "journal"), if (callbackRequiresJournal) checkpointJournal else "")
+            .putString(checkpointKey(slot, "journal"), if (checkpointRequiresJournal) checkpointJournal else "")
             .putString(checkpointKey(slot, "sample"), sampleIdentity(pc, script))
             .putLong(checkpointKey(slot, "date"), System.currentTimeMillis())
             .putString(checkpointKey(slot, "preview"), preview)
@@ -1030,6 +1035,9 @@ class MainActivity : Activity() {
         releaseAudio()
         running = false
         waitId = null
+        animationWait = false
+        animationWaitLegacy = false
+        sessionRequiresJournal = false
         currentPc = null
         dialogueHidden = false
         dataActionsDisabled = false
@@ -1359,6 +1367,8 @@ class MainActivity : Activity() {
         }
         if (autosave) writeCheckpoint(201, pc, script, options.joinToString(" / ") { it[1] }, automatic = true)
         waitId = null
+        animationWait = false
+        animationWaitLegacy = false
         currentPc = null
         subtitle.isClickable = false
         saveButton.isEnabled = false
@@ -1473,6 +1483,8 @@ class MainActivity : Activity() {
                             status.text = "演出 · PC ${fields[1]}"
                         }
                         "T" -> {
+                            animationWait = false
+                            animationWaitLegacy = false
                             invalidateJournalBoundary()
                             val fields = event.split('\t', limit = 8)
                             val pc = fields[2].toInt()
@@ -1523,11 +1535,13 @@ class MainActivity : Activity() {
                         }
                         "L" -> {
                             callbackRequiresJournal = !event.substringAfter('\t').toBooleanStrict()
-                            callbackCheckpointBlocked = callbackRequiresJournal && checkpointJournal.isEmpty()
+                            callbackCheckpointBlocked = checkpointRequiresJournal && checkpointJournal.isEmpty()
                             saveButton.isEnabled = !dataActionsDisabled && waitId != null && !parallelTextDisplayed && !callbackCheckpointBlocked
                             messageMenu.invalidate()
                         }
                         "W" -> {
+                            animationWait = false
+                            animationWaitLegacy = false
                             invalidateJournalBoundary()
                             applyNativeFrame()
                             val fields = event.split('\t')
@@ -1541,15 +1555,51 @@ class MainActivity : Activity() {
                             messageMenu.invalidate()
                             scheduleAutomaticAdvance()
                         }
+                        "Z" -> {
+                            val fields = event.split('\t')
+                            animationWait = true
+                            animationWaitLegacy = !fields[4].toBooleanStrict()
+                            invalidateJournalBoundary()
+                            finishTextReveal()
+                            clearCrossfade()
+                            applyNativeFrame()
+                            waitId = fields[1].toLong()
+                            currentPc = fields[2].toInt()
+                            currentScript = fields[3]
+                            parallelTextDisplayed = false
+                            subtitle.text = ""
+                            subtitle.visibility = android.view.View.INVISIBLE
+                            subtitle.isClickable = false
+                            speaker.visibility = android.view.View.GONE
+                            showMessageBackground(false)
+                            handler.removeCallbacks(automaticAdvance)
+                            saveButton.isEnabled = false
+                            status.text = "动画等待 · PC $currentPc · 点击画面继续" +
+                                if (animationWaitLegacy) "（旧版存档路径，此处不可存档）" else ""
+                            messageMenu.invalidate()
+                        }
+                        "Z-" -> {
+                            val id = event.substringAfter('\t').toLong()
+                            if (animationWait && waitId == id) {
+                                animationWait = false
+                                animationWaitLegacy = false
+                                waitId = null
+                                invalidateJournalBoundary()
+                                saveButton.isEnabled = false
+                                messageMenu.invalidate()
+                                status.text = "正在继续演出…"
+                            }
+                        }
                         "Y" -> {
                             status.text = "正在校验游戏资源… ${event.substringAfter('\t')}%"
                         }
                         "S" -> {
-                            val fields = event.split('\t', limit = 3)
-                            checkpointJournal = fields[2]
-                            checkpointImage = if (callbackRequiresJournal && checkpointJournal.isNotEmpty())
+                            val fields = event.split('\t', limit = 4)
+                            sessionRequiresJournal = fields[2].toBooleanStrict()
+                            checkpointJournal = fields[3]
+                            checkpointImage = if (checkpointRequiresJournal && checkpointJournal.isNotEmpty())
                                 (background.drawable as BitmapDrawable).bitmap.copy(Bitmap.Config.ARGB_8888, false) else null
-                            callbackCheckpointBlocked = callbackRequiresJournal && checkpointJournal.isEmpty()
+                            callbackCheckpointBlocked = checkpointRequiresJournal && checkpointJournal.isEmpty()
                             saveButton.isEnabled = waitId != null && !dataActionsDisabled && !parallelTextDisplayed && !callbackCheckpointBlocked
                             messageMenu.invalidate()
                         }
@@ -1745,12 +1795,16 @@ class MainActivity : Activity() {
             contentDescription = "游戏字幕，完整显示后点击继续"
             setOnClickListener {
                 if (settingsOpen || restoringJournal) return@setOnClickListener
-                if (finishTextReveal()) {
+                if (!animationWait && finishTextReveal()) {
                     scheduleAutomaticAdvance()
                     return@setOnClickListener
                 }
                 val id = waitId ?: return@setOnClickListener
-                android.util.Log.d("AdvHDInput", "subtitle advance id=$id pc=$currentPc script=$currentScript playback=$playback callback_checkpoint_blocked=$callbackCheckpointBlocked")
+                android.util.Log.d("AdvHDInput", "${if (animationWait) "animation" else "subtitle"} advance id=$id pc=$currentPc script=$currentScript playback=$playback callback_checkpoint_blocked=$callbackCheckpointBlocked")
+                val advancingAnimation = animationWait
+                val legacyAnimation = animationWaitLegacy
+                animationWait = false
+                animationWaitLegacy = false
                 invalidateJournalBoundary()
                 waitId = null
                 lastVoiceEvent = null
@@ -1759,8 +1813,9 @@ class MainActivity : Activity() {
                 isClickable = false
                 saveButton.isEnabled = false
                 try {
-                    nativeAdvance(id)
-                    status.text = "正在执行下一句…"
+                    if (advancingAnimation) nativeAdvanceAnimation(id) else nativeAdvance(id)
+                    status.text = if (legacyAnimation) "旧版存档的动画输入后暂不可存档，请从新开局建立新版存档" else "正在执行下一句…"
+                    if (legacyAnimation) android.widget.Toast.makeText(this@MainActivity, "旧版存档的动画输入后暂不可存档，请从新开局建立新版存档", android.widget.Toast.LENGTH_LONG).show()
                 } catch (e: Exception) {
                     status.text = "输入失败：${e.message}"
                     running = false
@@ -1790,6 +1845,7 @@ class MainActivity : Activity() {
         background = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             contentDescription = "Rust 虚拟机当前场景"
+            setOnClickListener { if (animationWait) subtitle.performClick() else scene.performClick() }
         }
         scene.addView(background, FrameLayout.LayoutParams(-1, -1))
         transitionOverlay = ImageView(this).apply {

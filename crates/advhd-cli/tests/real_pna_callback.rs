@@ -967,6 +967,7 @@ fn pna_callback_early_input_interrupts_old_animation_and_consumes_callback_text(
         fixture_variant(false, FixtureKind::AnimationBeforeTextEarly);
     assert_eq!(callback_pc, 24);
     let stage = Cell::new(0);
+    let pure_input_visible = Cell::new(false);
     let ticks = Cell::new(0usize);
     let inputs = Cell::new(0usize);
     let moving_frame = RefCell::new(None::<Frame>);
@@ -982,6 +983,10 @@ fn pna_callback_early_input_interrupts_old_animation_and_consumes_callback_text(
             let script = String::from_utf16(&text.script).unwrap();
             match stage.get() {
                 0 => {
+                    assert!(
+                        !pure_input_visible.get(),
+                        "animation end must precede the new text snapshot"
+                    );
                     assert_eq!((script.as_str(), wait.next_pc), ("CALLBACK_TEST", 24));
                     assert_eq!((ticks.get(), inputs.get()), (125, 0));
                     assert_eq!(String::from_utf16(&text.markup.text).unwrap(), "Callback");
@@ -1005,6 +1010,8 @@ fn pna_callback_early_input_interrupts_old_animation_and_consumes_callback_text(
         |_| {},
         |event| {
             match event {
+                SceneUpdate::AnimationWait { .. } => pure_input_visible.set(true),
+                SceneUpdate::AnimationWaitEnd { .. } => pure_input_visible.set(false),
                 SceneUpdate::Tick(_) | SceneUpdate::EffectTick(_) => {
                     ticks.set(ticks.get() + 1);
                     assert!(ticks.get() <= 151, "interrupted old animation did not finish on its next tick");

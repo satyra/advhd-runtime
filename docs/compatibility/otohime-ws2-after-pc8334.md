@@ -850,3 +850,70 @@ Android声像测试改为在UI线程同步读取，并按上述真实动态范�
 `round96-final-cleanup.json`确认player_settings与opening_checkpoint_v1逐字节恢复，SHA256分别为`ff56725254bc349db01f1c659a0a155253308e0d63f278fcda9a0f9d94797a8f`和`dc3d4a375ac9eb2ae7a7e41688bc3b0cb0d90d60154c2093e5185321c2de436b`；movie-checkpoints目录开始与结束均不存在，私有测试夹具、本轮设备临时文件和测试包已移除。保留450f323e主APK、1280×720/density240；仅操作已核对的AdvHD专用实例，未操作Neko。原版资源、构造ARC、截图、原码实验和设备日志均只留本机。
 
 后续优先缺口：纯动画等待时的无正文输入入口，有限重播/多段/多条动画被输入选中后的完整级联，timer/type2输入清理，以及callback与window/transition/capture/parallel等组合。现有存读档已验证发布T/W边界及实际round95旧J1，不等于任意点击瞬间、音频游标或原版商业存档的恢复。回想继续跳过。
+
+## round97（2026-11-13）：纯动画输入、重播与多段收尾
+
+基线`89aafc4`。原处理器先确认普通图层无正文点击、有限/无限整轮重播、三段、第二段中及延迟中点击、单段无限循环；原参数、每帧增量及input_accept变化见[动画规格](../WS2_ANIMATION_PARAMETERS.md#round97无正文动画输入重播与多段快进)。一次点击逐帧收尾当前整轮的剩余段，之后整轮重播自然继续；不是同步落到最终终点，也不是每轮重新允许点击。未知多条可输入动画及跨族等待组合保留明确诊断。
+
+共享VM提供真实动画登记token的查询与输入，不制造TextWait；过期token不生效，正文与动画的Android输入消息分族。Probe发布AnimationWait/End及PollAnimationWait；原有pacing开启的场景保持Motion/EffectTick，原来pacing关闭的初期动画新增AnimationMotion/AnimationTick，以便显示运动并给用户实际点击时间。原tight动画等待同时推进mode0 PNA，否则刚启动的PNA可能一直没有可见帧。纯动画等待不再受旧1000帧预算截断，宿主仍可取消；回调公共等待有待完成动画时也允许超过此预算。没有修改普通脚本指令预算。
+
+J2新增B动画发布边界、动画poll与ap点击决策，保存发布画面的冻结快照；第一次动画输入之后的普通T存档也必须保留J2，不能退化成只记PC的旧档。S记录由Rust明确携带是否必须使用完整日志的布尔值：当前B边界或历史中已实际接受动画输入时为true，包含重放该输入后恢复到T；Android不按J2版本自行推断。自然B结束立即清除此要求（既有callback要求另算），保留后续普通PC及自动marker存档。J1恢复在observe/skip之前明确排除五类新增动画观测，原Motion/EffectTick和旧T/W顺序不变，不接受任意未知身份。J1恢复后自然流程继续J1；新增纯动画入口会明确提示此处不可存档，若实际提前点击，则本会话禁用持久存档并提示重新开局建立J2，避免伪造旧轨迹的升级。此限制不是自动迁移。
+
+本机真实资源构造三组均复用原ANA039A.PNA及frame3，不分发原资源。CO_01改写跳转窗口调用原ANA039A初始化，其中附加独立st03/STILL可见帧及PURE位置动画；root48完成解码后的等待边界为CO_01 PC1301，后续返回原正文PC2278，再点击到2323。single为+40/8秒、repeat_override0；replay为+20/+30/-10三段各2秒、repeat_override1；infinite为同三段、repeat_override=-1。所有47为group1、curve0、直接参数、repeat0/delay0，48为mode2、flag0、空callback。
+
+CPU真实资源3项通过：第60次poll输入时，single在第60次帧更新完成（无输入500）；三段重播当前轮在60/61/62逐帧收尾，第二轮375tick自然运行，总437tick（无输入750）。两者最终完整ARGB与相同资源自然播放完成逐像素相同。无限整轮重播在一次输入后不重武装、不到正文，越过旧1000tick边界后由宿主在1100tick主动取消。证据`round97-real-animation-input-final.log`。这些是原资源上的构造控制流，不冒称原商业剧情自然包含该组合；设备及持久恢复结果另列。
+
+### round97 CPU与构建基线
+
+初始候选工作区409通过、0失败、84项依赖外部样本的测试默认忽略，另行执行纯动画真实资源3项、既有callback11项、真实声像2项全部通过。fmt与工作区all-target Clippy通过。证据`round97-workspace-final.log`、`round97-workspace-counts.json`、`round97-real-animation-input-final.log`、`round97-real-callback-final.log`、`round97-real-pan-final.log`和`round97-clippy.log`。含影片Android ARM64构建成功，正式候选主APK SHA256为`b9d649c7a3e8aae65c2ab021a8f5de53e5412e65ba290e556b9a82b5c4e6aace`；当时主包已冻结，随后补查修复形成新候选，设备验收按实际包分别记录。新增资源只在本机`D:/codex/analysis/round97-pure-*`，未加入仓库。
+
+
+### round97 自动存档策略补查
+
+b9d649c7候选包完成有限纯动画六项验收后，静态核查发现Android曾仅凭S携带J2就永久要求完整日志，可能扩大原有marker禁用范围。该候选结果独立归档，不作为最终包验收。修正为Rust显式policy：仅当前B快照或已接受ap=true的输入历史要求动画日志；自然End立即发S空/false，提前输入End保持true。旧callback的L约束独立保留，不能由版本号改变。还补齐quiet恢复期间Z/Z-过滤，避免中间动画边界泄露到UI。native单测覆盖无B的J2、自然B后T/冷恢复false、提前输入后T/冷恢复true。
+
+新增真实资源marker夹具：B1301自然结束→原T2278→原零参数0x19→marker pc2279/ordinal1→构造T2307→原2323。原2278处为0x15，改写其45字节窗口并保持下一原文本边界，不凭空假设原指令。CPU正向通过，证据`round97-pure-marker-cpu.log`；设备需要同时证明T2278手存仍可为空journal的普通档、自动201保留marker1/pc2279、外部force-stop冷读且不重复写档。实际提前点击后的会话仍不能把未验证自动marker存成伪legacy档；本轮不新增未验证的日志marker终点。
+
+修正policy后的阶段CPU基线：工作区411通过、0失败、85项外部测试默认忽略；纯动画/marker真实4项、callback11项、声像2项分别通过（后两套核心源未变，复用本轮前述实跑结果）。fmt与Clippy通过，native新增2项policy回归后为18项。当时含影片候选主APK SHA256为`d38fbc21ac47b66b2924d7a26a02c6c69be2d09850cd0544438fc32cb5c16876`；证据`round97-workspace-complete.log`、`round97-real-animation-complete.log`、`round97-clippy-final.log`、`round97-android-build-final.log`及`round97-final-apk.json`。
+
+### round97 回调正文交接修复
+
+随后补查“纯动画B等待中PNA callback提交新正文”的UI事件顺序。原先End在下一次调度才发送，会把新T刚发布的S快照清空。新增真实资源断言先复现`animation end must precede the new text snapshot`，再把纯输入End移到实际TextDispatched之后、T/S发布之前，红绿验证通过。只对实际新正文生效，不把清历史或归档文字误当新正文。证据`round97-callback-boundary-red.log`、`round97-callback-boundary-green.log`；最终包需要重跑旧动画/回调冷恢复，不能仅凭纯动画测试覆盖此交接。
+
+此修复后的中间候选主APK SHA256为`994ef44c835927232d364b43343909fc16acf5886a0f024ca8a1334c095e8d72`，test SHA256为`fc81dc1d62a4d11304ccc40c4824e994d1ec9b0566d95e52ca0dc5c479ca9396`。d38有限纯动画分支结果按其实际包版本保留；这次仅改变B→callback新T的交接，后续最终包另验证该修复路径与纯动画冷读smoke，不把旧包日志改标成新包。
+
+### round97 重播冷恢复时序排查与复验
+
+d38的replay cold一次到正文仅5144ms，低于5500ms下限，按失败保留，未放宽阈值。prepare日志中ap接受后为378个16ms tick（6048ms），符合三段逐帧收尾后完整下一轮；cold的UI/恢复音频存在明显前置长阻塞，后续墙钟偏短不能用点击进入第二段解释。随后核对并隔离输入前FramePacing credit；修复后的三对设备复验见下文。失败与候选结果见本机round97纯动画日志及candidate目录。
+
+最终ARM构建曾因Rust链接内存分配失败中断；原记录保留为`round97-arm-lua-oom-original.jsonl`，同源码顺序-j1重建四组成功。该环境恢复不代表设备测试已执行，ARM实际结果另列。
+
+针对上述时序差异，接受动画输入时新增`FramePacing::reset_for_input`清除输入前credit，并仅记录一次`previous_credit_us`诊断；普通文字输入和J2事件身份不变。新增测试注入1400ms旧积压，验证后续375tick/6秒自然轮不会被抵扣。native19项通过，设备原5500ms下限保持不变，仍需多次冷恢复确认。该修复候选APK为`049b1afdf0c724e85c6083b2d53c7d56b383a282182fa91f2324c5771475b5b3`，不能把单测或先前候选结果当成其设备验收。
+
+clock修复候选的最终CPU复查为412通过、85忽略，fmt与工作区Clippy通过，native ARM更新为19项测试产物。AdvHD专用模拟器在复验前曾停止，guard先拒绝操作；仅重启index10并核对emulator-5574/005e2fff及原prefs后安装049，环境变化记录在`round97-environment-restart.json`，不计作产品失败或通过。随后完成下述设备三轮计时复验。
+
+049上的重播准备/外部force-stop冷恢复三对全部通过，仍使用5500ms下限：prepare6338/6340/6340ms，cold6306/6409/6321ms，最终全图hash均140464674，active/after双槽J2、完整冻结图及JPEG核对通过。现场接受输入前旧credit为0–22672µs，after89静默重放时为311977–349402µs。证据`round97-clock-summary.json`及三对日志。未在新包复现旧候选的大积压，结论限定为针对性修复、原阈值多轮回归通过；不能宣称所有调度长尾已消除。
+
+049无限重播的prepare及外部force-stop cold均通过：单次点击后无正文、无重新开放的动画输入，超过17.5秒仍有真实图像变化，然后宿主明确取消。初次仅比较两个160ms间隔帧得到相同hash而失败，保留在`round97-infinite-initial-failed`；同包改用完整2秒21点窗口，仍要求多种真实画面，prepare观测11种hash、cold观测12种hash。生产未为该测试改动，新test为`262e1c7cea92ba42bac28a6de321065f31f46d06f7729ddfbc055665209232aa`，fc81阶段结果分别保留。证据`round97-infinite-qa.log`及设备日志。首次相同两帧不能据此认定引擎冻结，持续Motion日志也没有被当作像素运动的替代证明。
+
+自然marker设备首轮在末尾页号断言失败：测试把跳转恢复指令PC2323误作下一已发布TextWait。CPU随后延长到第三页，精确通过`[2278,2307,3301]`、marker`[(2279,1)]`：2323是恢复执行位置，下一实际正文等待为3301。修正只涉及验收预期与增强CPU断言，未改变生产或夹具；保留首轮失败，不称为修复吞页。证据`round97-marker-next-text.log`。前文“接回原2323”均指指令位置，不是下一正文等待。
+
+### round97 自然结束后的普通存档验证
+
+最终生产候选049、test `e5dd4820bb2fc5cac0d428940e6917f2d9d1fb3e04e43f1dd29cf47117a08800`上，natural-marker prepare/cold均完整通过：B自然结束后T2278手动slot88与真实0x19自动slot201均保留空journal；自动marker为PC2279/ordinal1，外部force-stop后恢复不重复改写记录，T2307继续至实际发布T3301。首次继续触发4.41GB资源指纹校验，旧测试10秒等待不足，按已有资源校验边界改为120秒后通过；未修改生产、未放宽动画重播5500ms下限。原失败与b98测试包保留于`round97-marker-cold-fingerprint-timeout`。不同test SHA的阶段结果分别保存，不能将早期测试包结果重标。
+
+最终049＋e5dd的已完成回归包括新/旧marker四项、旧动画/正文提前点击四项、round95原始J1两项直接冷读。旧档使用原XML/J1/ARC/hash，不先重存或伪造升级；冻结完整画面、JPEG及精确点击顺序通过。设备实际主/test SHA另核对于`round97-installed-final-sha.json`。普通callback、其它等待和性能结果在最终汇总列出。
+
+049＋e5dd随后通过普通callback T/W与AUTOREMOVE四项prepare/cold、PNA两组、timer及正文＋timer两组；冻结画面/缩略图、点击次数、返回原剧情与未支持marker拒存保持一致。原声像ON/OFF实际播放、图层绑定与重播及构造P命令矩阵通过；CPU软件全图与硬件瓦片图像回归通过。声像验证不等于独立BGM持久播放游标验证，本轮不新增该声明。鼠标/旋转沿用round96，完整OP播放沿用round94；本轮CPU callback11项仍包含影片后恢复测试。
+
+最终049＋e5dd的single smoke prepare/cold通过，提前点击后187/218ms到T2278，最终完整画面hash558560017；active B/after T双槽J2、实际输入历史、JPEG及随后正文点击通过。ARM64四组在专用设备实际执行分别为Probe34、native19、Lua35、VM75，均0失败/0忽略（Probe与Lua覆盖重叠，不合计宣称独立测试数）。native ELF SHA256为`9521eeee902ef7aa260274105070e717fde6b273ef3a8ae876a73472b64d3c9e`。证据`round97-final-smoke-qa.log`、`round97-arm-tests.log`。
+
+### round97 最终验收与剩余边界
+
+最终主APK `049b1afdf0c724e85c6083b2d53c7d56b383a282182fa91f2324c5771475b5b3`，最终test `e5dd4820bb2fc5cac0d428940e6917f2d9d1fb3e04e43f1dd29cf47117a08800`；重播三对计时使用同主包＋fc81测试包，无限重播两项使用同主包＋262e，其余最终回归用e5dd，不能混写成同一test阶段。工作区最终412通过/0失败/85默认忽略，fmt、all-target Clippy通过，真实资源纯动画/marker4项、callback11项、声像2项另行通过；marker末页精确断言后单独补跑通过。没有将忽略项当作已测。
+
+三对独立8秒prepare/cold共48秒，CO_01 PC113045动态图标等待、设置暂停/恢复、后台OFF冻结/ON继续、slot90外部force-stop冷读及单击PC113302全部通过。提交速率59.737–60.038fps，六窗提交间隔P95为19–20ms、最大25–30ms；总计6个大于25ms间隔、0个大于35ms间隔。CPU合成中位4.716–5.275ms，宿主apply中位4.954–5.811ms；逻辑/墙钟比0.9644–0.9731。没有周期dumpsys或全图hash干扰采样，未因无长尾而额外启动atrace。提交时间不是SurfaceFlinger实际呈现时间；单一模拟器三对窗口不能证明真机稳定60fps或所有卡顿已消失。证据`round97-free-pacing-summary.json`、`round97-free-pacing.log`，完整链`round97-continue-all.log`均exit0。
+
+`round97-final-cleanup.json`确认原player_settings与opening_checkpoint_v1逐字节恢复，SHA256分别为`ff56725254bc349db01f1c659a0a155253308e0d63f278fcda9a0f9d94797a8f`、`dc3d4a375ac9eb2ae7a7e41688bc3b0cb0d90d60154c2093e5185321c2de436b`；movie-checkpoints目录仍不存在，私有夹具、round97设备临时文件、测试包均移除。保留049正式主包和原1280×720/density240，仅操作核对名称与序列号的AdvHD专用实例index10/emulator-5574/005e2fff，未操作Neko。原版程序、资源、构造ARC、APK和实验日志只留本机。
+
+本轮完成已验证普通图层的纯动画输入、有限/无限整轮重播、多段逐帧中断、对应B/T发布边界持久恢复。仍不支持多条可选择动画同时被一个输入选中、camera/特殊context、未验证的window/parallel/transition/capture等混合输入组合；无限mode3未开放。已接受动画输入后的自动marker日志终点未实现，明确拒存；旧J1接受新纯动画输入后禁用本会话新档，不伪造迁移。存档还原发布边界，不保存任意点击瞬间动画相位或音频游标，也不是商业原版存档兼容。回想继续跳过。

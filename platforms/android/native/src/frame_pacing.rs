@@ -22,6 +22,12 @@ impl FramePacing {
         final_frame || self.credit.get().is_zero()
     }
 
+    /// An accepted input changes the animation phase. Work from the interrupted
+    /// phase must not pay the wall time of a subsequent natural replay.
+    pub fn reset_for_input(&self) -> Duration {
+        self.credit.replace(Duration::ZERO)
+    }
+
     pub fn reset(&self) {
         self.credit.set(Duration::ZERO);
     }
@@ -51,6 +57,28 @@ mod tests {
             assert!(wall - simulated <= Duration::from_millis(41));
         }
         assert!(presented < 600 && presented > 150);
+    }
+
+    #[test]
+    fn animation_input_discards_backlog_before_a_full_natural_replay() {
+        let pacing = FramePacing::default();
+        let tick = Duration::from_millis(16);
+        // Cold UI initialization/audio restoration can leave work credit from
+        // the interrupted round while its first frames wait in the host queue.
+        pacing.account_work(Duration::from_millis(1400));
+        assert_eq!(pacing.reset_for_input(), Duration::from_millis(1400));
+        let mut replay_wall = Duration::ZERO;
+        for frame in 0..375 {
+            replay_wall += pacing.tick_delay(tick);
+            if frame % 4 == 3 {
+                let render = Duration::from_millis(4);
+                replay_wall += render;
+                pacing.account_work(render);
+            }
+        }
+        assert!(replay_wall >= Duration::from_secs(6));
+        assert!(replay_wall <= Duration::from_millis(6004));
+        assert_eq!(pacing.reset_for_input(), Duration::ZERO);
     }
 
     #[test]

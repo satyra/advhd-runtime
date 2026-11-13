@@ -19,6 +19,7 @@ use std::{
 
 enum Input {
     Advance(u64),
+    AnimationAdvance(u64),
     Choice(usize, u16),
     Foreground(bool),
     Movie(Result<Option<advhd_probe::Frame>, String>),
@@ -102,6 +103,7 @@ fn start(
         let replaying = Cell::new(restore_to > 0 && !journal_restore.get());
         let replay_choices = RefCell::new(replay_choices);
         let deferred_advance = Cell::new(None);
+        let deferred_animation_advance = Cell::new(None);
         let parallel_text_id = Cell::new(None);
         let idle_text_id = Cell::new(None);
         let pacing = FramePacing::default();
@@ -123,6 +125,29 @@ fn start(
         let journal_steps = Cell::new(0u64);
         let fingerprinted = Cell::new(false);
         native_progress("worker entered");
+        let ensure_fingerprint = || {
+            if !fingerprinted.get() {
+                native_progress("fingerprint start at first callback registration");
+                let fingerprint_started = Instant::now();
+                let fingerprint = resource_fingerprint(Path::new(&root), |percent| {
+                    events.send((format!("Y\t{percent}"), None)).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "checkpoint resource fingerprint canceled: event receiver closed",
+                        )
+                    })
+                })
+                .expect("checkpoint resource fingerprint");
+                native_progress(&format!(
+                    "fingerprint end elapsed_ms={}",
+                    fingerprint_started.elapsed().as_millis()
+                ));
+                journal
+                    .borrow_mut()
+                    .observe(&format!("resources:{fingerprint}"));
+                fingerprinted.set(true);
+            }
+        };
         let mut captured = None;
         let mut masked_transition = None;
         let mut captured_transition = None;
@@ -234,7 +259,12 @@ fn start(
                                     .exchange(&format!("a:{}", wait.id), "true");
                                 return true;
                             }
-                            Ok(Input::Advance(_) | Input::Choice(..) | Input::Movie(_)) => continue,
+                            Ok(
+                                Input::Advance(_)
+                                | Input::AnimationAdvance(_)
+                                | Input::Choice(..)
+                                | Input::Movie(_),
+                            ) => continue,
                             Ok(Input::Foreground(value)) => foreground.set(value),
                             Ok(Input::Cancel) | Err(_) => return false,
                         }
@@ -264,6 +294,21 @@ fn start(
                     }
                 },
                 |update| {
+                    let animation_event = matches!(
+                        &update,
+                        advhd_probe::SceneUpdate::AnimationWait { .. }
+                            | advhd_probe::SceneUpdate::PollAnimationWait { .. }
+                            | advhd_probe::SceneUpdate::AnimationWaitEnd { .. }
+                            | advhd_probe::SceneUpdate::AnimationTick(_)
+                            | advhd_probe::SceneUpdate::AnimationMotion { .. }
+                    );
+                    if animation_event && journal.borrow().legacy() && journal_restore.get() {
+                        if let advhd_probe::SceneUpdate::PollAnimationWait { advance, .. } = update
+                        {
+                            *advance = false;
+                        }
+                        return true;
+                    }
                     journal_steps.set(journal_steps.get() + 1);
                     if journal_restore.get()
                         && (journal_steps.get() <= 8 || journal_steps.get().is_multiple_of(128))
@@ -274,7 +319,10 @@ fn start(
                             update_identity(&update)
                         ));
                     }
-                    journal.borrow_mut().observe(&update_identity(&update));
+                    let legacy_animation = animation_event && journal.borrow().legacy();
+                    if !legacy_animation {
+                        journal.borrow_mut().observe(&update_identity(&update));
+                    }
                     let legacy_skip = replaying.get()
                         && !matches!(
                             &update,
@@ -288,11 +336,15 @@ fn start(
                                 | advhd_probe::SceneUpdate::ClearTextHistory
                                 | advhd_probe::SceneUpdate::CheckpointAvailability(_)
                         );
-                    let skip: bool = journal
-                        .borrow_mut()
-                        .exchange("skip", &legacy_skip.to_string())
-                        .parse()
-                        .expect("invalid journal skip decision");
+                    let skip: bool = if legacy_animation {
+                        false
+                    } else {
+                        journal
+                            .borrow_mut()
+                            .exchange("skip", &legacy_skip.to_string())
+                            .parse()
+                            .expect("invalid journal skip decision")
+                    };
                     if skip {
                         if let advhd_probe::SceneUpdate::ClickVoice(value) = &update {
                             journal.borrow_mut().exchange("click", &value.to_string());
@@ -326,7 +378,8 @@ fn start(
                         {
                             true
                         }
-                        advhd_probe::SceneUpdate::Motion { pc, render } => {
+                        advhd_probe::SceneUpdate::Motion { pc, render }
+                        | advhd_probe::SceneUpdate::AnimationMotion { pc, render } => {
                             let started = Instant::now();
                             let frame = render();
                             send_motion(pc, frame, started, None)
@@ -436,25 +489,105 @@ fn start(
                             parallel_text_id.set(parallel.then_some(id));
                             true
                         }
-                        advhd_probe::SceneUpdate::CheckpointAvailability(allowed) => {
-                            if !allowed && !fingerprinted.get() {
-                                native_progress("fingerprint start at first callback registration");
-                                let fingerprint_started = Instant::now();
-                                let fingerprint =
-                                    resource_fingerprint(Path::new(&root), |percent| {
-                                        events.send((format!("Y\t{percent}"), None)).map_err(|_| std::io::Error::new(std::io::ErrorKind::Interrupted, "checkpoint resource fingerprint canceled: event receiver closed"))
-                                    })
-                                    .expect("checkpoint resource fingerprint");
-                                native_progress(&format!(
-                                    "fingerprint end elapsed_ms={}",
-                                    fingerprint_started.elapsed().as_millis()
-                                ));
+                        advhd_probe::SceneUpdate::AnimationWait {
+                            script,
+                            pc,
+                            id,
+                            render,
+                        } => {
+                            if !legacy_animation {
+                                ensure_fingerprint();
                                 journal
                                     .borrow_mut()
-                                    .observe(&format!("resources:{fingerprint}"));
-                                fingerprinted.set(true);
+                                    .observe_animation_boundary(script, pc, id);
                             }
-                            events.send((format!("L\t{allowed}"), None)).is_ok()
+                            let target = journal.borrow().at_target();
+                            if target {
+                                events.quiet.set(false);
+                            }
+                            let sent = events
+                                .send((
+                                    format!("Z\t{id}\t{pc}\t{script}\t{}", !legacy_animation),
+                                    Some(render()),
+                                ))
+                                .is_ok();
+                            if legacy_animation {
+                                let _ = events.send(("S\t-\tfalse\t".into(), None));
+                            } else if (!journal_restore.get() && !replaying.get()) || target {
+                                send_snapshot(&events, &journal.borrow(), "B");
+                            }
+                            if target {
+                                journal.borrow_mut().finish_restore();
+                                journal_restore.set(false);
+                                pacing.reset();
+                                let _ = events.send(("O".into(), None));
+                            }
+                            sent
+                        }
+                        advhd_probe::SceneUpdate::AnimationWaitEnd { id } => {
+                            deferred_animation_advance.set(None);
+                            let sent = events.send((format!("Z-\t{id}"), None)).is_ok();
+                            let _ =
+                                events.send((journal.borrow().unavailable_snapshot_event(), None));
+                            sent
+                        }
+                        advhd_probe::SceneUpdate::PollAnimationWait { id, advance } => {
+                            if replaying.get() {
+                                *advance = true;
+                            } else if !journal_restore.get() {
+                                loop {
+                                    match input.try_recv() {
+                                        Ok(Input::AnimationAdvance(value)) => {
+                                            deferred_animation_advance.set(Some(value))
+                                        }
+                                        Ok(Input::Foreground(value)) => {
+                                            foreground.set(value);
+                                            if !value {
+                                                pacing.reset();
+                                            }
+                                        }
+                                        Ok(
+                                            Input::Advance(_) | Input::Movie(_) | Input::Choice(..),
+                                        ) => {}
+                                        Ok(Input::Cancel) | Err(TryRecvError::Disconnected) => {
+                                            return false
+                                        }
+                                        Err(TryRecvError::Empty) => break,
+                                    }
+                                }
+                                *advance = foreground.get()
+                                    && deferred_animation_advance.get() == Some(id);
+                            }
+                            if legacy_animation {
+                                if *advance {
+                                    journal.borrow_mut().disable();
+                                    let _ = events.send(("L\tfalse".into(), None));
+                                    let _ = events.send(("S\t-\tfalse\t".into(), None));
+                                }
+                            } else {
+                                *advance =
+                                    journal.borrow_mut().exchange_animation_input(id, *advance);
+                            }
+                            if *advance {
+                                deferred_animation_advance.set(None);
+                                let previous_credit = pacing.reset_for_input();
+                                native_progress(&format!(
+                                    "animation input accepted id={id} previous_credit_us={} journal_restore={}",
+                                    previous_credit.as_micros(), journal_restore.get()
+                                ));
+                            }
+                            true
+                        }
+                        advhd_probe::SceneUpdate::CheckpointAvailability(allowed) => {
+                            if !allowed {
+                                ensure_fingerprint();
+                            }
+                            events
+                                .send((
+                                    format!("L\t{}", allowed && journal.borrow().available()),
+                                    None,
+                                ))
+                                .is_ok()
                         }
                         advhd_probe::SceneUpdate::TextWaitRemaining {
                             id,
@@ -518,7 +651,11 @@ fn start(
                                             pacing.reset();
                                         }
                                     }
-                                    Ok(Input::Movie(_) | Input::Choice(..)) => {}
+                                    Ok(
+                                        Input::AnimationAdvance(_)
+                                        | Input::Movie(_)
+                                        | Input::Choice(..),
+                                    ) => {}
                                     Ok(Input::Cancel) | Err(TryRecvError::Disconnected) => {
                                         return false
                                     }
@@ -645,8 +782,12 @@ fn start(
                                         return true;
                                     }
                                     Ok(Input::Foreground(value)) => foreground.set(value),
-                                    Ok(Input::Advance(_) | Input::Choice(..) | Input::Movie(_)) => {
-                                    }
+                                    Ok(
+                                        Input::Advance(_)
+                                        | Input::AnimationAdvance(_)
+                                        | Input::Choice(..)
+                                        | Input::Movie(_),
+                                    ) => {}
                                     Ok(Input::Cancel) | Err(_) => return false,
                                 }
                             }
@@ -722,24 +863,29 @@ fn start(
                             .send((format!("R\t{completed_anna}"), Some(frame)))
                             .is_ok(),
                         advhd_probe::SceneUpdate::Tick(delta)
-                        | advhd_probe::SceneUpdate::EffectTick(delta) => {
+                        | advhd_probe::SceneUpdate::EffectTick(delta)
+                        | advhd_probe::SceneUpdate::AnimationTick(delta) => {
                             if journal_restore.get() {
                                 return true;
                             }
                             // Rendering runs on this worker and already occupies part of
                             // the wall-clock budget. The VM still advances by the full tick.
-                            let interval =
-                                if matches!(update, advhd_probe::SceneUpdate::EffectTick(_)) {
-                                    Duration::from_secs_f64(
-                                        f64::from(delta) * current_effect_rate() / 1000.0,
-                                    )
-                                } else {
-                                    Duration::from_millis(u64::from(delta))
-                                };
+                            let interval = if matches!(
+                                update,
+                                advhd_probe::SceneUpdate::EffectTick(_)
+                                    | advhd_probe::SceneUpdate::AnimationTick(_)
+                            ) {
+                                Duration::from_secs_f64(
+                                    f64::from(delta) * current_effect_rate() / 1000.0,
+                                )
+                            } else {
+                                Duration::from_millis(u64::from(delta))
+                            };
                             wait_scene_tick(
                                 &input,
                                 &foreground,
                                 &deferred_advance,
+                                &deferred_animation_advance,
                                 &pacing,
                                 pacing.tick_delay(interval),
                             )
@@ -869,7 +1015,7 @@ impl QuietEvents {
         if self.quiet.get()
             && matches!(
                 event.0.split('\t').next().unwrap(),
-                "T" | "W" | "C" | "M" | "V" | "J" | "B" | "K" | "R" | "S" | "O"
+                "T" | "W" | "C" | "M" | "V" | "J" | "B" | "K" | "R" | "S" | "O" | "Z" | "Z-"
             )
         {
             return Ok(());
@@ -887,10 +1033,7 @@ impl QuietEvents {
     }
 }
 fn send_snapshot(events: &QuietEvents, journal: &Journal, kind: &str) {
-    let event = match journal.snapshot() {
-        Some(value) => format!("S\t{kind}\t{value}"),
-        None => "S\t-\t".into(),
-    };
+    let event = journal.snapshot_event(kind);
     let _ = events.send((event, None));
 }
 fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
@@ -899,6 +1042,7 @@ fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
         Capture { .. } => "capture".into(),
         Picture { pc, .. } => format!("picture:{pc}"),
         Motion { pc, .. } => format!("motion:{pc}"),
+        AnimationMotion { pc, .. } => format!("animation-motion:{pc}"),
         IdleMotion {
             pc, final_frame, ..
         } => format!("idle:{pc}:{final_frame}"),
@@ -919,6 +1063,9 @@ fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
         ParallelTextVisible { id, parallel } => format!("visible:{id}:{parallel}"),
         PollParallelText { id, .. } => format!("poll:{id}"),
         TextWaitRemaining { id, clear_page, .. } => format!("remaining:{id}:{clear_page}"),
+        AnimationWait { script, pc, id, .. } => format!("animation-wait:{script}:{pc}:{id}"),
+        PollAnimationWait { id, .. } => format!("animation-poll:{id}"),
+        AnimationWaitEnd { id } => format!("animation-end:{id}"),
         CheckpointAvailability(value) => format!("checkpoint:{value}"),
         AutoSave {
             script,
@@ -952,6 +1099,7 @@ fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
         TitleMenu { completed_anna, .. } => format!("title:{completed_anna}"),
         Tick(delta) => format!("tick:{delta}"),
         EffectTick(delta) => format!("effect:{delta}"),
+        AnimationTick(delta) => format!("animation-tick:{delta}"),
     }
 }
 
@@ -959,6 +1107,7 @@ fn wait_scene_tick(
     input: &Receiver<Input>,
     foreground: &Cell<bool>,
     deferred_advance: &Cell<Option<u64>>,
+    deferred_animation_advance: &Cell<Option<u64>>,
     pacing: &FramePacing,
     mut remaining: Duration,
 ) -> bool {
@@ -987,6 +1136,7 @@ fn wait_scene_tick(
                 }
             }
             Input::Advance(id) => deferred_advance.set(Some(id)),
+            Input::AnimationAdvance(id) => deferred_animation_advance.set(Some(id)),
             Input::Movie(_) | Input::Choice(..) => {}
         }
     }
@@ -1000,7 +1150,7 @@ fn wait_movie(
         match input.recv().ok()? {
             Input::Movie(result) => return Some(result),
             Input::Foreground(value) => foreground.set(value),
-            Input::Advance(_) | Input::Choice(..) => {}
+            Input::Advance(_) | Input::AnimationAdvance(_) | Input::Choice(..) => {}
             Input::Cancel => return None,
         }
     }
@@ -1473,6 +1623,26 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeAdvance(
             .ok_or("No session")?
             .input
             .send(Input::Advance(id))
+            .map_err(|e| e.to_string())
+    })();
+    if let Err(e) = result {
+        throw(&mut env, e);
+    }
+}
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeAdvanceAnimation(
+    mut env: JNIEnv,
+    _: JObject,
+    id: jlong,
+) {
+    let result = (|| -> Result<(), String> {
+        let id = u64::try_from(id).map_err(|e| e.to_string())?;
+        let current = session().lock().map_err(|e| e.to_string())?;
+        current
+            .as_ref()
+            .ok_or("No session")?
+            .input
+            .send(Input::AnimationAdvance(id))
             .map_err(|e| e.to_string())
     })();
     if let Err(e) = result {

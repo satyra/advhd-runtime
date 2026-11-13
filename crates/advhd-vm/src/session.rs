@@ -91,6 +91,12 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     pub fn control(&self) -> &NativeControlVm<'program, 'bytes> {
         &self.control
     }
+    /// The active program identity, for a host's resource/source map. This does
+    /// not change root-script origin semantics used by control transfers.
+    pub fn active_program(&self) -> &'program NativeProgram<'bytes> {
+        self.control.program
+    }
+
     /// Gesture and data-action flags updated by the game's DisableSC callback.
     pub fn shortcut_restrictions(&self) -> (bool, bool) {
         (

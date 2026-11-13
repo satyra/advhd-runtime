@@ -54,6 +54,10 @@ pub enum AnimationError<E> {
     UnsupportedParameters {
         pc: usize,
     },
+    UnsupportedInputContext {
+        pc: usize,
+        context: &'static str,
+    },
     UnsupportedInput {
         pc: usize,
         registrations: Vec<(Vec<u16>, Vec<u16>, i32)>,
@@ -339,7 +343,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 || !p.callback.is_empty()
                 || !matches!(p.wait_mode, 0 | 2 | 3)
                 || p.repeat_override < -1
-                || (p.repeat_override == -1 && p.wait_mode != 0)
+                || (p.repeat_override == -1 && !matches!(p.wait_mode, 0 | 2))
             {
                 return Err(AnimationError::UnsupportedParameters { pc: from });
             }
@@ -347,7 +351,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             let animation = resolve_name(p.animation_name).map_err(AnimationError::Host)?;
             if let Some(layer) = scene.layers.get_mut(&layer_name) {
                 if layer.payload.animations.is_looping(&animation)
-                    && (p.wait_mode != 0 || p.repeat_override != 0)
+                    && (!matches!(p.wait_mode, 0 | 2) || p.repeat_override != 0)
                 {
                     return Err(AnimationError::UnsupportedParameters { pc: from });
                 }
@@ -400,6 +404,143 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         self.animations.same_batch_waits.push(key);
     }
 
+    /// Stable native registration identity for a gesture without a text page.
+    /// A selected registration is reinserted with input_accept=0 and has no token.
+    pub fn pending_animation_input(&self) -> Option<u64> {
+        if self.pending_text.is_some() || self.parallel_active() {
+            return None;
+        }
+        self.animations
+            .input_registrations
+            .iter()
+            .filter_map(|(_, order)| *order)
+            .min()
+    }
+
+    /// Deliver a pure-animation gesture without manufacturing a TextWait.
+    /// Stale UI tokens do nothing; actual selection leaves the wait pending until
+    /// a later animation frame produces and consumes the native completion event.
+    pub fn interrupt_animation_waits<P, S>(
+        &mut self,
+        scene: &mut SceneState<StandardGraphic<P>, S>,
+        id: u64,
+    ) -> Result<bool, AnimationError<()>> {
+        let registered_id = self
+            .animations
+            .input_registrations
+            .iter()
+            .filter_map(|(_, order)| *order)
+            .min();
+        if registered_id != Some(id) {
+            return Ok(false);
+        }
+        let unsupported_context = if self.pending_text.is_some() {
+            Some("text")
+        } else if self.parallel_active() {
+            Some("parallel")
+        } else if self.timers.has_input_wait() {
+            Some("input timer")
+        } else if self.pna_session.has_input_wait() {
+            Some("input PNA")
+        } else if self.pending_window.is_some() {
+            Some("message window")
+        } else if self.pending_capture.is_some() {
+            Some("scene capture")
+        } else if self.transition.waiting || self.transition_active() {
+            Some("transition")
+        } else if self.has_pending_shake_wait()
+            || self
+                .scene_shake
+                .as_ref()
+                .is_some_and(crate::SceneShake::active)
+        {
+            Some("scene shake")
+        } else {
+            None
+        };
+        if let Some(context) = unsupported_context {
+            return Err(AnimationError::UnsupportedInputContext {
+                pc: self.control.pc,
+                context,
+            });
+        }
+        let selected: Vec<_> = self
+            .animations
+            .input_registrations
+            .iter()
+            .filter(|(_, order)| order.is_some())
+            .map(|(key, _)| key.clone())
+            .collect();
+        self.check_animation_input(scene, &selected)?;
+        self.apply_animation_input(scene, selected);
+        Ok(true)
+    }
+
+    fn check_animation_input<P, S, E>(
+        &self,
+        scene: &SceneState<StandardGraphic<P>, S>,
+        selected: &[AnimationKey],
+    ) -> Result<(), AnimationError<E>> {
+        let pc = self.control.pc;
+        if selected.len() > 1
+            || selected.iter().any(|key| {
+                key.context != -1
+                    || key.layer == CAMERA_EVENT_NAME
+                    || !scene
+                        .layers
+                        .get(&key.layer)
+                        .is_some_and(|layer| layer.payload.animations.contains(&key.animation))
+            })
+        {
+            return Err(AnimationError::UnsupportedInput {
+                pc,
+                registrations: selected
+                    .iter()
+                    .map(|key| (key.layer.clone(), key.animation.clone(), key.context))
+                    .collect(),
+            });
+        }
+        for key in selected {
+            scene.layers[&key.layer]
+                .payload
+                .animations
+                .check_interrupt(&key.animation)
+                .map_err(|error| AnimationError::Bank { pc, error })?;
+        }
+        Ok(())
+    }
+
+    fn apply_animation_input<P, S>(
+        &mut self,
+        scene: &mut SceneState<StandardGraphic<P>, S>,
+        selected: Vec<AnimationKey>,
+    ) {
+        self.end_animation_dispatch_batch();
+        for key in selected {
+            scene
+                .layers
+                .get_mut(&key.layer)
+                .unwrap()
+                .payload
+                .animations
+                .interrupt(&key.animation);
+            let index = self
+                .animations
+                .input_registrations
+                .iter()
+                .position(|(candidate, order)| candidate == &key && order.is_some())
+                .unwrap();
+            self.animations.input_registrations.remove(index);
+            self.animations
+                .input_registrations
+                .push_back((key.clone(), None));
+            let waits = self.animations.waiting.as_mut().unwrap();
+            let index = waits.iter().position(|wait| wait == &key).unwrap();
+            waits.remove(index);
+            waits.push(key);
+        }
+    }
+
     /// Deliver one fully displayed page gesture through native registration order.
     /// One selected animation wait finishes on the next animation frame; the forwarded
     /// empty type-0 event then consumes the first text registration in this call.
@@ -431,61 +572,12 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             .filter(|(_, order)| order.is_some_and(|order| order < text_order))
             .map(|(key, _)| key.clone())
             .collect();
-        let pc = self.control.pc;
-        if selected.len() > 1
-            || selected.iter().any(|key| {
-                key.context != -1
-                    || key.layer == CAMERA_EVENT_NAME
-                    || !scene
-                        .layers
-                        .get(&key.layer)
-                        .is_some_and(|layer| layer.payload.animations.contains(&key.animation))
-            })
-        {
-            return Err(AnimationError::UnsupportedInput {
-                pc,
-                registrations: selected
-                    .iter()
-                    .map(|key| (key.layer.clone(), key.animation.clone(), key.context))
-                    .collect(),
-            });
-        }
-        for key in &selected {
-            scene.layers[&key.layer]
-                .payload
-                .animations
-                .check_interrupt(&key.animation)
-                .map_err(|error| AnimationError::Bank { pc, error })?;
-        }
+        self.check_animation_input(scene, &selected)?;
         // Host errors leave VM/controller state intact.
         let result = self
             .advance_text(displayed, host)
             .map_err(AnimationError::Host)?;
-        self.end_animation_dispatch_batch();
-        for key in selected {
-            scene
-                .layers
-                .get_mut(&key.layer)
-                .unwrap()
-                .payload
-                .animations
-                .interrupt(&key.animation);
-            // Native replaces this wait at the tail with input_accept=0.
-            let index = self
-                .animations
-                .input_registrations
-                .iter()
-                .position(|(candidate, order)| candidate == &key && order.is_some())
-                .unwrap();
-            self.animations.input_registrations.remove(index);
-            self.animations
-                .input_registrations
-                .push_back((key.clone(), None));
-            let waits = self.animations.waiting.as_mut().unwrap();
-            let index = waits.iter().position(|wait| wait == &key).unwrap();
-            waits.remove(index);
-            waits.push(key);
-        }
+        self.apply_animation_input(scene, selected);
         Ok(result)
     }
 
@@ -648,6 +740,265 @@ mod tests {
         fn finish_unvoiced_page(&mut self) -> Result<(), ()> {
             self.0 += 1;
             Ok(())
+        }
+    }
+
+    #[test]
+    fn pure_animation_tokens_preserve_waits_and_cloned_input_eligibility() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let key = AnimationKey {
+            layer: vec![1],
+            animation: vec![2],
+            context: -1,
+        };
+        vm.register_animation_wait(key.clone());
+        vm.end_animation_dispatch_batch();
+        let mut scene = input_scene();
+        vm.advance_animations(&mut scene, 16, 16, -1);
+        vm.advance_animations(&mut scene, 184, 16, -1);
+        let id = vm.pending_animation_input().unwrap();
+        let mut before_vm = vm.clone();
+        let mut before_scene = scene.clone();
+        assert!(!vm.interrupt_animation_waits(&mut scene, id + 1).unwrap());
+        assert_eq!(vm.pending_animation_input(), Some(id));
+        assert!(vm.interrupt_animation_waits(&mut scene, id).unwrap());
+        assert_eq!(vm.pending_animation_input(), None);
+        assert!(vm.has_pending_animation_wait());
+        assert_eq!(scene.layers[&vec![1]].payload.vectors[0], [20.0, 4.0, 0.0]);
+        let mut after_vm = vm.clone();
+        let mut after_scene = scene.clone();
+        for (timeline, scene) in [(&mut vm, &mut scene), (&mut after_vm, &mut after_scene)] {
+            assert!(!timeline.interrupt_animation_waits(scene, id).unwrap());
+            assert_eq!(timeline.advance_animations(scene, 16, 16, -1), 1);
+            assert_eq!(
+                scene.layers[&vec![1]].payload.vectors[0],
+                [100.0, 20.0, 0.0]
+            );
+            assert!(timeline.has_pending_animation_wait());
+            timeline
+                .consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                .unwrap();
+            assert!(!timeline.has_pending_animation_wait());
+        }
+        assert_eq!(before_vm.pending_animation_input(), Some(id));
+        before_vm.advance_animations(&mut before_scene, 16, 16, -1);
+        assert_eq!(
+            before_scene.layers[&vec![1]].payload.vectors[0],
+            [21.6, 4.32, 0.0]
+        );
+        assert!(before_vm
+            .interrupt_animation_waits(&mut before_scene, id)
+            .unwrap());
+        // A later registration has a fresh identity; queued input cannot affect it.
+        vm.register_animation_wait(key);
+        vm.end_animation_dispatch_batch();
+        assert_eq!(vm.pending_animation_input(), Some(id + 1));
+        assert!(!vm.interrupt_animation_waits(&mut before_scene, id).unwrap());
+        assert_eq!(vm.pending_animation_input(), Some(id + 1));
+    }
+
+    #[test]
+    fn pure_animation_input_rejects_text_and_multiple_registrations_atomically() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let mut scene = input_scene();
+        vm.register_animation_wait(AnimationKey {
+            layer: vec![1],
+            animation: vec![2],
+            context: -1,
+        });
+        vm.pending_text = Some(crate::TextWait {
+            id: 0,
+            from: 0,
+            next_pc: 0,
+        });
+        assert_eq!(vm.pending_animation_input(), None);
+        assert!(matches!(
+            vm.interrupt_animation_waits(&mut scene, 0),
+            Err(AnimationError::UnsupportedInputContext {
+                context: "text",
+                ..
+            })
+        ));
+        vm.pending_text = None;
+        vm.register_animation_wait(AnimationKey {
+            layer: vec![3],
+            animation: vec![2],
+            context: -1,
+        });
+        assert!(matches!(
+            vm.interrupt_animation_waits(&mut scene, 0),
+            Err(AnimationError::UnsupportedInput { .. })
+        ));
+        assert_eq!(vm.pending_animation_input(), Some(0));
+        vm.advance_animations(&mut scene, 16, 16, -1);
+        assert_eq!(scene.layers[&vec![1]].payload.vectors[0], [1.6, 0.32, 0.0]);
+    }
+
+    #[test]
+    fn pure_animation_mixed_context_guard_preserves_input_and_clock() {
+        let program = NativeProgram::decode(&[], 1).unwrap();
+        for context in [
+            "input timer",
+            "message window",
+            "scene capture",
+            "transition",
+            "scene shake",
+        ] {
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+            let mut scene = input_scene();
+            vm.register_animation_wait(AnimationKey {
+                layer: vec![1],
+                animation: vec![2],
+                context: -1,
+            });
+            vm.end_animation_dispatch_batch();
+            match context {
+                "input timer" => vm
+                    .timers
+                    .waiting
+                    .push_back(crate::timer_session::TimerWait {
+                        name: vec![3],
+                        accepts_input: true,
+                    }),
+                "message window" => {
+                    vm.begin_message_window(1, 0, 0).unwrap();
+                }
+                "scene capture" => {
+                    vm.begin_scene_capture(0, 0).unwrap();
+                }
+                "transition" => vm.transition.waiting = true,
+                "scene shake" => {
+                    vm.scene_shake = Some(crate::SceneShake::new(0, [2.0; 2], 1000, 16).unwrap())
+                }
+                _ => unreachable!(),
+            }
+            let saved = vm.clone();
+            assert_eq!(vm.pending_animation_input(), Some(0));
+            assert!(!vm.interrupt_animation_waits(&mut scene, 999).unwrap());
+            assert!(matches!(vm.interrupt_animation_waits(&mut scene, 0),
+                Err(AnimationError::UnsupportedInputContext { pc: 0, context: actual }) if actual == context));
+            assert_eq!(vm.pending_animation_input(), Some(0));
+            assert_eq!(vm.animations.waiting, saved.animations.waiting);
+            assert_eq!(
+                vm.animations.input_registrations,
+                saved.animations.input_registrations
+            );
+            assert_eq!(vm.pending_message_window(), saved.pending_message_window());
+            assert_eq!(vm.pending_scene_capture(), saved.pending_scene_capture());
+            assert_eq!(vm.timers.waiting, saved.timers.waiting);
+            assert_eq!(vm.transition.waiting, saved.transition.waiting);
+            assert_eq!(vm.scene_shake().is_some(), saved.scene_shake().is_some());
+            assert_eq!(vm.location().pc, saved.location().pc);
+            assert_eq!(vm.advance_animations(&mut scene, 16, 16, -1), 0);
+            assert_eq!(scene.layers[&vec![1]].payload.vectors[0], [1.6, 0.32, 0.0]);
+        }
+    }
+
+    #[test]
+    fn pure_animation_input_pna_guard_preserves_registration_and_playback() {
+        struct Host;
+        impl crate::GraphicsHost for Host {
+            type Payload = ();
+            type Error = ();
+            fn decode_layer_name(&mut self, bytes: &[u8]) -> Result<Vec<u16>, ()> {
+                Ok(bytes.iter().map(|&value| u16::from(value)).collect())
+            }
+            fn resolve(&mut self, _: &[u16], _: &[u16]) -> Result<crate::ResolvedGraphic, ()> {
+                unreachable!()
+            }
+            fn create_standard(
+                &mut self,
+                _: &crate::GraphicIdentity,
+                _: bool,
+                _: u8,
+            ) -> Result<(), ()> {
+                unreachable!()
+            }
+            fn has_mos(&mut self, _: &crate::GraphicIdentity) -> Result<bool, ()> {
+                unreachable!()
+            }
+            fn notify_mos(&mut self, _: bool) {
+                unreachable!()
+            }
+        }
+        impl crate::PnaAnimationHost for Host {
+            fn prepare_pna_frames(&mut self, _: &mut (), _: &[i16], _: bool) -> Result<u32, ()> {
+                Ok(0)
+            }
+        }
+        let mut bytes = vec![0x52, 1, 0, 3, 0];
+        bytes.extend(1.0f32.to_le_bytes());
+        bytes.extend([0; 6]);
+        bytes.extend([2, 0]);
+        let program = NativeProgram::decode(&bytes, 1).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let mut scene = input_scene();
+        let graphic = &mut scene.layers.get_mut(&vec![1]).unwrap().payload;
+        graphic.kind = crate::GraphicKind::Pna;
+        let mut pna = crate::PnaAnimationBank::default();
+        for (frame, fraction) in [(0, 0.0), (1, 0.5)] {
+            pna.register(
+                vec![3],
+                crate::PnaKey {
+                    frame,
+                    fraction,
+                    flag: false,
+                },
+            )
+            .unwrap();
+        }
+        graphic.pna = Some(pna);
+        vm.step_pna_playback(
+            &mut scene,
+            &mut Host,
+            crate::StringLimits {
+                max_expansions: 128,
+                max_units: 32768,
+            },
+            16,
+        )
+        .unwrap();
+        vm.register_animation_wait(AnimationKey {
+            layer: vec![1],
+            animation: vec![2],
+            context: -1,
+        });
+        vm.end_animation_dispatch_batch();
+        let mut saved = vm.clone();
+        let mut saved_scene = scene.clone();
+        let id = vm.pending_animation_input().unwrap();
+        let pc = vm.location().pc;
+        assert!(!vm.interrupt_animation_waits(&mut scene, id + 1).unwrap());
+        assert!(matches!(
+            vm.interrupt_animation_waits(&mut scene, id),
+            Err(AnimationError::UnsupportedInputContext {
+                context: "input PNA",
+                ..
+            })
+        ));
+        assert_eq!(vm.location().pc, pc);
+        assert_eq!(vm.pending_animation_input(), Some(id));
+        assert!(vm.has_pending_pna_wait());
+        assert_eq!(vm.animations.waiting, saved.animations.waiting);
+        assert_eq!(
+            vm.animations.input_registrations,
+            saved.animations.input_registrations
+        );
+        for delta in [16, 184, 800] {
+            assert_eq!(
+                vm.advance_pna_animations(&mut scene, delta),
+                saved.advance_pna_animations(&mut saved_scene, delta)
+            );
+            assert_eq!(
+                vm.advance_animations(&mut scene, delta, 16, -1),
+                saved.advance_animations(&mut saved_scene, delta, 16, -1)
+            );
+            assert_eq!(
+                scene.layers[&vec![1]].payload.vectors,
+                saved_scene.layers[&vec![1]].payload.vectors
+            );
         }
     }
 

@@ -489,6 +489,24 @@ pub enum SceneUpdate<'a> {
         clear_page: bool,
         render: &'a dyn Fn() -> Frame,
     },
+    /// A real animation input registration, independent of any text token.
+    AnimationWait {
+        script: &'a str,
+        pc: usize,
+        id: u64,
+        render: &'a dyn Fn() -> Frame,
+    },
+    PollAnimationWait {
+        id: u64,
+        advance: &'a mut bool,
+    },
+    AnimationWaitEnd {
+        id: u64,
+    },
+    AnimationMotion {
+        pc: usize,
+        render: &'a dyn Fn() -> Frame,
+    },
     CheckpointAvailability(bool),
     AutoSave {
         script: &'a str,
@@ -526,6 +544,62 @@ pub enum SceneUpdate<'a> {
     },
     Tick(u32),
     EffectTick(u32),
+    /// Pacing newly exposed animation waits outside the old effect loop.
+    /// Legacy J1 replays exclude this new observation.
+    AnimationTick(u32),
+}
+
+/// Publish a stable, replayable wait boundary before polling its input. The
+/// controller and native wait remain alive after input until their frame update.
+fn poll_animation_input<P, S>(
+    vm: &mut advhd_vm::NativeScriptVm<'_, '_>,
+    scene: &mut advhd_vm::SceneState<advhd_vm::StandardGraphic<P>, S>,
+    published: &mut Option<u64>,
+    script: &str,
+    render: impl Fn(&advhd_vm::SceneState<advhd_vm::StandardGraphic<P>, S>) -> Frame,
+    update: &mut impl FnMut(SceneUpdate<'_>) -> bool,
+) -> bool {
+    let token = vm.pending_animation_input();
+    if *published != token {
+        if let Some(id) = published.take() {
+            if !update(SceneUpdate::AnimationWaitEnd { id }) {
+                return false;
+            }
+        }
+        if let Some(id) = token {
+            let location = vm.location();
+            if !update(SceneUpdate::AnimationWait {
+                script,
+                pc: location.pc,
+                id,
+                render: &|| render(scene),
+            }) {
+                return false;
+            }
+            *published = Some(id);
+        }
+    }
+    if let Some(id) = token {
+        let mut advance = false;
+        if !update(SceneUpdate::PollAnimationWait {
+            id,
+            advance: &mut advance,
+        }) {
+            return false;
+        }
+        if advance {
+            assert!(vm
+                .interrupt_animation_waits(scene, id)
+                .unwrap_or_else(|error| {
+                    panic!("animation input at {:?}, id={id}: {error:?}", vm.location())
+                }));
+            *published = None;
+            if !update(SceneUpdate::AnimationWaitEnd { id }) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -1304,6 +1378,14 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             }))
         }
 
+        fn identity(&self, program: &NativeProgram<'_>) -> Option<&str> {
+            self.programs.iter().find_map(|(name, cell)| {
+                cell.get()
+                    .filter(|candidate| std::ptr::eq(*candidate, program))
+                    .map(|_| std::str::from_utf8(name).expect("ASCII script name"))
+            })
+        }
+
         fn program(&'body self, name: &[u8], root: bool) -> Option<&'body NativeProgram<'body>> {
             let body = self.body(name)?;
             let key = name.to_ascii_uppercase();
@@ -1346,7 +1428,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 }
                 0x48 => {
                     let p = AnimationWaitParameters::parse(i.operands).unwrap();
-                    assert!(matches!(p.repeat_override, 0 | 1));
+                    assert!(p.repeat_override >= -1);
                     assert!(matches!(p.wait_mode, 0 | 2));
                     assert_eq!(p.flag, 0);
                     assert!(p.callback.is_empty());
@@ -1747,6 +1829,7 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let mut timer_wait_pc = 0;
     let mut pna_wait_pc = 0;
     let mut animation_wait_pc = 0;
+    let mut published_animation_input = None;
     while execution_passes < execution_budget {
         update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
         if !callback_session && vm.has_pna_callbacks() {
@@ -1801,8 +1884,26 @@ pub fn run_opening_scene_probe_with_lazy_frames(
             && !vm.parallel_active()
             && parallel_text_wait.is_none()
         {
+            let input_script = vm
+                .location()
+                .origin
+                .or_else(|| call_scripts.identity(vm.active_program()))
+                .expect("animation input source is in the loaded script map");
+            if !poll_animation_input(
+                &mut vm,
+                &mut scene,
+                &mut published_animation_input,
+                input_script,
+                |scene| render_scene(scene, &noise_effects, &host, animation_wait_pc),
+                &mut update,
+            ) {
+                return false;
+            }
             timer_wait_ticks += 1;
-            assert!(timer_wait_ticks <= 1000, "timed wait exceeded frame budget");
+            assert!(
+                timer_wait_ticks <= 1000 || vm.has_pending_animation_wait(),
+                "timed wait exceeded frame budget"
+            );
             let effect_only_wait = !vm.timer_wait_blocks_dispatch()
                 && (vm.pna_wait_blocks_dispatch() || vm.animation_wait_blocks_dispatch());
             let wait_pc = if !effect_only_wait {
@@ -1872,6 +1973,14 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 }
             }
             continue;
+        }
+        if published_animation_input.is_some()
+            && vm.pending_animation_input().is_none()
+            && !update(SceneUpdate::AnimationWaitEnd {
+                id: published_animation_input.take().unwrap(),
+            })
+        {
+            return false;
         }
         if !vm.timer_wait_blocks_dispatch()
             && !vm.pna_wait_blocks_dispatch()
@@ -2279,6 +2388,14 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                 continue;
             }
             assert!(matches!(result, ScriptStepOutcome::TextDispatched(_)));
+            // A callback may publish text while the older animation still waits.
+            // Retire the pure-input UI before the new text's S snapshot; doing
+            // this on the next scheduler pass would invalidate that fresh save.
+            if let Some(id) = published_animation_input.take() {
+                if !update(SceneUpdate::AnimationWaitEnd { id }) {
+                    return false;
+                }
+            }
             executed.push(0x14);
             let wait = vm.pending_text().unwrap();
             let can_continue = if transferred {
@@ -2874,23 +2991,53 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         .unwrap(),
                     0
                 );
-                let mut completed = false;
-                for tick in 0..1000 {
-                    if pacing_scene && !update(SceneUpdate::EffectTick(16)) {
+                // A native whole-sequence repeat may be infinite. Host cancellation
+                // still exits through update; animation frames are not a script budget.
+                for tick in 0u64.. {
+                    let input_script = vm
+                        .location()
+                        .origin
+                        .or_else(|| call_scripts.identity(vm.active_program()))
+                        .expect("animation input source is in the loaded script map");
+                    if !poll_animation_input(
+                        &mut vm,
+                        &mut scene,
+                        &mut published_animation_input,
+                        input_script,
+                        |scene| render_scene(scene, &noise_effects, &host, location.pc),
+                        &mut update,
+                    ) {
+                        return false;
+                    }
+                    let tick_update = if pacing_scene {
+                        SceneUpdate::EffectTick(16)
+                    } else {
+                        SceneUpdate::AnimationTick(16)
+                    };
+                    if !update(tick_update) {
                         return false;
                     }
                     noise_effects.advance(16);
                     let count = vm.advance_animations(&mut scene, 16, 16, -1);
+                    let pna_finished = vm.advance_pna_animations(&mut scene, 16);
+                    vm.consume_pna_events();
                     update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
-                    if pacing_scene
-                        && async_scene_transition.is_none()
-                        && (tick % 4 == 3 || count != 0)
+                    if async_scene_transition.is_none()
+                        && (tick % 4 == 3 || count != 0 || pna_finished != 0)
                     {
                         let render = || render_scene(&scene, &noise_effects, &host, location.pc);
-                        if !update(SceneUpdate::Motion {
-                            pc: location.pc,
-                            render: &render,
-                        }) {
+                        let frame = if pacing_scene {
+                            SceneUpdate::Motion {
+                                pc: location.pc,
+                                render: &render,
+                            }
+                        } else {
+                            SceneUpdate::AnimationMotion {
+                                pc: location.pc,
+                                render: &render,
+                            }
+                        };
+                        if !update(frame) {
                             return false;
                         }
                     }
@@ -2915,7 +3062,6 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                             count
                         );
                         if !vm.has_pending_animation_wait() {
-                            completed = true;
                             break;
                         }
                     }
@@ -2925,7 +3071,11 @@ pub fn run_opening_scene_probe_with_lazy_frames(
                         0
                     );
                 }
-                assert!(completed, "animation exceeded bounded frame budget");
+                if let Some(id) = published_animation_input.take() {
+                    if !update(SceneUpdate::AnimationWaitEnd { id }) {
+                        return false;
+                    }
+                }
             }
             continue;
         }

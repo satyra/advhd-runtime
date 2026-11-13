@@ -51,6 +51,20 @@ impl ScalarTrack {
         let Some(segment) = self.segments.get(self.next_segment) else {
             return true;
         };
+        if self.finish_requested {
+            *value += segment.displacement
+                - self.active.as_ref().map_or_else(
+                    || {
+                        self.looping
+                            .as_ref()
+                            .map_or(0.0, |progress| progress.cumulative)
+                    },
+                    OneShotAnimationScalar::accumulated,
+                );
+            self.active = None;
+            self.next_segment += 1;
+            return self.next_segment == self.segments.len();
+        }
         if let Some(progress) = &mut self.looping {
             let step = if progress.first_tick_seen {
                 delta
@@ -70,17 +84,6 @@ impl ScalarTrack {
             *value += cumulative - progress.cumulative;
             progress.cumulative = cumulative;
             return false;
-        }
-        if self.finish_requested {
-            *value += segment.displacement
-                - self
-                    .active
-                    .as_ref()
-                    .map_or(0.0, OneShotAnimationScalar::accumulated);
-            self.active = None;
-            self.next_segment += 1;
-            self.finish_requested = false;
-            return self.next_segment == self.segments.len();
         }
         let track = self.active.get_or_insert_with(|| {
             OneShotAnimationScalar::new(
@@ -118,21 +121,12 @@ pub struct PositionAnimationBank {
 }
 
 impl PositionAnimationBank {
-    /// Verified selected type-5 cleanup: finish current scalar on the next frame.
-    /// Replays and queued segments require distinct native continuation behavior.
+    /// Native selected type-5 finishes one queued segment per frame through
+    /// the current sequence, then restores normal timing for later replays.
     pub(crate) fn check_interrupt(&self, name: &[u16]) -> Result<(), PositionAnimationError> {
-        let animation = self
-            .named
+        self.named
             .get(name)
             .ok_or(PositionAnimationError::MissingName)?;
-        if animation.remaining_replays != 0
-            || animation
-                .channels
-                .values()
-                .any(|track| track.looping.is_some() || track.segments.len() != 1)
-        {
-            return Err(PositionAnimationError::UnsupportedInterrupt);
-        }
         Ok(())
     }
 
@@ -344,6 +338,7 @@ impl PositionAnimationBank {
                     animation.channels.retain(|_, track| {
                         track.segments.truncate(track.replay_segments);
                         track.next_segment = 0;
+                        track.finish_requested = false;
                         track.replay_segments != 0
                     });
                 } else {
@@ -400,24 +395,72 @@ mod tests {
     }
 
     #[test]
-    fn early_input_rejects_replays_and_queued_segments_without_changing_clock() {
-        for queued in [false, true] {
+    fn requested_finish_fast_forwards_each_segment_then_replays_normally() {
+        for replays in [0, 2, -1] {
             let mut bank = PositionAnimationBank::default();
-            bank.register_channels(vec![65], 1, &[100.0], AnimationCurve::Linear, 1000, 0)
+            for displacement in [100.0, 200.0, 300.0] {
+                bank.register_channels(
+                    vec![65],
+                    1,
+                    &[displacement],
+                    AnimationCurve::Linear,
+                    1000,
+                    0,
+                )
                 .unwrap();
-            if queued {
-                bank.register_channels(vec![65], 1, &[50.0], AnimationCurve::Linear, 1000, 0)
-                    .unwrap();
             }
-            bank.start(&[65], if queued { 0 } else { 2 }).unwrap();
-            assert_eq!(
-                bank.check_interrupt(&[65]),
-                Err(PositionAnimationError::UnsupportedInterrupt)
-            );
+            bank.start_with_override(&[65], replays).unwrap();
             let mut position = [0.0; 3];
-            assert!(bank.advance(&mut position, 16, 16).is_empty());
-            assert_eq!(position[0], 1.6);
+            bank.advance(&mut position, 16, 16);
+            bank.advance(&mut position, 184, 16);
+            let mut before = bank.clone();
+            let mut before_position = position;
+            bank.check_interrupt(&[65]).unwrap();
+            bank.interrupt(&[65]);
+            let mut after = bank.clone();
+            let mut after_position = position;
+            for expected in [100.0, 300.0, 600.0] {
+                let events = bank.advance(&mut position, 16, 16);
+                assert_eq!(position[0], expected);
+                assert_eq!(events.len(), usize::from(replays == 0 && expected == 600.0));
+                assert_eq!(after.advance(&mut after_position, 16, 16), events);
+                assert_eq!(after_position, position);
+            }
+            if replays != 0 {
+                assert!(bank.advance(&mut position, 16, 16).is_empty());
+                assert!((position[0] - 601.6).abs() < 0.0001);
+                for _ in 0..if replays == -1 { 3 } else { 2 } {
+                    for (i, delta) in [984, 16, 984, 16, 984].into_iter().enumerate() {
+                        let events = bank.advance(&mut position, delta, 16);
+                        assert_eq!(
+                            events.len(),
+                            usize::from(replays == 2 && position[0] == 1800.0 && i == 4)
+                        );
+                    }
+                    bank.advance(&mut position, 16, 16);
+                }
+                if replays == -1 {
+                    assert!(bank.is_running());
+                }
+            }
+            assert!(before.advance(&mut before_position, 16, 16).is_empty());
+            assert_eq!(before_position[0], 21.6);
         }
+    }
+
+    #[test]
+    fn requested_finish_ends_single_segment_infinite_repeat() {
+        let mut bank = PositionAnimationBank::default();
+        bank.register_looping_position(vec![65], &[100.0, 20.0], 1000)
+            .unwrap();
+        bank.start(&[65], 0).unwrap();
+        let mut position = [0.0; 3];
+        bank.advance(&mut position, 16, 16);
+        bank.advance(&mut position, 184, 16);
+        bank.interrupt(&[65]);
+        assert_eq!(bank.advance(&mut position, 16, 16), [vec![65]]);
+        assert_eq!(position, [100.0, 20.0, 0.0]);
+        assert!(bank.advance(&mut position, 16, 16).is_empty());
     }
 
     #[test]
