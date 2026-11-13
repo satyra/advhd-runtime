@@ -49,6 +49,8 @@ final class AfterScenario {
         ORIGINAL_TEXT_SHA.put("RIRI_16:598","c044ec1b757d5442b7fcd9724c3efaa7bd166b40f79e5a1596c5d73eaf8d0cac"); // original opcode PC 520
         ORIGINAL_TEXT_SHA.put("GRAND_1_15:542","a259f10466a0fc20926eadfe756401f69aa9add043dbb55602358ece2b32d3f2"); // original opcode PC 490
     }
+    static final Map<String,String> ORIGINAL_SPEAKER=new HashMap<>();
+    static final Map<String,Integer> ORIGINAL_LINE_ID=new HashMap<>();
     static void run(Instrumentation test, Bundle args) {
         Bundle result=new Bundle(); Activity active=null;
         SharedPreferences settings=test.getTargetContext().getSharedPreferences("player_settings",0);
@@ -57,11 +59,17 @@ final class AfterScenario {
         String phase=args.getString("after_phase"); boolean prepared=false;
         JSONArray observations=new JSONArray();
         try {
-            require(settings.edit().putInt("message_speed",100).putInt("effect_speed",2).putBoolean("click_voice",false).commit(),"Cannot configure test");
+            if(phase.startsWith("anna_full")||phase.equals("riri_transition")) {
+                File fixture=new File(test.getTargetContext().getFilesDir(),phase.equals("riri_transition")?"round104-riri-unicode-fixture.json":"round104-anna-unicode-fixture.json");
+                JSONArray all=new JSONArray(new String(java.nio.file.Files.readAllBytes(fixture.toPath()),java.nio.charset.StandardCharsets.UTF_8));
+                require(all.length()==(phase.equals("riri_transition")?8:467),"Incomplete independent original fixture");
+                for(int i=0;i<all.length();i++){JSONObject row=all.getJSONObject(i);String key=row.getString("script")+":"+row.getInt("resume_pc");ORIGINAL_TEXT_SHA.put(key,row.getString("utf8_sha256"));ORIGINAL_SPEAKER.put(key,row.getString("speaker"));ORIGINAL_LINE_ID.put(key,row.getInt("line_id"));}
+            }
+            require(settings.edit().putInt("message_speed",100).putInt("effect_speed",phase.equals("riri_transition")?0:2).putBoolean("click_voice",false).commit(),"Cannot configure test");
             active=test.startActivitySync(new Intent(test.getTargetContext(),MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             final Activity a=active;
             await(()->(Boolean)main(test,()->get(get(a,"titleMenu"),"inputEnabled")),120000);
-            File root=new File(test.getTargetContext().getFilesDir(),"round103-after-root");
+            File root=new File(test.getTargetContext().getFilesDir(),"round104-after-root");
             require(new File(root,"Rio1.arc").isFile()&&new File(root,"Chip8.arc").isFile(),"Isolated original resource root incomplete");
             if(!phase.equals("old_opening"))main(test,()->{set(a,"gameRoot",root);return null;});
             if(phase.equals("menu")) {
@@ -88,6 +96,48 @@ final class AfterScenario {
                     waitText(test,a,SCRIPTS[i],FIRST[i]);shot(test,a,"first-"+SCRIPTS[i],observations);
                     main(test,()->{invoke(a,"clearOpening");invoke(a,"showTitle");return null;});
                     await(()->(Boolean)main(test,()->get(get(a,"titleMenu"),"inputEnabled")),10000);
+                }
+            } else if(phase.equals("riri_transition")) {
+                seed(settings,new HashSet<>(Arrays.asList("1011")));View gallery=open(test,a);click(test,(View)get(gallery,"controls"),4);click(test,(View)get(gallery,"controls"),4);
+                waitText(test,a,"RIRI_16",598);shot(test,a,"riri-page1",observations);main(test,()->((TextView)get(a,"subtitle")).performClick());waitText(test,a,"RIRI_16",659);shot(test,a,"riri-page2",observations);
+                main(test,()->((TextView)get(a,"subtitle")).performClick());
+                Set<Integer> frames=new LinkedHashSet<>();String previousStatus="";long end=SystemClock.uptimeMillis()+120000;
+                while(SystemClock.uptimeMillis()<end) {
+                    boolean done=(Boolean)main(test,()->Integer.valueOf(1224).equals(get(a,"currentPc"))&&get(a,"waitId")!=null&&get(a,"textReveal")==null);
+                    if(done)break;
+                    String sampleStatus=(String)main(test,()->((TextView)get(a,"status")).getText().toString());if(!sampleStatus.equals(previousStatus)){android.util.Log.i("AdvHDAfterQA","RIRI_SAMPLE_STATUS="+sampleStatus);previousStatus=sampleStatus;}
+                    Bitmap frame=(Bitmap)main(test,()->((TextView)get(a,"status")).getText().toString().equals("\u6f14\u51fa \u00b7 PC 1021")?((android.graphics.drawable.BitmapDrawable)((android.widget.ImageView)get(a,"background")).getDrawable()).getBitmap().copy(Bitmap.Config.ARGB_8888,false):null);
+                    if(frame!=null){int[] pixels=new int[frame.getWidth()*frame.getHeight()];frame.getPixels(pixels,0,frame.getWidth(),0,0,frame.getWidth(),frame.getHeight());int hash=Arrays.hashCode(pixels);if(frames.add(hash)&&frames.size()<=3){try(FileOutputStream out=new FileOutputStream(new File(test.getTargetContext().getExternalFilesDir(null),"round104-after-riri-effect8-frame"+frames.size()+".png"))){require(frame.compress(Bitmap.CompressFormat.PNG,100,out),"Cannot save effect8 frame");}}frame.recycle();}
+                    Thread.sleep(20);
+                }
+                require(frames.size()>=3,"Riri original PC1021 effect8 did not expose distinct intermediate frames: "+frames.size());observations.put(new JSONObject().put("effect8_original_pc",1021).put("distinct_applied_cpu_frame_count",frames.size()).put("applied_cpu_frame_hashes",new JSONArray(frames)));waitText(test,a,"RIRI_16",1224);shot(test,a,"riri-page3-after-effect8",observations);
+                for(int pc:new int[]{1508,1776,1912,2359,2454}){main(test,()->((TextView)get(a,"subtitle")).performClick());waitText(test,a,"RIRI_16",pc);shot(test,a,"riri-page-"+pc,observations);}
+            } else if(phase.startsWith("anna_full")) {
+                if(phase.equals("anna_full_title_cold")) {
+                    require(settings.getStringSet("gallery_flags_v1",Collections.emptySet()).contains("1103"),"Natural Anna completion flag lost after cold start");
+                    require(((View)get(a,"titleMenu")).getVisibility()==View.VISIBLE,"Cold launch did not show title");
+                    shot(test,a,"anna-natural-title-cold",observations);
+                } else {
+                    if(phase.equals("anna_full_prepare")) {
+                        seed(settings,new HashSet<>(Arrays.asList("1008")));require(!settings.getStringSet("gallery_flags_v1",Collections.emptySet()).contains("1103"),"Completion flag was seeded");
+                        View gallery=open(test,a);click(test,(View)get(gallery,"controls"),4);click(test,(View)get(gallery,"controls"),1);waitText(test,a,SCRIPTS[0],FIRST[0]);
+                    } else {
+                        int pc=saves.getInt("slot_91_pc",-1);require(pc>FIRST[0],"No prepared full Anna checkpoint");
+                        main(test,()->invoke(a,"loadCheckpoint",new Class<?>[]{int.class},91));waitText(test,a,SCRIPTS[0],pc);shot(test,a,"anna-full-cold-"+pc,observations);
+                    }
+                    int target=phase.equals("anna_full_prepare")?200:phase.equals("anna_full_middle")?400:467;
+                    int count=phase.equals("anna_full_prepare")?0:phase.equals("anna_full_middle")?199:399;
+                    while(true) {
+                        assertOriginalUnicode(a);int pc=(Integer)get(a,"currentPc");count++;require(SCRIPTS[0].equals(get(a,"currentScript"))&&Integer.valueOf(count-1).equals(ORIGINAL_LINE_ID.get(SCRIPTS[0]+":"+pc)),"Anna full path skipped or repeated a page at "+count+":"+pc);
+                        observations.put(new JSONObject().put("page",count).put("script",get(a,"currentScript")).put("pc",pc).put("text_sha256",sha256(((TextView)get(a,"subtitle")).getText().toString())).put("speaker",((TextView)get(a,"speaker")).getText()));
+                        android.util.Log.i("AdvHDAfterQA","ANNA_FULL page="+count+" pc="+pc+" sha="+sha256(((TextView)get(a,"subtitle")).getText().toString()));
+                        if(count%50==0||count==1)shot(test,a,"anna-full-page"+count,observations);
+                        if(count==target&&target<467){main(test,()->invoke(a,"saveCheckpoint",new Class<?>[]{int.class},91));require(saves.getInt("slot_91_pc",-1)==pc,"Full Anna checkpoint missing");require("S1:after:1:1008".equals(saves.getString("slot_91_entry","")),"Entry snapshot changed");prepared=true;break;}
+                        main(test,()->((TextView)get(a,"subtitle")).performClick());
+                        await(()->(Boolean)main(test,()->((View)get(a,"titleMenu")).getVisibility()==View.VISIBLE||(!Integer.valueOf(pc).equals(get(a,"currentPc"))&&get(a,"waitId")!=null&&get(a,"textReveal")==null&&!(Boolean)get(a,"animationWait")&&!((TextView)get(a,"subtitle")).getText().toString().isEmpty())),120000);
+                        if(((View)get(a,"titleMenu")).getVisibility()==View.VISIBLE){require(count==467,"Natural title page count differs: "+count);require(settings.getStringSet("gallery_flags_v1",Collections.emptySet()).contains("1103"),"Natural completion did not persist flag1103");shot(test,a,"anna-natural-title",observations);prepared=true;break;}
+                        require(count<467,"Anna exceeded original page count");
+                    }
                 }
             } else if(phase.equals("anna_prepare")) {
                 seed(settings,new HashSet<>(Arrays.asList("1008")));View gallery=open(test,a);click(test,(View)get(gallery,"controls"),4);click(test,(View)get(gallery,"controls"),1);
@@ -116,9 +166,9 @@ final class AfterScenario {
             result.putString("stream","AFTER_"+phase.toUpperCase(Locale.ROOT)+(phase.equals("old_opening")?" passed against unchanged user game root and preserved original save.\n":" passed; explicit unlock seed, isolated original resources.\n"));
         } catch(Throwable e) {result.putString("error",e.toString());result.putString("stream","FAILED: "+android.util.Log.getStackTraceString(e)+"\n");}
         finally {
-            try {File log=new File(test.getTargetContext().getExternalFilesDir(null),"round103-after-"+phase+".json");java.nio.file.Files.write(log.toPath(),observations.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8));}catch(Exception e){throw new RuntimeException(e);}
+            try {File log=new File(test.getTargetContext().getExternalFilesDir(null),"round104-after-"+phase+".json");java.nio.file.Files.write(log.toPath(),observations.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8));}catch(Exception e){throw new RuntimeException(e);}
             if(active!=null){final Activity a=active;main(test,()->{invoke(a,"clearOpening");a.finish();return null;});}test.waitForIdleSync();
-            AutoSaveMarkerScenario.restore(settings,oldSettings);if(!prepared)AutoSaveMarkerScenario.restore(saves,oldSaves);
+            if(!phase.startsWith("anna_full"))AutoSaveMarkerScenario.restore(settings,oldSettings);if(!prepared)AutoSaveMarkerScenario.restore(saves,oldSaves);
         }
         test.finish(result.containsKey("error")?Activity.RESULT_CANCELED:Activity.RESULT_OK,result);
     }
@@ -131,15 +181,16 @@ final class AfterScenario {
     static String info(Instrumentation t,Activity a){return(String)main(t,()->invoke(a,"nativeGalleryInfo"));}
     static void click(Instrumentation t,View v,int action)throws Exception{await(()->(Boolean)main(t,()->get(v,"inputEnabled")),15000);for(Object e:(List<?>)get(v,"entries"))if((Integer)get(e,"action")==action){RectF h=(RectF)get(e,"hit");tap(t,v,h.centerX(),h.centerY());return;}throw new AssertionError("Missing action "+action);}
     static void tap(Instrumentation t,View v,float x,float y){main(t,()->{float scale=Math.min(v.getWidth()/1280f,v.getHeight()/720f);float dx=(v.getWidth()-1280*scale)/2+x*scale,dy=(v.getHeight()-720*scale)/2+y*scale;long now=SystemClock.uptimeMillis();for(int kind:new int[]{0,1}){MotionEvent e=MotionEvent.obtain(now,now,kind,dx,dy,0);v.dispatchTouchEvent(e);e.recycle();}return null;});t.waitForIdleSync();}
-    static void shot(Instrumentation t,Activity a,String label,JSONArray log)throws Exception{t.waitForIdleSync();JSONObject o=new JSONObject().put("label",label).put("script",get(a,"currentScript")).put("pc",get(a,"currentPc")).put("text",((TextView)get(a,"subtitle")).getText()).put("speaker",((TextView)get(a,"speaker")).getText()).put("voice",get(a,"lastVoiceEvent")).put("status",((TextView)get(a,"status")).getText());if((Boolean)get(a,"settingsOpen"))o.put("gallery_info",info(t,a));log.put(o);Bitmap b=t.getUiAutomation().takeScreenshot();try(FileOutputStream out=new FileOutputStream(new File(t.getTargetContext().getExternalFilesDir(null),"round103-after-"+label+".png"))){require(b.compress(Bitmap.CompressFormat.PNG,100,out),"Screenshot failed");}assertOriginalUnicode(a);}
+    static void shot(Instrumentation t,Activity a,String label,JSONArray log)throws Exception{t.waitForIdleSync();java.util.concurrent.CountDownLatch displayed=new java.util.concurrent.CountDownLatch(1);main(t,()->{View decor=a.getWindow().getDecorView();decor.postOnAnimation(()->decor.postOnAnimation(displayed::countDown));return null;});require(displayed.await(5,java.util.concurrent.TimeUnit.SECONDS),"No display frame before screenshot");JSONObject o=new JSONObject().put("label",label).put("script",get(a,"currentScript")).put("pc",get(a,"currentPc")).put("text",((TextView)get(a,"subtitle")).getText()).put("speaker",((TextView)get(a,"speaker")).getText()).put("voice",get(a,"lastVoiceEvent")).put("status",((TextView)get(a,"status")).getText());if((Boolean)get(a,"settingsOpen"))o.put("gallery_info",info(t,a));log.put(o);Bitmap b=t.getUiAutomation().takeScreenshot();try(FileOutputStream out=new FileOutputStream(new File(t.getTargetContext().getExternalFilesDir(null),"round104-after-"+label+".png"))){require(b.compress(Bitmap.CompressFormat.PNG,100,out),"Screenshot failed");}assertOriginalUnicode(a);}
     static String sha256(String text)throws Exception {byte[] digest=java.security.MessageDigest.getInstance("SHA-256").digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));StringBuilder hash=new StringBuilder();for(byte value:digest)hash.append(String.format(Locale.ROOT,"%02x",value&255));return hash.toString();}
     static void assertOriginalUnicode(Activity a)throws Exception {
+        if(((View)get(a,"titleMenu")).getVisibility()==View.VISIBLE)return;
         String script=(String)get(a,"currentScript");Integer pc=(Integer)get(a,"currentPc");
         if(!Arrays.asList(SCRIPTS).contains(script)||pc==null)return;
         String expected=ORIGINAL_TEXT_SHA.get(script+":"+pc);require(expected!=null,"No independent original Unicode fixture for "+script+":"+pc);
         String actual=sha256(((TextView)get(a,"subtitle")).getText().toString());
         require(expected.equals(actual.toString()),"Original CP932 Unicode text mismatch "+script+":"+pc+" actual_sha="+actual+" expected_sha="+expected);
-        if(script.equals("ANNA_1_12")){String name=((TextView)get(a,"speaker")).getText().toString();require(name.equals(pc==2898?"\u674f\u5948":pc==3026?"\u967d\u83dc":""),"Original CP932 speaker mismatch at "+pc+": "+name);}
+        if(ORIGINAL_SPEAKER.containsKey(script+":"+pc)||script.equals("ANNA_1_12")){String name=((TextView)get(a,"speaker")).getText().toString();require(name.equals(ORIGINAL_SPEAKER.containsKey(script+":"+pc)?ORIGINAL_SPEAKER.get(script+":"+pc):pc==2898?"\u674f\u5948":pc==3026?"\u967d\u83dc":""),"Original CP932 speaker mismatch at "+pc+": "+name);}
     }
     interface Work{Object run()throws Exception;}static Object main(Instrumentation t,Work w){Object[] v={null};Throwable[] e={null};t.runOnMainSync(()->{try{v[0]=w.run();}catch(Throwable x){e[0]=x;}});if(e[0]!=null)throw new RuntimeException(e[0]);return v[0];}
     static Object get(Object o,String n)throws Exception{Field f=o.getClass().getDeclaredField(n);f.setAccessible(true);return f.get(o);}static void set(Object o,String n,Object v)throws Exception{Field f=o.getClass().getDeclaredField(n);f.setAccessible(true);f.set(o,v);}

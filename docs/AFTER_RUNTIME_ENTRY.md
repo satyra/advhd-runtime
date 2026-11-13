@@ -69,3 +69,7 @@ SceneUpdate::GalleryFlags现在采集全部1000..3999永久位，包含1008..101
 最终包旧Opening槽103在原用户root恢复，中文正文UTF8摘要通过；真实CO_01推进取得CG1500/1632和BGM09解锁后冷启动，鉴赏入口、CG差分/页1及8/锁定输入、BGM09播放位置推进与停止、返回标题再次通过。最新ARM五入口Unicode摘要用例1/1通过（19.89秒）；此前同轮gallery_runtime原资源用例2/2通过。六次自动/快速写入各保留五份完整记录通过。相关日志均位于本机round103-after-*、round103-gallery-*、round103-arm-*。
 
 最终设备8个阶段全部通过，原资源Rust独立用例共5项通过。原两份prefs与普通存档逐字节恢复，私有files为空，测试root/二进制/测试包及46个外置测试产物清理；本机证据保留。18个原封包名称、大小、日期与权限未变，真实root新指纹缓存保留（SHA256 172d74dc2852cec6365fe9d0c2e473bfd6a02df166032e8b169b9303832c49e3），最终82cd APK保留；Neko未触碰。清理证据：D:/codex/analysis/round103-final-cleanup.json。
+
+## round104 后续验证
+
+本页round103的“安娜仅14页”是当时验收边界。round104已完整执行安娜467页并在Android验证200/400页冷恢复、自然标题和完成记录；增加原第8号转场及页间执行预算保护。最新长程、其余角色和最终APK范围以 [AFTER_LONG_RUN_VALIDATION](AFTER_LONG_RUN_VALIDATION.md) 为准，不追改历史失败证据。

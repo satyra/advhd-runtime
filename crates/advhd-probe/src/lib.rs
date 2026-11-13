@@ -1367,7 +1367,7 @@ pub fn run_scene_probe_with_lazy_frames(
             // 37 -> 51CC20 and 39 -> 51CF40. Controller state only, no pixels.
             matches!(
                 index,
-                0 | 5..=7 | 9..=11 | 14..=17 | 22..=25 | 28 | 30..=32 | 36 | 37 | 38 | 39 | 100
+                0 | 5..=11 | 14..=17 | 22..=25 | 28 | 30..=32 | 36 | 37 | 38 | 39 | 100
                     ..=102
             ) || index == 13
         }
@@ -1375,8 +1375,7 @@ pub fn run_scene_probe_with_lazy_frames(
             if !matches!(
                 (index, style),
                 (
-                    0 | 5..=7
-                        | 9..=11
+                    0 | 5..=11
                         | 14..=17
                         | 22
                         | 23..=24
@@ -2055,8 +2054,10 @@ pub fn run_scene_probe_with_lazy_frames(
         *state = state.wrapping_mul(214013).wrapping_add(2531011);
         (*state >> 16) & 0x7fff
     }
-    // Includes host scheduling passes as well as WS2 dispatches.
-    // The budget covers the fixed opening overhead and grows with the bounded script range.
+    // Includes host scheduling passes as well as WS2 dispatches, excluding idle
+    // frames. Bounded probes keep a whole-run budget; an unbounded transferred
+    // story resets it only when the VM consumes an actual text page. Script
+    // transfers alone cannot keep a no-input loop alive indefinitely.
     let execution_budget = 4000
         + opening_instructions.range(..extended_stop).count() * 4
         + if transferred_text_limit.is_some() {
@@ -2302,9 +2303,13 @@ pub fn run_scene_probe_with_lazy_frames(
                     if matches!(
                         result,
                         TextAdvance::Resumed { .. } | TextAdvance::StillWaiting { .. }
-                    ) && !update(SceneUpdate::TextPageConsumed)
-                    {
-                        return false;
+                    ) {
+                        if !update(SceneUpdate::TextPageConsumed) {
+                            return false;
+                        }
+                        if transferred && transferred_text_limit.is_none() {
+                            execution_passes = 0;
+                        }
                     }
                     for event in advance_host.audio.playback.drain(..) {
                         on_audio(event);
@@ -2636,9 +2641,13 @@ pub fn run_scene_probe_with_lazy_frames(
             if matches!(
                 result,
                 TextAdvance::Resumed { .. } | TextAdvance::StillWaiting { .. }
-            ) && !update(SceneUpdate::TextPageConsumed)
-            {
-                return false;
+            ) {
+                if !update(SceneUpdate::TextPageConsumed) {
+                    return false;
+                }
+                if transferred && transferred_text_limit.is_none() {
+                    execution_passes = 0;
+                }
             }
             for event in audio.as_mut().unwrap().playback.drain(..) {
                 on_audio(event);
@@ -3471,6 +3480,9 @@ pub fn run_scene_probe_with_lazy_frames(
                 7 if pacing_scene && !vm.parallel_active() => {
                     Some(CapturedTransition::StaggeredHorizontalWipe)
                 }
+                // Keep unsupported parallel/non-presented combinations inside
+                // the composed-transition check below instead of plain Picture.
+                8 => Some(CapturedTransition::ReverseStaggeredHorizontalWipe),
                 9 => Some(CapturedTransition::StaggeredVerticalWipe),
                 10 => Some(CapturedTransition::ReverseStaggeredVerticalWipe),
                 11 => Some(CapturedTransition::VerticalSlide),
@@ -5464,6 +5476,125 @@ mod sample_image_tests {
 #[cfg(all(test, feature = "lua-menu"))]
 mod after_story_tests {
     use super::*;
+
+    fn run_original_after_to_title(selection: u8) {
+        let mut scope = ProbeScope::through_composited_transitions();
+        scope.retain_history_checkpoints = false;
+        scope.delegate_audio_playback = true;
+        let entry = StoryEntry::After {
+            selection,
+            permanent_flags: vec![1008, 1009, 1010, 1011, 1012, 3999],
+        };
+        let mut pages = 0;
+        let mut title_events = 0;
+        let mut animation_waits = 0;
+        let mut parallel_polls = 0;
+        let mut last_page = None;
+        let completion_flag = match selection {
+            1 => Some(1103),
+            2 => Some(1107),
+            3 => Some(1113),
+            4 => Some(1117),
+            5 => None,
+            _ => unreachable!(),
+        };
+        let mut completion_flag_observed = false;
+        let result = run_scene_probe_with_lazy_frames(
+            &OpeningFiles::from_env(),
+            scope,
+            &entry,
+            |text, wait, can_continue, _| {
+                let script = String::from_utf16(&text.script).unwrap();
+                assert!(can_continue, "unexpected bounded AFTER probe");
+                pages += 1;
+                eprintln!(
+                    "AFTER_PAGE selection={selection} page={pages} script={script} from=0x{:x} resume=0x{:x} line={}",
+                    wait.from, wait.next_pc, text.line_id
+                );
+                last_page = Some((script, wait.from, wait.next_pc));
+                true
+            },
+            |_| {},
+            |event| {
+                match event {
+                    SceneUpdate::PollParallelText {
+                        can_auto_advance,
+                        advance,
+                        ..
+                    } => {
+                        parallel_polls += 1;
+                        *advance = can_auto_advance;
+                    }
+                    SceneUpdate::AnimationWait { script, pc, .. } => {
+                        animation_waits += 1;
+                        eprintln!("AFTER_ANIMATION_WAIT selection={selection} script={script} pc=0x{pc:x}");
+                    }
+                    // Let the original animation/timer timeline finish. Text
+                    // Advance above is the only synthesized player gesture.
+                    SceneUpdate::PollAnimationWait { advance, .. } => *advance = false,
+                    SceneUpdate::GalleryFlags { flags } => {
+                        if completion_flag.is_some_and(|flag| flags.contains(&flag)) {
+                            completion_flag_observed = true;
+                        }
+                    }
+                    SceneUpdate::Choice {
+                        script,
+                        pc,
+                        options,
+                        ..
+                    } => {
+                        panic!(
+                            "AFTER requires an explicit choice at {script}:0x{pc:x}: {options:?}"
+                        );
+                    }
+                    SceneUpdate::TitleMenu { .. } => title_events += 1,
+                    _ => {}
+                }
+                true
+            },
+        );
+        eprintln!("AFTER_COMPLETE selection={selection} result={result} pages={pages} last_page={last_page:?} title_events={title_events} animation_waits={animation_waits} parallel_polls={parallel_polls} completion_flag={completion_flag:?} completion_flag_observed={completion_flag_observed}");
+        assert!(result);
+        assert!(pages > 14);
+        assert_eq!(
+            title_events, 1,
+            "AFTER must naturally request TITLE, not reach a truncated body or EVRET"
+        );
+        if completion_flag.is_some() {
+            assert!(completion_flag_observed);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires licensed original archives; executes actual ANNA AFTER to TITLE"]
+    fn original_anna_after_runs_to_natural_title() {
+        run_original_after_to_title(1);
+    }
+
+    #[test]
+    #[ignore = "requires licensed original archives; executes actual IYO AFTER to TITLE"]
+    fn original_iyo_after_runs_to_natural_title() {
+        run_original_after_to_title(2);
+    }
+
+    #[test]
+    #[ignore = "requires licensed original archives; executes actual CLAIRE AFTER to TITLE"]
+    fn original_claire_after_runs_to_natural_title() {
+        run_original_after_to_title(3);
+    }
+
+    #[test]
+    #[ignore = "requires licensed original archives; executes actual RIRI AFTER to TITLE"]
+    fn original_riri_after_runs_to_natural_title() {
+        run_original_after_to_title(4);
+    }
+
+    #[test]
+    #[ignore = "requires licensed original archives; executes actual GRAND AFTER to TITLE"]
+    fn original_grand_after_runs_to_natural_title() {
+        run_original_after_to_title(5);
+    }
+
     #[test]
     #[ignore = "requires licensed original archives; runs all five actual AFTER starts"]
     fn original_five_after_starts_execute_mainmenu_then_story_text() {

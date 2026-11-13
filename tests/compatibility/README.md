@@ -30,3 +30,10 @@ cargo run -p advhd-cli -- inspect-pna 'D:/你合法提取的资源/某个.pna'
 最初增量验证 WillV2 索引和 PNAP 索引/原始数据访问。后续已新增独立 PNG 像素解码测试，范围见 [PNG 像素报告](../../docs/compatibility/otohime-pixels-20261109.md)。音频解码、WS2/Lua 指令执行、剧情分支、渲染、播放、存读档及 Android 运行仍未实现，不能填写为通过。
 
 若实际样本出现新的索引、错误边界、编码或额外资源格式，先更新带 hash/偏移/来源的规格，再添加失败用例和实现；禁止为了让扫描显示成功而忽略错误。
+
+
+## AFTER 长程与 Unicode 回归
+
+round104新增 `generate_after_unicode_fixture.py`：输入合法原Rio1.arc、advhd-cli路径和本机输出路径，生成限定原ANNA_1_12样本的467页UTF8摘要、位置及短姓名，不分发完整对白。用法、原SHA门控、Rust五篇自然结束测试与Android分段冷恢复边界见 [AFTER_LONG_RUN_VALIDATION](../../docs/AFTER_LONG_RUN_VALIDATION.md)。
+
+独立外部输入边界回归不需要原资源：`python -B -m unittest discover -s tests/compatibility -p test_generate_after_unicode_fixture.py -v`。上方“首个增量”仅记录早期实现范围，当前实际功能应以相应阶段的设备验收记录为准。

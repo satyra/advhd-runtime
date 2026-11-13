@@ -27,6 +27,7 @@ pub enum CapturedTransition {
     StaggeredVerticalWipe,
     ReverseStaggeredVerticalWipe,
     StaggeredHorizontalWipe,
+    ReverseStaggeredHorizontalWipe,
     RolledWave,
     TileReveal,
     AdditiveFlash,
@@ -311,7 +312,10 @@ impl Frame {
                 self.staggered_vertical_wipe(next, progress, true)
             }
             CapturedTransition::StaggeredHorizontalWipe => {
-                self.staggered_horizontal_wipe(next, progress)
+                self.staggered_horizontal_wipe(next, progress, false)
+            }
+            CapturedTransition::ReverseStaggeredHorizontalWipe => {
+                self.staggered_horizontal_wipe(next, progress, true)
             }
             CapturedTransition::RolledWave => self.rolled_wave_transition(next, progress),
             CapturedTransition::TileReveal => self.tile_reveal(next, progress),
@@ -484,7 +488,8 @@ impl Frame {
         frame
     }
 
-    fn staggered_horizontal_wipe(&self, next: &Self, progress: f32) -> Self {
+    /// Effects 7/8 reveal opposite ends of the row strips in opposite order.
+    fn staggered_horizontal_wipe(&self, next: &Self, progress: f32, reverse: bool) -> Self {
         let mut frame = next.clone();
         let width = self.width as usize;
         let height = self.height as usize;
@@ -494,8 +499,13 @@ impl Frame {
         for i in 0..count {
             let start = i * stripe;
             let end = ((i + 1) * stripe).min(height);
-            let uncovered = step.saturating_sub(i).min(end - start);
-            let pixels = (start + uncovered) * width..end * width;
+            let index = if reverse { count - 1 - i } else { i };
+            let uncovered = step.saturating_sub(index).min(end - start);
+            let pixels = if reverse {
+                start * width..(end - uncovered) * width
+            } else {
+                (start + uncovered) * width..end * width
+            };
             frame.argb[pixels.clone()].copy_from_slice(&self.argb[pixels]);
         }
         frame
@@ -1897,6 +1907,49 @@ mod tests {
         assert_eq!(&reversed.argb[735..738], &[9, 5, 5]);
         assert_eq!(&reversed.argb[751..754], &[9, 5, 9]);
         assert_eq!(&reversed.argb[768..], &[9; 512]);
+    }
+
+    #[test]
+    fn reverse_horizontal_stagger_matches_original_effect8_rectangles() {
+        let mut old = Frame::black(1280, 720);
+        for (y, row) in old.argb.as_chunks_mut::<1280>().0.iter_mut().enumerate() {
+            row.fill(0xff000000u32.cast_signed() + y as i32);
+        }
+        let mut next = Frame::black(1280, 720);
+        next.argb.fill(0xffffffffu32.cast_signed());
+        let evidence =
+            include_str!("../../../tests/compatibility/ws2-transition-effect8-evidence.txt");
+        for line in evidence.lines().filter(|line| !line.starts_with('#')) {
+            let (elapsed, rectangles) = line.split_once(' ').unwrap();
+            let elapsed: u32 = elapsed.parse().unwrap();
+            let rectangles: Vec<(usize, usize)> = rectangles
+                .split(',')
+                .filter(|item| !item.is_empty() && *item != "-")
+                .map(|item| {
+                    let (y, height) = item.split_once(':').unwrap();
+                    (y.parse().unwrap(), height.parse().unwrap())
+                })
+                .collect();
+            let result = old.compose_transition(
+                &next,
+                super::CapturedTransition::ReverseStaggeredHorizontalWipe,
+                elapsed as f32 / 1000.0,
+            );
+            for (y, row) in result.argb.as_chunks::<1280>().0.iter().enumerate() {
+                let old_visible = rectangles
+                    .iter()
+                    .any(|&(top, height)| (top..top + height).contains(&y));
+                let expected = if old_visible {
+                    old.argb[y * 1280]
+                } else {
+                    next.argb[y * 1280]
+                };
+                assert!(
+                    row.iter().all(|&pixel| pixel == expected),
+                    "tick={elapsed}, y={y}"
+                );
+            }
+        }
     }
 
     #[test]
