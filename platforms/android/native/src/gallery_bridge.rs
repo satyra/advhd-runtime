@@ -1,0 +1,152 @@
+use crate::bridge::{audio_play_event, frame_array, menu_array, throw};
+use advhd_probe::gallery_runtime::{GalleryCommand, GalleryPosition, GalleryRuntime};
+use jni::{
+    objects::{JObject, JString},
+    sys::{jfloat, jint, jintArray, jstring},
+    JNIEnv,
+};
+use std::{cell::RefCell, collections::BTreeSet, path::Path};
+
+thread_local! {
+ static CURRENT:RefCell<Option<GalleryRuntime>>=const{RefCell::new(None)};
+ static POSITION:RefCell<GalleryPosition>=RefCell::new(GalleryPosition::default());
+}
+fn command_event(command: GalleryCommand) -> String {
+    match command {
+        GalleryCommand::None => String::new(),
+        GalleryCommand::Transition(ms) => format!("E\t{ms}"),
+        GalleryCommand::ReturnToEntry {
+            music,
+            transition_ms,
+        } => {
+            let mut event = format!("E\t{transition_ms}");
+            if let Some(music) = music {
+                event.push('\n');
+                event.push_str(&audio_play_event(music));
+            }
+            event
+        }
+        GalleryCommand::Close {
+            restart_title_music,
+        } => format!("CLOSE\t{restart_title_music}"),
+        GalleryCommand::Quit => "QUIT".into(),
+        GalleryCommand::StopBgm { fade_ms } => format!("F\tsystembgm\t{fade_ms}"),
+        GalleryCommand::Play(track) => audio_play_event(track),
+        GalleryCommand::Enter {
+            music,
+            stop_fade_ms,
+            transition_ms,
+        } => format!(
+            "E\t{transition_ms}\nF\tbgm\t{stop_fade_ms}\n{}",
+            audio_play_event(music)
+        ),
+    }
+}
+fn with_gallery<T>(f: impl FnOnce(&mut GalleryRuntime) -> Result<T, String>) -> Result<T, String> {
+    CURRENT.with(|state| f(state.borrow_mut().as_mut().ok_or("Gallery is not open")?))
+}
+fn string_result(env: &mut JNIEnv, result: Result<String, String>) -> jstring {
+    match result.and_then(|value| {
+        env.new_string(value)
+            .map(|v| v.into_raw())
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(value) => value,
+        Err(error) => {
+            throw(env, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGalleryOpen(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    flags: JString,
+) -> jstring {
+    let result = (|| {
+        let root: String = env.get_string(&root).map_err(|e| e.to_string())?.into();
+        let flags: String = env.get_string(&flags).map_err(|e| e.to_string())?.into();
+        let flags = flags
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<u16>().map_err(|e| e.to_string()))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let (gallery, command) =
+            GalleryRuntime::open(Path::new(&root), flags, POSITION.with(|p| *p.borrow()))?;
+        CURRENT.with(|state| *state.borrow_mut() = Some(gallery));
+        let event = command_event(command);
+        Ok(event)
+    })();
+    string_result(&mut env, result)
+}
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGalleryAction(
+    mut env: JNIEnv,
+    _: JObject,
+    action: jint,
+) -> jstring {
+    string_result(
+        &mut env,
+        with_gallery(|g| g.action(action).map(command_event)),
+    )
+}
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGalleryPointer(
+    mut env: JNIEnv,
+    _: JObject,
+    kind: jint,
+    x: jfloat,
+    _y: jfloat,
+) -> jstring {
+    let result = with_gallery(|g| match kind {
+        1 => g.action(-1),
+        2 => g.wheel(x),
+        _ => Err(format!("Unknown gallery pointer event {kind}")),
+    })
+    .map(command_event);
+    string_result(&mut env, result)
+}
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGalleryInfo(
+    mut env: JNIEnv,
+    _: JObject,
+) -> jstring {
+    string_result(&mut env, with_gallery(|g| Ok(g.info())))
+}
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGalleryFrame(
+    mut env: JNIEnv,
+    _: JObject,
+) -> jintArray {
+    match with_gallery(|g| frame_array(&mut env, g.presentation.frame.clone())) {
+        Ok(v) => v,
+        Err(e) => {
+            throw(&mut env, e);
+            std::ptr::null_mut()
+        }
+    }
+}
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGalleryButtons(
+    mut env: JNIEnv,
+    _: JObject,
+) -> jintArray {
+    match with_gallery(|g| menu_array(&mut env, g.presentation.buttons.clone())) {
+        Ok(v) => v,
+        Err(e) => {
+            throw(&mut env, e);
+            std::ptr::null_mut()
+        }
+    }
+}
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGalleryClose(_: JNIEnv, _: JObject) {
+    CURRENT.with(|state| {
+        if let Some(gallery) = state.borrow_mut().take() {
+            POSITION.with(|p| *p.borrow_mut() = gallery.position());
+        }
+    });
+}

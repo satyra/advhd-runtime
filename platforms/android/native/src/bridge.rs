@@ -300,6 +300,14 @@ fn start(
                     }
                 },
                 |update| {
+                    if let advhd_probe::SceneUpdate::GalleryFlags { flags } = &update {
+                        let value = flags
+                            .iter()
+                            .map(u16::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        return events.send((format!("GAL\t{value}"), None)).is_ok();
+                    }
                     if matches!(&update, advhd_probe::SceneUpdate::TextPageConsumed) {
                         // This deterministic text effect has no journal identity.
                         return events.send(("VC".into(), None)).is_ok();
@@ -896,6 +904,9 @@ fn start(
                             replay_history_page.borrow_mut().take();
                             events.send(("I".into(), None)).is_ok()
                         }
+                        advhd_probe::SceneUpdate::GalleryFlags { .. } => {
+                            unreachable!("gallery progress handled before journal")
+                        }
                         advhd_probe::SceneUpdate::TitleMenu {
                             completed_anna,
                             frame,
@@ -1050,6 +1061,7 @@ fn send_snapshot(events: &QuietEvents, journal: &Journal, kind: &str) {
 fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
     use advhd_probe::SceneUpdate::*;
     match update {
+        GalleryFlags { .. } => unreachable!("gallery progress has no journal identity"),
         TextPageConsumed => unreachable!("text effect has no journal identity"),
         AnimationInputAccepted => unreachable!("input effect has no journal identity"),
         Capture { .. } => "capture".into(),
@@ -1244,7 +1256,7 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeAudioSample(
     }
 }
 
-fn audio_play_event(track: advhd_probe::AudioPlayback) -> String {
+pub(crate) fn audio_play_event(track: advhd_probe::AudioPlayback) -> String {
     format!(
         "A\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         track.slot,
@@ -1330,7 +1342,7 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeSystemSound(
     }
 }
 
-fn throw(env: &mut JNIEnv<'_>, message: String) {
+pub(crate) fn throw(env: &mut JNIEnv<'_>, message: String) {
     // If allocating the Java exception fails, JNI already leaves an exception
     // pending. Never unwind through the JNI ABI.
     let _ = env.throw_new("java/lang/IllegalStateException", message);
@@ -1425,7 +1437,10 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativePoll(
 }
 /// Consume the frame paired with the most recent visual or text event. Header: width,
 /// height; remaining integers are ARGB. No commercial resources in APK.
-fn frame_array(env: &mut JNIEnv, frame: advhd_probe::Frame) -> Result<jintArray, String> {
+pub(crate) fn frame_array(
+    env: &mut JNIEnv,
+    frame: advhd_probe::Frame,
+) -> Result<jintArray, String> {
     let len = i32::try_from(frame.argb.len() + 2).map_err(|e| e.to_string())?;
     let array = env.new_int_array(len).map_err(|e| e.to_string())?;
     env.set_int_array_region(&array, 0, &[frame.width as i32, frame.height as i32])
@@ -1681,7 +1696,7 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStop(mut env: JNI
     }
 }
 
-fn menu_array(
+pub(crate) fn menu_array(
     env: &mut JNIEnv,
     buttons: Vec<advhd_probe::MenuButton>,
 ) -> Result<jintArray, String> {

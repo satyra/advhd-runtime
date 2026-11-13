@@ -16,3 +16,6 @@ mod quiet_events;
 
 #[cfg(any(target_os = "android", test))]
 mod resource_cache;
+
+#[cfg(target_os = "android")]
+mod gallery_bridge;

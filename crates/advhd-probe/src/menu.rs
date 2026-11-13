@@ -2,12 +2,14 @@ use std::path::Path;
 
 use crate::{read_streamed_resource, Frame};
 
+#[derive(Clone)]
 pub struct MenuSprite {
     pub x: i32,
     pub y: i32,
     pub frame: Frame,
 }
 
+#[derive(Clone)]
 pub struct MenuButton {
     pub action: i32,
     pub bounds: [i32; 4],

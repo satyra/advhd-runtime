@@ -75,6 +75,14 @@ class MainActivity : Activity() {
     private external fun nativeGlyphDelay(percent: Int): Int
     private external fun nativeSystemArtwork(root: String, title: Boolean): IntArray
     private external fun nativeMenu(root: String, title: Boolean): IntArray
+    private external fun nativeGalleryOpen(root: String, flags: String): String
+    private external fun nativeGalleryAction(action: Int): String
+    private external fun nativeGalleryPointer(kind: Int, x: Float, y: Float): String
+    private external fun nativeGalleryFrame(): IntArray
+    private external fun nativeGalleryButtons(): IntArray
+    private external fun nativeGalleryInfo(): String
+    private external fun nativeGalleryClose()
+
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var status: TextView
     private lateinit var subtitle: TextView
@@ -803,6 +811,66 @@ class MainActivity : Activity() {
             .showWithMouse(true)
     }
 
+    private fun showGallery() {
+        if (settingsOpen) return
+        val root = gameRoot.absolutePath
+        val flags = settings.getStringSet("gallery_flags_v1", emptySet()).orEmpty().sorted().joinToString(",")
+        val initial = try { nativeGalleryOpen(root, flags) } catch (e: IllegalStateException) {
+            status.text = "鉴赏加载失败：${e.message}"
+            return
+        }
+        val dialog = android.app.Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen)
+        var closed = false
+        var restartTitleMusic = true
+        fun close() {
+            if (!closed) { closed = true; dialog.dismiss() }
+        }
+        lateinit var view: OriginalGalleryView
+        fun applyResult(result: String) {
+            for (event in result.lines()) when {
+                event.startsWith("CLOSE\t") -> { restartTitleMusic = event.substringAfter('\t').toBooleanStrict(); close() }
+                event == "QUIT" -> confirmAction(0, "退出游戏？", "退出", ::finish)
+                event.startsWith("F\t") -> stopAudio(event)
+                event.startsWith("A\t") -> playAudio(event)
+                event.startsWith("E\t") -> view.enter(nativeEffectDuration(event.substringAfter('\t').toLong()))
+            }
+            if (!closed) view.refresh(nativeGalleryFrame(), nativeGalleryButtons(), nativeGalleryInfo())
+        }
+        fun action(value: Int) {
+            try {
+                playSystemCue("ok")
+                applyResult(nativeGalleryAction(value))
+            } catch (e: IllegalStateException) {
+                android.util.Log.e("AdvHDGallery", "Gallery action=$value failed", e)
+                AlertDialog.Builder(this).setMessage("鉴赏操作失败：${e.message}").setPositiveButton("确定", null).show()
+            }
+        }
+        view = OriginalGalleryView(this, ::action) { kind, x, y ->
+            try { applyResult(nativeGalleryPointer(kind, x, y)) }
+            catch (e: IllegalStateException) {
+                android.util.Log.e("AdvHDGallery", "Gallery pointer failed", e)
+                status.text = "鉴赏操作失败：${e.message}"
+            }
+        }
+        dialog.setContentView(view)
+        dialog.setOnKeyListener { _, key, event ->
+            if (key == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                action(-1); true
+            } else false
+        }
+        dialog.setOnDismissListener {
+            nativeGalleryClose()
+            settingsOpen = false
+            if (restartTitleMusic) audioSlots["systembgm"]?.let(::releaseVoice)
+            showTitleWithMusic(restartTitleMusic)
+            android.util.Log.d("AdvHDGallery", "Closed to title")
+        }
+        settingsOpen = true
+        applyResult(initial)
+        dialog.show()
+        virtualMouse.attach(requireNotNull(dialog.window))
+    }
+
     private fun titleAction(action: Int) {
         when (action) {
             100 -> startGame()
@@ -810,6 +878,7 @@ class MainActivity : Activity() {
                 .maxByOrNull { saves.getLong(checkpointKey(it, "date"), 0L) }?.let(::loadCheckpoint)
             101 -> showSettings(5)
             102 -> showSettings()
+            103 -> showGallery()
             104 -> confirmAction(0, "退出游戏？", "退出", ::finish)
         }
     }
@@ -1594,6 +1663,14 @@ class MainActivity : Activity() {
                                 status.text = "正在继续演出…"
                             }
                         }
+                        "GAL" -> {
+                            val flags = settings.getStringSet("gallery_flags_v1", emptySet()).orEmpty().toMutableSet()
+                            val changed = flags.addAll(event.substringAfter('\t').split(',').filter { it.isNotEmpty() })
+                            if (changed) {
+                                check(settings.edit().putStringSet("gallery_flags_v1", flags).commit()) { "鉴赏记录保存失败" }
+                                android.util.Log.d("AdvHDGallery", "Progress persisted flags=${flags.size}")
+                            }
+                        }
                         "Y" -> {
                             status.text = "正在校验游戏资源… ${event.substringAfter('\t')}%"
                         }
@@ -1887,7 +1964,7 @@ class MainActivity : Activity() {
         scene.addView(skipIndicator, FrameLayout.LayoutParams(-1, -1))
         titleMenu = OriginalMenu(this, { action ->
             when (action) {
-                100, 102, 104 -> true
+                100, 102, 103, 104 -> true
                 101 -> checkpointPc(0) != null || (1..90).any { checkpointPc(it) != null }
                 110 -> (1..90).any { checkpointPc(it) != null }
                 else -> false
@@ -1953,7 +2030,9 @@ class MainActivity : Activity() {
         virtualMouse.attach(window)
     }
 
-    private fun showTitle() {
+    private fun showTitle() = showTitleWithMusic(true)
+
+    private fun showTitleWithMusic(restartMusic: Boolean) {
         val title = titleBackground ?: return
         background.setImageBitmap(title)
         background.contentDescription = "原版标题画面"
@@ -1994,7 +2073,7 @@ class MainActivity : Activity() {
                 background.postOnAnimation {
                     if (titleEntrance !== animation) return@postOnAnimation
                     try {
-                        playAudio(entrance[1], systemCue = true)
+                        if (restartMusic) playAudio(entrance[1], systemCue = true)
                     } catch (e: java.io.IOException) {
                         android.util.Log.w("AdvHDMenu", "Title music could not be opened", e)
                     }

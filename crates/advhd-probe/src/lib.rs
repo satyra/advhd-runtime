@@ -1,7 +1,15 @@
 //! Development-only original-opening regression probe, not a production game host.
 //! The same CPU fixtures run in desktop tests and the Android subtitle probe.
 mod blur;
+#[cfg(feature = "lua-menu")]
+pub mod cg_browser;
 mod frame;
+#[cfg(feature = "lua-menu")]
+pub mod gallery;
+#[cfg(feature = "lua-menu")]
+pub mod gallery_runtime;
+#[cfg(feature = "lua-menu")]
+pub mod gallery_screen;
 #[cfg(feature = "lua-menu")]
 mod lua_menu;
 mod menu;
@@ -439,6 +447,11 @@ pub fn run_opening_scene_probe_with_audio(
 /// Scene frames are composed only when requested by the host. Hosts may
 /// suppress intermediate pictures and pacing during checkpoint replay.
 pub enum SceneUpdate<'a> {
+    /// Current true flags queried by the original CG/music gallery and CG_PAGE.
+    /// The host retains discoveries across playthroughs and checkpoint replay.
+    GalleryFlags {
+        flags: &'a [u16],
+    },
     Capture {
         render: &'a dyn Fn() -> Frame,
     },
@@ -562,6 +575,72 @@ pub enum SceneUpdate<'a> {
     /// Pacing newly exposed animation waits outside the old effect loop.
     /// Legacy J1 replays exclude this new observation.
     AnimationTick(u32),
+}
+
+// Original menu_gallery GetBgmFlag/GetCgFlag and Rio/CG_PAGE.ws2 respectively.
+const GALLERY_FLAG_RANGES: [(usize, usize); 3] = [(1030, 1052), (1500, 1586), (1620, 2224)];
+const GALLERY_FLAG_COUNT: usize = 22 + 86 + 604;
+
+fn gallery_flags_changed(flags: &[bool], previous: &[bool; GALLERY_FLAG_COUNT]) -> bool {
+    let mut offset = 0;
+    for (start, end) in GALLERY_FLAG_RANGES {
+        let count = end - start;
+        if flags[start..end] != previous[offset..offset + count] {
+            return true;
+        }
+        offset += count;
+    }
+    false
+}
+
+fn capture_gallery_flags(flags: &[bool], previous: &mut [bool; GALLERY_FLAG_COUNT]) -> Vec<u16> {
+    let mut offset = 0;
+    let mut unlocked = Vec::new();
+    for (start, end) in GALLERY_FLAG_RANGES {
+        let count = end - start;
+        previous[offset..offset + count].copy_from_slice(&flags[start..end]);
+        unlocked.extend(
+            (start..end)
+                .filter(|&index| flags[index])
+                .map(|index| index as u16),
+        );
+        offset += count;
+    }
+    unlocked
+}
+
+#[cfg(test)]
+mod gallery_flag_tests {
+    use super::*;
+
+    #[test]
+    fn script_flag_writes_report_only_original_gallery_queries() {
+        let body = [
+            0x0b, 0x06, 0x04, 1, // BGM01: 1030.
+            0x0b, 0xdc, 0x05, 1, // EV_CO01 group: 1500.
+            0x0e, 0x60, 0x06, 2, 0, 1, // CG differences: 1632..1634.
+            0x0b, 0xe7, 0x03, 1, // Message skip 999 is unrelated.
+            0x0b, 0x06, 0x04, 0, // A subsequent clear remains observable.
+        ];
+        let program = advhd_vm::NativeProgram::decode(&body, 8).unwrap();
+        let mut vm = advhd_vm::NativeControlVm::new(&program, vec![false; 4000], 0).unwrap();
+        let mut previous = [false; GALLERY_FLAG_COUNT];
+        assert!(capture_gallery_flags(vm.flags(), &mut previous).is_empty());
+        for expected in [vec![1030], vec![1030, 1500], vec![1030, 1500, 1632, 1633]] {
+            vm.step().unwrap();
+            assert!(gallery_flags_changed(vm.flags(), &previous));
+            assert_eq!(capture_gallery_flags(vm.flags(), &mut previous), expected);
+            assert!(!gallery_flags_changed(vm.flags(), &previous));
+        }
+        vm.step().unwrap();
+        assert!(!gallery_flags_changed(vm.flags(), &previous));
+        vm.step().unwrap();
+        assert!(gallery_flags_changed(vm.flags(), &previous));
+        assert_eq!(
+            capture_gallery_flags(vm.flags(), &mut previous),
+            [1500, 1632, 1633]
+        );
+    }
 }
 
 /// Publish a stable, replayable wait boundary before polling its input. The
@@ -1849,7 +1928,20 @@ pub fn run_opening_scene_probe_with_lazy_frames(
     let mut pna_wait_pc = 0;
     let mut animation_wait_pc = 0;
     let mut published_animation_input = None;
+    let mut gallery_flags = [false; GALLERY_FLAG_COUNT];
+    if !update(SceneUpdate::GalleryFlags {
+        flags: &capture_gallery_flags(vm.control().flags(), &mut gallery_flags),
+    }) {
+        return false;
+    }
     while execution_passes < execution_budget {
+        if gallery_flags_changed(vm.control().flags(), &gallery_flags)
+            && !update(SceneUpdate::GalleryFlags {
+                flags: &capture_gallery_flags(vm.control().flags(), &mut gallery_flags),
+            })
+        {
+            return false;
+        }
         update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
         if !callback_session && vm.has_pna_callbacks() {
             callback_session = true;

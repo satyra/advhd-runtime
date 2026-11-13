@@ -1069,3 +1069,25 @@ E2FF＋v4继续通过round95原J1两类直接冷读（原正文交接回调、�
 补充验收：使用round99原J4 XML、原内容/hash及原ARC字节直接冷读，不先另存，T/W/after、两次决策及PC2323通过；新夹具元数据变化触发38,446ms重新校验，后续命中。最新ARM缓存单测1项通过（用例内覆盖上述失效组合）；主机native26项及fmt/Clippy通过。真实游戏资源以符号链接夹具加两份替换脚本完成上述组合测试，原未修改CO_01另测，不冒称原剧情本身具有构造PNA交叉。
 
 设备限定LD index10 `advhd-runtime-qa-20261111` / `emulator-5574` / `005e2fff`，Neko未操作。本轮独立备份的原prefs逐字节恢复，测试包及私有测试文件/目录清理，测试资源指纹缓存删除；原资源未修改，保留新主APK。清理后原资源首次仍需完整建立缓存一次。汇总证据`D:/codex/analysis/round100-android-cache-summary.json`；原资源、夹具及设备日志只留本机。鉴赏本轮仅审查状态，没有接入实现。
+
+### round101 原版鉴赏入口、CG与音乐
+
+用户授权接入鉴赏，本轮接通独立GalleryTitle入口、CG分页及差分、音乐试听与持久解锁。场景回想沿用用户要求跳过；AFTER独立后日谈场景选择尚未接入，不冒称完整EXTRA所有内容已支持。参数和证据边界见[鉴赏规格](../GALLERY_PARAMETERS.md)。
+
+先执行原menu_gallery.lua/LegacyGame.lua回调，记录60个按钮完整参数与原命中区域；原CG_PAGE动态解析86组/604差分，读取每个原flag和PNG引用，不把PNA子图或文件名排序猜成差分。共享Rust负责所有鉴赏状态、布局与操作，JNI/Kotlin只适配窗口、像素、音频及持久存储。剧情原0x0B旗标驱动解锁，1030..1051、1500..1585、1620..2223共712个受测旗标；GAL事件在journal处理前独立发布，不改J1–J4身份或已有存档算法。
+
+原CO_01实际产生并持久保存{1500,1632,1038}：前两个是CG组与差分，PC0x1B6 bytes0B0E0401写1038对应BGM09。强制结束进程后保留，真实EXTRA按钮进入原入口，再进入CG/音乐；CG点击推进至已解锁差分尾返回、未解锁拒绝、页1/8、CG页码同进程保留、浏览器→列表→入口的BACK及TITLE直接返游戏标题均通过。BGM09实际MediaPlayer播放、500ms播放位置推进、停止200ms淡出释放通过。另用明确种子旗标1620/1632验证两张非相邻原序差分，1030验证额外BGM01控件，二者不作为真实剧情获取证据。
+
+最终含影片APK为`12debd017b6a2365b1bebfefa0451fc92789441d27aef5b2224fba8d828ebc82`。早期`5618e390...`候选使用AdvHD.cmv同名美术、直接进入CG；仅保留其诊断通过，不归入最终还原声明。复核中发现本地ArcFileName.local.lua为修改稿，改为从Script.arc提取原字节码直接执行，所有SYS图库路由证实为SysGraphic.arc；同名PNA元数据相同但真实像素不同。独立GalleryTitle原300ms及返回分支也用真实Lua/原mainmenu复核，纠正只看常量与跳转导致的错误判断。
+
+原CGPageInit三态oracle确认有效组锁/解锁均显示金边，空位隐藏；已修初稿的漏金边与空位误画装饰。选中按钮normal/focused均使用原act图。kind1原生矩形命中；kind0原alpha阈值0.01，本样本全部kind0命中记录全像素高于阈值，矩形等价。入口300ms与子菜单500ms按演出速度淡入并暂禁点击；原页面独立滑动、logo动画未逐帧复现，不扩大演出还原声明。
+
+验证：默认工作区437通过、0失败、92外部测试默认忽略；工作区Clippy通过。最终ARM带lua-menu回调/标题2项、screen1项、旗标1项通过；CG viewport/action 2项与真实86组/604张逐张PNG解码1项通过，后者耗时209.36秒。首次严格PNG解析遇到原8字节对齐尾填充失败，复用已有decode_sample_png后重跑；不是放宽任意PNG尾数据。最初ARM Clippy提示test模块位置，移到文件尾后全部目标-D warnings通过，不改生产逻辑。证据`round101-workspace.log`、`round101-clippy.log`、`round101-arm-clippy-final.log`、`round101-unlock-arm-final-gallery-driver.log`、`round101-unlock-arm-allcg.log`、`round101-unlock-final-cold.log`。
+
+设备原game缺Chip8.arc，全部604张测试在隔离临时root补本机合法原Chip8（633MB，SHA核对），其它文件链接原资源；测试后已清理该root及binary，未向用户当前game添加文件。因此其他角色的相关CG仍要求完整原图包，不能把全部解码验证称为所有资源已安装。新增原包会改变内容指纹，需要与存档资源一致性一并处理，本轮未悄悄绕过该校验。
+
+最终截图验收补充：最初第8页截图抓到上一帧，修正仪器等待OnDraw完成与两次vsync后重跑真实剧情prepare和冷启动cold；空槽203与nativeGalleryFrame抽样核对1969个匹配点，最终视觉确认紫色8、两有效锁框及其余空槽。证据round101-unlock-render-sync-prepare.log、round101-unlock-render-sync-cold.log及截图sidecar，不用旧帧证明最终显示。
+
+旧round99 J4原XML直接冷读，未重新保存：T90/W88/after89完整冻结图与JPEG、八秒留屏、两次决策及PC2323通过；源XML SHA256前后均5100dd9e5e4c08d9c63f7368533746ce6dc0fcd1c34120d3eb17b2e315e7bbf9。证据round101-unlock-legacy99-pna-driver.log。
+
+最终仅操作LD index10 advhd-runtime-qa-20261111 / emulator-5574 / 005e2fff，未操作Neko。两份最初prefs逐字节恢复并核验；卸载测试包，清理本轮私有夹具、临时ARM程序、604资源root、旧J4测试缓存及18个外部截图/JSON，证据留本机。保留12de最终主APK，原资源未改且仍缺Chip8。本轮测试生成的资源指纹缓存已清理，首次启动需重新完整校验一次；旧用户鉴赏记录仍需继续剧情或重放旧档收集，不保留测试种子解锁。详见round101-unlock-final-cleanup.json及round101-unlock-report.md。
