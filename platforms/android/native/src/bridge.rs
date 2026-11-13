@@ -132,17 +132,20 @@ fn start(
             if !fingerprinted.get() {
                 native_progress("fingerprint start at first callback registration");
                 let fingerprint_started = Instant::now();
-                let fingerprint = resource_fingerprint(Path::new(&root), |percent| {
-                    events.send((format!("Y\t{percent}"), None)).map_err(|_| {
-                        std::io::Error::new(
+                let (fingerprint, cached) =
+                    crate::resource_cache::load_or_compute(Path::new(&root), || {
+                        resource_fingerprint(Path::new(&root), |percent| {
+                            events.send((format!("Y\t{percent}"), None)).map_err(|_| {
+                                std::io::Error::new(
                             std::io::ErrorKind::Interrupted,
                             "checkpoint resource fingerprint canceled: event receiver closed",
                         )
+                            })
+                        })
                     })
-                })
-                .expect("checkpoint resource fingerprint");
+                    .expect("checkpoint resource fingerprint");
                 native_progress(&format!(
-                    "fingerprint end elapsed_ms={}",
+                    "fingerprint end elapsed_ms={} cached={cached}",
                     fingerprint_started.elapsed().as_millis()
                 ));
                 journal

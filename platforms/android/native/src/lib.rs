@@ -13,3 +13,6 @@ mod replay_journal;
 
 #[cfg(any(target_os = "android", test))]
 mod quiet_events;
+
+#[cfg(any(target_os = "android", test))]
+mod resource_cache;
