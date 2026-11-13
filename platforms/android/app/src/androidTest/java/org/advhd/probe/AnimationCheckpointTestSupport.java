@@ -26,7 +26,7 @@ final class AnimationCheckpointTestSupport {
         File dir=new File(t.getTargetContext().getFilesDir(),name);
         if(cold)require(dir.isDirectory(),"Cold fixture absent: "+name);
         else {require(!dir.exists(),"Fixture already exists: "+name);Files.createDirectory(dir.toPath());
-            for(File f:((File)get(a,"gameRoot")).listFiles())if(f.isFile()&&!f.getName().equals("AdvHD.cmv")&&!f.getName().equals("Rio.arc"))Files.createSymbolicLink(new File(dir,f.getName()).toPath(),f.toPath());
+            for(File f:((File)get(a,"gameRoot")).listFiles())if(f.isFile()&&!f.getName().startsWith(".")&&!f.getName().equals("AdvHD.cmv")&&!f.getName().equals("Rio.arc"))Files.createSymbolicLink(new File(dir,f.getName()).toPath(),f.toPath());
             Files.copy(new File(opening).toPath(),new File(dir,"AdvHD.cmv").toPath(),StandardCopyOption.COPY_ATTRIBUTES);
             Files.copy(new File(calls).toPath(),new File(dir,"Rio.arc").toPath(),StandardCopyOption.COPY_ATTRIBUTES);
         }

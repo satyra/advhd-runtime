@@ -196,7 +196,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 .map_err(PnaPlaybackError::Name)?;
             (!target.is_empty()).then_some(target)
         };
-        if self.callback_active_context() && (callback.is_some() || p.mode != 1) {
+        // Original scheduler permits a new input-accepting type10 wait in a
+        // callback batch. Legacy replay profiles have no type0 input contract.
+        let callback_wait_mode = p.mode == 1 || (p.mode == 2 && self.pna_session.input_enabled);
+        if self.callback_active_context() && (callback.is_some() || !callback_wait_mode) {
             return Err(PnaPlaybackError::Play(PnaPlayError::UnsupportedParameters));
         }
         if callback.is_none() && p.mode == 3 {

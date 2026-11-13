@@ -129,6 +129,8 @@ enum FixtureKind {
     Movie,
     PnaDuringText,
     PnaBeforeText,
+    PnaInputDuringText,
+    PnaInputBeforeText,
     AnimationDuringText,
     AnimationBeforeText,
     AnimationBeforeTextEarly,
@@ -138,7 +140,18 @@ enum FixtureKind {
 fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixture, usize) {
     let pna_wait = matches!(
         timer,
-        FixtureKind::PnaDuringText | FixtureKind::PnaBeforeText
+        FixtureKind::PnaDuringText
+            | FixtureKind::PnaBeforeText
+            | FixtureKind::PnaInputDuringText
+            | FixtureKind::PnaInputBeforeText
+    );
+    let input_pna = matches!(
+        timer,
+        FixtureKind::PnaInputDuringText | FixtureKind::PnaInputBeforeText
+    );
+    let before_pna = matches!(
+        timer,
+        FixtureKind::PnaBeforeText | FixtureKind::PnaInputBeforeText
     );
     let animation = matches!(
         timer,
@@ -181,7 +194,7 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     }
     assert_eq!(original_animation_counts, [9, 4]);
     assert_eq!(body[0x27b], 0x52);
-    if timer == FixtureKind::PnaBeforeText || before_animation {
+    if before_pna || before_animation {
         let original_load =
             advhd_script::native_graphics::GraphicsLoadParameters::parse(&body[0x21e..0x23e])
                 .unwrap();
@@ -227,14 +240,18 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     playback.push(2);
     playback.extend(if autoremove {
         &b"AUTOREMOVE\0\x19\x06"[..]
-    } else if timers || timer == FixtureKind::PnaBeforeText || before_animation {
+    } else if timers || before_pna || before_animation {
         &b"CALLBACK_TEST\0\x19"[..]
     } else {
         &b"CALLBACK_TEST\0\x19\x06"[..]
     });
-    if timers || timer == FixtureKind::PnaBeforeText || before_animation {
-        if timer == FixtureKind::PnaBeforeText {
-            playback.extend(pna_play_on(b"st03", b"st03_OLD", 3.0));
+    if timers || before_pna || before_animation {
+        if before_pna {
+            playback.extend(pna_play_on(
+                b"st03",
+                b"st03_OLD",
+                if input_pna { 6.0 } else { 3.0 },
+            ));
         }
         if before_animation {
             playback.extend(animation_wait(b"st03", b"OLD", 2));
@@ -288,7 +305,23 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         callback.extend(timer_wait(b"new"));
     }
     if pna_wait {
-        callback.extend(pna_play(b"st02_ANIME", 2.0));
+        let mut play = pna_play(b"st02_ANIME", if input_pna { 12.0 } else { 2.0 });
+        if input_pna {
+            let mode_offset = play.len() - 2;
+            play[mode_offset] = 2;
+            let parameters = PnaPlayParameters::parse(&play[1..]).unwrap();
+            assert_eq!(
+                (
+                    parameters.duration,
+                    parameters.repeats,
+                    parameters.delay,
+                    parameters.mode,
+                    parameters.callback
+                ),
+                (12.0, 0, 0.0, 2, b"".as_slice())
+            );
+        }
+        callback.extend(play);
     }
     if animation {
         callback.extend(position_animation(b"st02", b"NEW", 80.0, 2.0));
@@ -308,7 +341,7 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         .iter()
         .map(|e| (e.name().to_owned(), e.raw_payload().to_vec()))
         .collect();
-    if timer == FixtureKind::PnaBeforeText || before_animation {
+    if before_pna || before_animation {
         let entry = entries
             .iter_mut()
             .find(|(name, _)| name.eq_ignore_ascii_case("ANA039A.ws2"))
@@ -406,6 +439,24 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
                 },
             ));
         }
+        if timer == FixtureKind::PnaInputBeforeText {
+            // The old full-canvas opaque PNA must expose the new PNA to visual QA.
+            // 46 SET position, direct values; never change the earlier round94 fixture.
+            let mut position = b"\x46st03\0\x00\x00\x00".to_vec();
+            for value in [640.0f32, 0.0, 0.0, 0.0] {
+                position.extend(value.to_le_bytes());
+            }
+            let mut decoded =
+                advhd_script::Decoder::new(&position, advhd_script::Profile::AdvHd19910Candidate);
+            let instruction = decoded.next_instruction().unwrap().unwrap();
+            assert_eq!(instruction.opcode, 0x46);
+            assert_eq!(&instruction.operands[..8], b"st03\0\x00\x00\x00");
+            assert_eq!(
+                f32::from_le_bytes(instruction.operands[8..12].try_into().unwrap()),
+                640.0
+            );
+            extra.extend(position);
+        }
         patched.extend(extra);
         patched.extend([5, 0xff]);
         let mut encoded: Vec<_> = patched.iter().map(|b| b.rotate_left(2)).collect();
@@ -443,6 +494,8 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         // Early-input exports have their own namespace. Exporting round96 must
         // never replace the earlier nine fixtures used by prior evidence.
         let early_export = match timer {
+            FixtureKind::PnaInputDuringText => Some("round106-text-pna-input"),
+            FixtureKind::PnaInputBeforeText => Some("round106-pna-input"),
             FixtureKind::AnimationBeforeTextEarly => Some("round96-animation-early"),
             FixtureKind::AnimationDuringTextEarly => Some("round96-text-animation-early"),
             _ => None,
@@ -460,7 +513,7 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
                     "round95-animation-waits-opening.arc"
                 } else if timer == FixtureKind::PnaDuringText {
                     "round94-text-pna-opening.arc"
-                } else if timer == FixtureKind::PnaBeforeText {
+                } else if before_pna {
                     "round94-pna-waits-opening.arc"
                 } else if timer == FixtureKind::Movie {
                     "round94-movie-opening.arc"
@@ -483,7 +536,7 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
                     "round95-animation-waits-calls.arc"
                 } else if timer == FixtureKind::PnaDuringText {
                     "round94-text-pna-calls.arc"
-                } else if timer == FixtureKind::PnaBeforeText {
+                } else if before_pna {
                     "round94-pna-waits-calls.arc"
                 } else if timer == FixtureKind::Movie {
                     "round94-movie-calls.arc"
@@ -1214,4 +1267,218 @@ fn run_animation_callback(kind: FixtureKind) {
         println!("AnimationBeforeText retained image: st03 load ANA039A.PNA option=true/1; STILL key frame3 fraction0 flag0, play duration0 repeat0 delay0 mode0 callback empty; ANA039A PC0xb1 load, 0xc5 key, 0xd8 play, 0xf0 OLD47, 0x118 return; CO_01 PC0x513 OLD48 mode2. Callback PC0 NEW47, PC40 NEW48, PC55 text, PC79 return.");
     }
     println!("{kind:?}: constructed licensed ANA039A fixture, root PNA2s callback, old st03/OLD position +40/3s mode2 (before-text only), new st02/NEW position +80/2s mode2; group1 curve0 mask0 values[x,0,0,0] repeat0 delay0, 48 repeat_override0 flag0 callback empty; callback text PC79 at250 ticks (serial313 rejected); real CPU pixels move and persist; not a commercial natural-story claim.");
+}
+
+#[test]
+#[ignore = "constructed callback mode2 PNA scripts using licensed original archives"]
+fn callback_mode_two_pna_old_text_and_old_mode_one_natural_and_early_input() {
+    for kind in [
+        FixtureKind::PnaInputDuringText,
+        FixtureKind::PnaInputBeforeText,
+    ] {
+        for early in [false, true] {
+            let (files, _fixture, callback_pc) = fixture_variant(false, kind);
+            assert_eq!(callback_pc, 53);
+            let old_text = kind == FixtureKind::PnaInputDuringText;
+            let stage = Cell::new(0);
+            let ticks = Cell::new(0usize);
+            let text_inputs = Cell::new(0usize);
+            let pna_inputs = Cell::new(0usize);
+            let wait_boundaries = Cell::new(0usize);
+            let wait_ends = Cell::new(0usize);
+            let callback_wait_token = Cell::new(None);
+            let early_frame = RefCell::new(None::<Frame>);
+            let visible_motion = Cell::new(false);
+            assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+                &files,
+                ProbeScope {
+                    delegate_audio_playback: true,
+                    retain_history_checkpoints: false,
+                    ..ProbeScope::through_composited_transitions()
+                },
+                |text, wait, can_continue, render| {
+                    let script = String::from_utf16(&text.script).unwrap();
+                    println!(
+                        "round106 {kind:?} early={early} tick={} T {script}:{} inputs={}/{}",
+                        ticks.get(),
+                        wait.next_pc,
+                        text_inputs.get(),
+                        pna_inputs.get()
+                    );
+                    if old_text && stage.get() == 0 {
+                        assert_eq!((script.as_str(), wait.next_pc), ("CO_01", 2278));
+                        stage.set(1);
+                    } else if stage.get() <= 1 {
+                        assert_eq!((script.as_str(), wait.next_pc), ("CALLBACK_TEST", 53));
+                        assert_eq!(text_inputs.get(), usize::from(old_text));
+                        assert_eq!(pna_inputs.get(), usize::from(early));
+                        assert_eq!(
+                            ticks.get(),
+                            if early {
+                                if old_text {
+                                    160
+                                } else {
+                                    375
+                                }
+                            } else if old_text {
+                                900
+                            } else {
+                                875
+                            }
+                        );
+                        if early {
+                            *early_frame.borrow_mut() = Some(render());
+                        }
+                        stage.set(2);
+                    } else {
+                        assert_eq!(stage.get(), 2);
+                        assert_eq!(
+                            (script.as_str(), wait.next_pc),
+                            ("CO_01", if old_text { 2323 } else { 2278 })
+                        );
+                        assert_eq!(text_inputs.get(), 1 + usize::from(old_text));
+                        stage.set(3);
+                        return false;
+                    }
+                    can_continue
+                },
+                |_| {},
+                |event| {
+                    match event {
+                        SceneUpdate::Tick(_) | SceneUpdate::EffectTick(_) => {
+                            ticks.set(ticks.get() + 1);
+                            assert!(ticks.get() <= 900, "callback input wait stalled");
+                        }
+                        SceneUpdate::PollParallelText { advance, .. } => {
+                            *advance = (stage.get() == 2 && (!early || ticks.get() >= 700))
+                                || (old_text
+                                    && stage.get() == 1
+                                    && ticks.get() == if early { 150 } else { 900 });
+                            if *advance {
+                                text_inputs.set(text_inputs.get() + 1);
+                            }
+                        }
+                        SceneUpdate::AnimationWait { script, pc, id, .. }
+                            if script == "CALLBACK_TEST" =>
+                        {
+                            callback_wait_token.set(Some(id));
+                            println!(
+                                "round106 {kind:?} early={early} tick={} B {script}:{pc}",
+                                ticks.get()
+                            );
+                            assert_eq!((script, pc), ("CALLBACK_TEST", 29));
+                            wait_boundaries.set(wait_boundaries.get() + 1);
+                        }
+                        SceneUpdate::PollAnimationWait { advance, .. } => {
+                            *advance = early
+                                && ticks.get() == if old_text { 160 } else { 150 }
+                                && pna_inputs.get() == 0;
+                            if *advance {
+                                pna_inputs.set(pna_inputs.get() + 1);
+                            }
+                        }
+                        SceneUpdate::AnimationWaitEnd { id }
+                            if callback_wait_token.get() == Some(id) =>
+                        {
+                            println!("round106 {kind:?} early={early} tick={} B:end", ticks.get());
+                            wait_ends.set(wait_ends.get() + 1);
+                        }
+                        SceneUpdate::Motion { render, .. }
+                        | SceneUpdate::IdleMotion { render, .. }
+                            if early
+                                && stage.get() == 2
+                                && ticks.get() >= 650
+                                && !visible_motion.get() =>
+                        {
+                            let current = render();
+                            let initial = early_frame.borrow();
+                            let initial = initial.as_ref().unwrap();
+                            let changed = current
+                                .argb
+                                .chunks(1280)
+                                .zip(initial.argb.chunks(1280))
+                                .any(|(a, b)| a[..640] != b[..640]);
+                            assert!(changed, "selected input PNA must keep changing visible left-half pixels after its wait registration is consumed");
+                            visible_motion.set(true);
+                            println!("round106 {kind:?} early=true visible-left-motion tick={} verified=true", ticks.get());
+                        }
+                        SceneUpdate::TextWaitRemaining { .. } => {
+                            panic!("older text consumes its own gesture before new PNA")
+                        }
+                        _ => {}
+                    }
+                    true
+                }
+            ));
+            assert_eq!(stage.get(), 3);
+            assert_eq!(visible_motion.get(), early);
+            assert_eq!(pna_inputs.get(), usize::from(early));
+            assert_eq!(wait_boundaries.get(), usize::from(!old_text || early));
+            assert_eq!(wait_ends.get(), wait_boundaries.get());
+        }
+    }
+}
+
+#[test]
+#[ignore = "licensed original ANA039A opacity and active-clock evidence"]
+fn callback_pna_wait_overlay_and_clock_evidence() {
+    let files = OpeningFiles::from_env();
+    let bytes = fs::read(&files.graphics).unwrap();
+    let archive = WillV2Archive::parse(&bytes).unwrap();
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name().eq_ignore_ascii_case("ANA039A.PNA"))
+        .unwrap();
+    let pna = advhd_image::Pna::parse(entry.raw_payload()).unwrap();
+    assert_eq!(pna.canvas_size(), (1280, 720));
+    for (index, record) in pna.records().iter().take(4).enumerate() {
+        let image = advhd_image::decode_png_rgba8(record.payload(), Default::default()).unwrap();
+        let opaque = image
+            .rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] == 255)
+            .count();
+        println!(
+            "ANA039A frame{index} rect=({},{},{},{}) opaque={opaque}/{}",
+            record.x(),
+            record.y(),
+            image.width(),
+            image.height(),
+            image.rgba().len() / 4
+        );
+        assert_eq!(
+            (record.x(), record.y(), image.width(), image.height()),
+            (0, 0, 1280, 720)
+        );
+        assert_eq!(opaque, 1280 * 720);
+    }
+    let mut bank = advhd_vm::PnaAnimationBank::default();
+    let animation: Vec<_> = "st02_ANIME".encode_utf16().collect();
+    for frame in 0..4 {
+        bank.register(
+            animation.clone(),
+            advhd_vm::PnaKey {
+                frame,
+                fraction: f32::from(frame) * 0.25,
+                flag: false,
+            },
+        )
+        .unwrap();
+    }
+    bank.play_once(&animation, 12000, 0, 16).unwrap();
+    bank.advance(16);
+    for delta in [2384, 3600, 3600] {
+        bank.advance(delta);
+        let track = bank.track(&animation).unwrap();
+        println!(
+            "ANA039A active-clock elapsed={} frame={} running={}",
+            track.elapsed().unwrap(),
+            track.current_frame().unwrap(),
+            bank.is_running()
+        );
+        assert!(bank.is_running());
+    }
 }

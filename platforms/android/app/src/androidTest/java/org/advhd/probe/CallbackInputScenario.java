@@ -45,7 +45,7 @@ final class CallbackInputScenario {
                 require(!fixture.exists(),"Callback fixture directory already exists");
                 require(!saves.contains("slot_90_pc")&&!saves.contains("slot_89_pc"),"Callback test slots are occupied");
                 File original=(File)get(target,"gameRoot");Files.createDirectories(fixture.toPath());
-                for(File resource:original.listFiles())if(resource.isFile()&&!resource.getName().equals("AdvHD.cmv")&&!resource.getName().equals("Rio.arc"))
+                for(File resource:original.listFiles())if(resource.isFile()&&!resource.getName().startsWith(".")&&!resource.getName().equals("AdvHD.cmv")&&!resource.getName().equals("Rio.arc"))
                     Files.createSymbolicLink(new File(fixture,resource.getName()).toPath(),resource.toPath());
                 Files.copy(new File(args.getString("callback_opening_archive")).toPath(),new File(fixture,"AdvHD.cmv").toPath(),StandardCopyOption.COPY_ATTRIBUTES);
                 Files.copy(new File(args.getString("callback_calls_archive")).toPath(),new File(fixture,"Rio.arc").toPath(),StandardCopyOption.COPY_ATTRIBUTES);

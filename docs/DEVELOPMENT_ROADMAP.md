@@ -4,6 +4,8 @@
 
 ## 1. 当前开发进度
 
+round106：按原处理器15组交叉实验开放J4回调内空callback的PNA mode2等待，旧正文/旧不可点击PNA分别与新等待组合，自然与提前路径均在专用Android验收。18阶段、14次独立冷读的完整画面/轨迹一致，提前输入后动画继续且旧等待仍阻塞返回。窗口、capture、transition/shake、parallel交叉及非正文输入后的自动marker仍待确认；详见[回调PNA等待与恢复](CALLBACK_PNA_INPUT_WAIT.md)。
+
 round105：其余四篇后日谈在最终Android包全程通过，共1453页逐页原文摘要/姓名/顺序核对、8处中途保存与外部force-stop冷恢复、自然标题与已证实完成位持久化。修复克莱尔跨页18秒非阻塞位置动画的PC-only恢复失真，时间相关正文沿用J4保存前页时钟轨迹，冻结发布边界画面并保持现场动画继续。详见[四篇Android验收](AFTER_ANDROID_FULL_VALIDATION.md)。
 
 round104：安娜后日谈已在独立Android模拟器连续完成467页，逐页原文摘要/姓名/顺序核对，200及400页存档冷恢复、自然标题与完成位持久通过。修复长剧情累计预算误终止，并按原处理器接入莉莉第8号横条转场；五篇共享ARM自然结束均通过，Android其余四篇长程仍待覆盖；完整验收范围见 [AFTER长程记录](AFTER_LONG_RUN_VALIDATION.md)。

@@ -1134,3 +1134,107 @@ fn opaque_pna_input_releases_wait_without_stopping_clock_and_survives_clone() {
         assert!(!selected_clone.has_pending_pna_wait());
     }
 }
+
+#[test]
+fn callback_mode_two_pna_input_skips_old_mode_one_and_clone_keeps_both_waits() {
+    let mut bytes = callback_playback(b'a', 0, b"CB");
+    bytes.extend(playback(b'c', 1, 1.0));
+    let root = NativeProgram::decode(&bytes, 8).unwrap();
+    let mut cb = playback(b'd', 2, 2.0);
+    cb.push(5);
+    let callback = NativeProgram::decode(&cb, 4).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&root, vec![], 0).unwrap(), 2);
+    vm.set_pna_input_enabled(true);
+    let mut scene = callback_wait_scene();
+    let mut host = Host::default();
+    for _ in 0..2 {
+        vm.step_pna_playback(&mut scene, &mut host, LIMITS, 16)
+            .unwrap();
+    }
+    make_callback_ready(&mut vm, &mut scene);
+    vm.dispatch_ready_pna_callback(|_| Some(&callback)).unwrap();
+    vm.step_pna_playback(&mut scene, &mut host, LIMITS, 16)
+        .unwrap();
+    assert!(!vm.callback_batch_active());
+    let mut saved = vm.clone();
+    let mut saved_scene = scene.clone();
+    let token = vm.pending_animation_input().unwrap();
+    assert!(vm.interrupt_animation_waits(&mut scene, token).unwrap());
+    assert!(vm.has_pending_pna_wait());
+    assert_eq!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::WaitingForPnaAnimation
+    );
+    vm.advance_pna_animations(&mut scene, 16);
+    vm.advance_pna_animations(&mut scene, 1000);
+    assert_eq!(vm.consume_pna_events(), 1);
+    vm.step(|_| None).unwrap();
+    assert_eq!((vm.depth(), vm.location().pc), (0, bytes.len()));
+    // Type0 input releases only the selected type10 wait registration. It never stops new's clock.
+    assert!(vm.advance_pna_animations(&mut scene, 1000) > 0);
+    assert_eq!(vm.consume_pna_events(), 1);
+    assert!(!vm.has_pending_pna_wait());
+    saved.advance_pna_animations(&mut saved_scene, 16);
+    saved.advance_pna_animations(&mut saved_scene, 1000);
+    assert_eq!(saved.consume_pna_events(), 1);
+    assert!(saved.has_pending_pna_wait());
+    saved.advance_pna_animations(&mut saved_scene, 1000);
+    assert_eq!(saved.consume_pna_events(), 1);
+    saved.step(|_| None).unwrap();
+    assert_eq!((saved.depth(), saved.location().pc), (0, bytes.len()));
+}
+
+#[test]
+fn callback_mode_two_pna_preserves_old_text_input_order() {
+    for natural in [false, true] {
+        let mut bytes = callback_playback(b'a', 0, b"CB");
+        bytes.extend(callback_text(b"Original%K%P"));
+        let root = NativeProgram::decode(&bytes, 8).unwrap();
+        let mut cb = playback(b'c', 2, 1.0);
+        cb.push(5);
+        let callback = NativeProgram::decode(&cb, 4).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&root, vec![], 0).unwrap(), 2);
+        vm.set_pna_input_enabled(true);
+        let mut scene = callback_wait_scene();
+        let mut host = Host::default();
+        let mut text_host = CallbackTextHost::default();
+        let mut text = TextState::default();
+        text.read_lines.insert(vec![83], ReadLines::new(1));
+        vm.step_pna_playback(&mut scene, &mut host, LIMITS, 16)
+            .unwrap();
+        vm.step_text(&mut text, &mut text_host, &[83]).unwrap();
+        let old = vm.pending_text().unwrap();
+        make_callback_ready(&mut vm, &mut scene);
+        vm.dispatch_ready_pna_callback(|_| Some(&callback)).unwrap();
+        vm.step_pna_playback(&mut scene, &mut host, LIMITS, 16)
+            .unwrap();
+        assert_eq!(vm.pending_text(), Some(old));
+        if natural {
+            vm.advance_pna_animations(&mut scene, 16);
+            vm.advance_pna_animations(&mut scene, 1000);
+            vm.consume_pna_events();
+            assert!(!vm.has_pending_pna_wait());
+            assert_eq!(
+                vm.step(|_| None).unwrap(),
+                ScriptStepOutcome::WaitingForText(old)
+            );
+        }
+        assert!(matches!(
+            vm.advance_text_with_animations(&mut scene, old, &mut text_host)
+                .unwrap(),
+            TextAdvance::Resumed { .. }
+        ));
+        assert!(vm.pending_text().is_none());
+        if !natural {
+            assert!(
+                vm.has_pending_pna_wait(),
+                "older text alone consumes the first gesture"
+            );
+            let token = vm.pending_animation_input().unwrap();
+            assert!(vm.interrupt_animation_waits(&mut scene, token).unwrap());
+            assert!(!vm.has_pending_pna_wait());
+        }
+        vm.step(|_| None).unwrap();
+        assert_eq!((vm.depth(), vm.location().pc), (0, bytes.len()));
+    }
+}

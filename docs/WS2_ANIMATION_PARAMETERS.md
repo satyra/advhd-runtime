@@ -556,3 +556,8 @@ PNA输入人为增加16ms；尚存动画type5等待则继续等正常帧。
 所以宿主须使用新J4能力边界；J1/J2/J3不启用PNA次序和候选，不能重解释旧决策。
 旧版本timer门槛仍保持原语义；J4同时启用既有timer输入。内存clone回归与落盘重放
 分别验收，原码登记实验不等于Android或持久化存档已经验证。
+
+
+## round106 callback内mode2 PNA等待
+
+原471900/460E90/47283D/472767/520600新15组wstring-v2实验确认callback新mode2空callback与旧正文、mode1/2 PNA按登记和可输入性消费；自然type10只解除自身，旧阻塞全部消失后才返回caller。仅J4具备PNA输入能力时开放callback内mode2，J1–J3约束不变。52 repeats仍0、delay0，没有扩展到非空callback或mode0/3。参数、stub边界、真实资源构造及Android18阶段/14冷读证据见[专题记录](CALLBACK_PNA_INPUT_WAIT.md)，替代上文round99对callback内mode2的未支持状态；其余交叉限制保留。
