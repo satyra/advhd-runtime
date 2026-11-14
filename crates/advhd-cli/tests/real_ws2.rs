@@ -895,6 +895,7 @@ fn opening_state_trace(
             parallel_callbacks_enabled: true,
             phase_checkpoint_enabled: false,
             scene_phase_checkpoint_enabled: false,
+            mixed_scene_phase_checkpoint_enabled: false,
         },
         |_, _, can_continue| can_continue
     ));

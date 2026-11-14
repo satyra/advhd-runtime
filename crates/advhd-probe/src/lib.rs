@@ -118,6 +118,8 @@ pub struct ProbeScope {
     pub phase_checkpoint_enabled: bool,
     /// J8 extends phase checkpoints to scene effects and pure animation input.
     pub scene_phase_checkpoint_enabled: bool,
+    /// J9 composes verified mixed scene effects and advances shake in animation waits.
+    pub mixed_scene_phase_checkpoint_enabled: bool,
 }
 impl ProbeScope {
     pub fn through_composited_transitions() -> Self {
@@ -336,6 +338,7 @@ impl ProbeScope {
             parallel_callbacks_enabled: true,
             phase_checkpoint_enabled: false,
             scene_phase_checkpoint_enabled: false,
+            mixed_scene_phase_checkpoint_enabled: false,
         }
     }
 }
@@ -525,6 +528,7 @@ pub enum SceneUpdate<'a> {
         progress: f32,
         complete: bool,
         target: Option<&'a dyn Fn() -> Frame>,
+        finish_render: Option<&'a dyn Fn(Frame) -> Frame>,
     },
     CapturedTransitionStart {
         pc: usize,
@@ -536,6 +540,7 @@ pub enum SceneUpdate<'a> {
         progress: f32,
         complete: bool,
         target: Option<&'a dyn Fn() -> Frame>,
+        finish_render: Option<&'a dyn Fn(Frame) -> Frame>,
     },
     ParallelTextVisible {
         id: u64,
@@ -549,6 +554,7 @@ pub enum SceneUpdate<'a> {
     TextPhaseTransition {
         transition: Option<ScenePhaseTransition>,
         render: &'a dyn Fn() -> Frame,
+        finish_render: Option<&'a dyn Fn(Frame) -> Frame>,
     },
     ParallelPhase {
         id: u64,
@@ -556,6 +562,7 @@ pub enum SceneUpdate<'a> {
         can_checkpoint: bool,
         transition: Option<ScenePhaseTransition>,
         render: &'a dyn Fn() -> Frame,
+        finish_render: Option<&'a dyn Fn(Frame) -> Frame>,
     },
     PollParallelText {
         id: u64,
@@ -575,12 +582,15 @@ pub enum SceneUpdate<'a> {
         pc: usize,
         id: u64,
         render: &'a dyn Fn() -> Frame,
+        transition: Option<ScenePhaseTransition>,
+        finish_render: Option<&'a dyn Fn(Frame) -> Frame>,
     },
     AnimationPhase {
         id: u64,
         can_checkpoint: bool,
         transition: Option<ScenePhaseTransition>,
         render: &'a dyn Fn() -> Frame,
+        finish_render: Option<&'a dyn Fn(Frame) -> Frame>,
     },
     PollAnimationWait {
         id: u64,
@@ -726,9 +736,31 @@ pub enum ScenePhaseTransition {
     Masked { progress: f32 },
 }
 
+struct ScenePhaseEffects {
+    mixed: bool,
+    random: u32,
+    last_shake: Option<advhd_vm::SceneShakeFrame>,
+    capture_verified: bool,
+}
+fn next_shake_random(state: &mut u32) -> u32 {
+    *state = state.wrapping_mul(214013).wrapping_add(2531011);
+    (*state >> 16) & 0x7fff
+}
+impl ScenePhaseEffects {
+    fn draw(&mut self, vm: &advhd_vm::NativeScriptVm<'_, '_>) -> Option<advhd_vm::SceneShakeFrame> {
+        let transform = vm.scene_shake().and_then(|shake| {
+            shake.draw_frame(2, [1280, 720], || next_shake_random(&mut self.random))
+        });
+        self.last_shake = transform;
+        transform
+    }
+}
+
 struct AnimationInputContext<'a> {
     script: &'a str,
     phase: Option<(bool, Option<ScenePhaseTransition>)>,
+    mixed: bool,
+    finish_render: Option<&'a dyn Fn(Frame) -> Frame>,
 }
 
 /// Publish a stable, replayable wait boundary before polling its input. The
@@ -755,6 +787,12 @@ fn poll_animation_input<P, S>(
                 pc: location.pc,
                 id,
                 render: &|| render(scene),
+                transition: context
+                    .mixed
+                    .then_some(context.phase)
+                    .flatten()
+                    .and_then(|p| p.1),
+                finish_render: context.finish_render,
             }) {
                 return false;
             }
@@ -767,6 +805,7 @@ fn poll_animation_input<P, S>(
                 id,
                 can_checkpoint,
                 transition,
+                finish_render: context.finish_render,
                 render: &|| render(scene),
             }) {
                 return false;
@@ -876,6 +915,7 @@ pub fn run_scene_probe_with_lazy_frames(
         parallel_callbacks_enabled,
         phase_checkpoint_enabled,
         scene_phase_checkpoint_enabled,
+        mixed_scene_phase_checkpoint_enabled,
     } = scope;
     assert!(
         !delegate_audio_playback || !retain_history_checkpoints,
@@ -1546,6 +1586,7 @@ pub fn run_scene_probe_with_lazy_frames(
         scene: &SceneState<StandardGraphic<ImagePayload>, ()>,
         noise: &noise::NamedEffects,
         pending: &mut Option<AsyncSceneTransition>,
+        phase_effects: &mut ScenePhaseEffects,
         update: &mut impl FnMut(SceneUpdate<'_>) -> bool,
     ) -> bool {
         let complete = vm.advance_transition(16).completion_event;
@@ -1555,18 +1596,27 @@ pub fn run_scene_probe_with_lazy_frames(
                 let pc = transition.pc;
                 let progress = vm.transition_progress().unwrap_or(1.0);
                 let render = || render_scene(scene, noise, host, pc);
+                let transform = if phase_effects.mixed {
+                    phase_effects.draw(vm)
+                } else {
+                    None
+                };
+                let finish = |frame: Frame| frame.shake(transform);
+                let finish_render = transform.map(|_| &finish as &dyn Fn(Frame) -> Frame);
                 let event = match transition.kind {
                     AsyncTransitionKind::Captured => SceneUpdate::CapturedTransitionProgress {
                         pc,
                         progress,
                         complete,
                         target: Some(&render),
+                        finish_render,
                     },
                     AsyncTransitionKind::Masked => SceneUpdate::MaskedProgress {
                         pc,
                         progress,
                         complete,
                         target: Some(&render),
+                        finish_render,
                     },
                 };
                 if !update(event) {
@@ -2152,14 +2202,12 @@ pub fn run_scene_probe_with_lazy_frames(
     let mut after_prelude_reset = false;
     let mut transferred_texts = 0;
     let mut async_scene_transition: Option<AsyncSceneTransition> = None;
-    let mut shake_random_state = 1u32;
-    // Native random offsets are per draw, not per clock value. A save samples
-    // the latest draw transform without consuming another random number.
-    let mut last_shake_frame = None;
-    fn next_shake_random(state: &mut u32) -> u32 {
-        *state = state.wrapping_mul(214013).wrapping_add(2531011);
-        (*state >> 16) & 0x7fff
-    }
+    let mut phase_effects = ScenePhaseEffects {
+        mixed: mixed_scene_phase_checkpoint_enabled,
+        random: 1,
+        last_shake: None,
+        capture_verified: true,
+    };
     // Includes host scheduling passes as well as WS2 dispatches, excluding idle
     // frames. Bounded probes keep a whole-run budget; an unbounded transferred
     // story resets it only when the VM consumes an actual text page. Script
@@ -2200,9 +2248,18 @@ pub fn run_scene_probe_with_lazy_frames(
         });
         let phase_shake_active = vm.scene_shake().is_some_and(|shake| shake.active());
         let phase_shake = (scene_phase_checkpoint_enabled && phase_shake_active)
-            .then_some(last_shake_frame)
+            .then_some(phase_effects.last_shake)
             .flatten();
-        let phase_supported = if scene_phase_checkpoint_enabled {
+        let phase_finish = |frame: Frame| frame.shake(phase_shake);
+        let finish_render = (mixed_scene_phase_checkpoint_enabled && phase_shake.is_some())
+            .then_some(&phase_finish as &dyn Fn(Frame) -> Frame);
+        let phase_supported = if mixed_scene_phase_checkpoint_enabled {
+            phase_transition.is_none()
+                || (phase_effects.capture_verified
+                    && vm
+                        .scene_shake()
+                        .is_none_or(|s| !s.active() || (s.kind(), s.stage()) == (3, 2)))
+        } else if scene_phase_checkpoint_enabled {
             !(phase_transition.is_some() && phase_shake_active)
         } else {
             phase_transition.is_none() && !phase_shake_active
@@ -2214,9 +2271,15 @@ pub fn run_scene_probe_with_lazy_frames(
                         id: wait.id,
                         can_checkpoint: phase_supported,
                         transition: phase_transition,
+                        finish_render,
                         render: &|| {
-                            render_scene(&scene, &noise_effects, &host, wait.from)
-                                .shake(phase_shake)
+                            render_scene(&scene, &noise_effects, &host, wait.from).shake(
+                                if mixed_scene_phase_checkpoint_enabled {
+                                    None
+                                } else {
+                                    phase_shake
+                                },
+                            )
                         },
                     }) {
                         return false;
@@ -2301,6 +2364,18 @@ pub fn run_scene_probe_with_lazy_frames(
                 .origin
                 .or_else(|| call_scripts.identity(vm.active_program()))
                 .expect("animation input source is in the loaded script map");
+            if mixed_scene_phase_checkpoint_enabled
+                && vm.pending_animation_input().is_some()
+                && published_animation_input != vm.pending_animation_input()
+            {
+                // Only an actual B publication draws; callback dispatch alone must not consume RNG.
+                phase_effects.draw(&vm);
+            }
+            let animation_transform = vm
+                .scene_shake()
+                .filter(|s| s.active())
+                .and(phase_effects.last_shake);
+            let animation_finish = |frame: Frame| frame.shake(animation_transform);
             if !poll_animation_input(
                 &mut vm,
                 &mut scene,
@@ -2309,9 +2384,19 @@ pub fn run_scene_probe_with_lazy_frames(
                     script: input_script,
                     phase: scene_phase_checkpoint_enabled
                         .then_some((phase_supported, phase_transition)),
+                    mixed: mixed_scene_phase_checkpoint_enabled,
+                    finish_render: (mixed_scene_phase_checkpoint_enabled
+                        && animation_transform.is_some())
+                    .then_some(&animation_finish as &dyn Fn(Frame) -> Frame),
                 },
                 |scene| {
-                    render_scene(scene, &noise_effects, &host, animation_wait_pc).shake(phase_shake)
+                    render_scene(scene, &noise_effects, &host, animation_wait_pc).shake(
+                        if mixed_scene_phase_checkpoint_enabled {
+                            None
+                        } else {
+                            phase_shake
+                        },
+                    )
                 },
                 &mut update,
             ) {
@@ -2358,6 +2443,8 @@ pub fn run_scene_probe_with_lazy_frames(
             {
                 return false;
             }
+            let mixed_transition =
+                mixed_scene_phase_checkpoint_enabled && async_scene_transition.is_some();
             let shake_finished = vm.advance_scene_shake(16);
             if shake_finished {
                 shake_completions += 1;
@@ -2385,6 +2472,7 @@ pub fn run_scene_probe_with_lazy_frames(
                 &scene,
                 &noise_effects,
                 &mut async_scene_transition,
+                &mut phase_effects,
                 &mut update,
             ) {
                 return false;
@@ -2397,6 +2485,7 @@ pub fn run_scene_probe_with_lazy_frames(
                 && !vm.has_pending_shake_wait()
                 && !vm.transition_wait_blocks_dispatch();
             if (pacing_scene || callback_session)
+                && !mixed_transition
                 && async_scene_transition.is_none()
                 && (finished != 0
                     || shake_finished
@@ -2409,10 +2498,10 @@ pub fn run_scene_probe_with_lazy_frames(
             {
                 let transform = vm.scene_shake().and_then(|shake| {
                     shake.draw_frame(2, [1280, 720], || {
-                        next_shake_random(&mut shake_random_state)
+                        next_shake_random(&mut phase_effects.random)
                     })
                 });
-                last_shake_frame = transform;
+                phase_effects.last_shake = transform;
                 let render =
                     || render_scene(&scene, &noise_effects, &host, wait_pc).shake(transform);
                 if !update(SceneUpdate::Motion {
@@ -2532,6 +2621,13 @@ pub fn run_scene_probe_with_lazy_frames(
                     if !update(SceneUpdate::Tick(16)) {
                         return false;
                     }
+                    let mixed_transition =
+                        mixed_scene_phase_checkpoint_enabled && async_scene_transition.is_some();
+                    let mixed_shake_finished =
+                        mixed_scene_phase_checkpoint_enabled && vm.advance_scene_shake(16);
+                    if mixed_shake_finished {
+                        vm.consume_scene_shake_completion();
+                    }
                     let rain_moved = noise_effects.advance(16);
                     vm.advance_timers(16);
                     vm.consume_timer_events();
@@ -2551,6 +2647,7 @@ pub fn run_scene_probe_with_lazy_frames(
                         &scene,
                         &noise_effects,
                         &mut async_scene_transition,
+                        &mut phase_effects,
                         &mut update,
                     ) {
                         return false;
@@ -2579,19 +2676,27 @@ pub fn run_scene_probe_with_lazy_frames(
                             return false;
                         }
                     }
-                    if vm.scene_shake().is_some_and(|s| {
-                        (scene_phase_checkpoint_enabled || s.uses_frame_effect()) && s.active()
-                    }) {
-                        let finished = vm.advance_scene_shake(16);
-                        if finished {
+                    if !mixed_transition
+                        && (mixed_shake_finished
+                            || vm.scene_shake().is_some_and(|s| {
+                                (scene_phase_checkpoint_enabled || s.uses_frame_effect())
+                                    && s.active()
+                            }))
+                    {
+                        let finished = if mixed_scene_phase_checkpoint_enabled {
+                            mixed_shake_finished
+                        } else {
+                            vm.advance_scene_shake(16)
+                        };
+                        if finished && !mixed_scene_phase_checkpoint_enabled {
                             vm.consume_scene_shake_completion();
                         }
                         let shake = vm.scene_shake().unwrap();
                         if animation_moved || finished || shake.elapsed().is_multiple_of(64) {
                             let transform = shake.draw_frame(2, [1280, 720], || {
-                                next_shake_random(&mut shake_random_state)
+                                next_shake_random(&mut phase_effects.random)
                             });
-                            last_shake_frame = transform;
+                            phase_effects.last_shake = transform;
                             let render = || {
                                 let frame = render_scene(&scene, &noise_effects, &host, wait.from);
                                 frame.shake(transform)
@@ -2643,26 +2748,45 @@ pub fn run_scene_probe_with_lazy_frames(
                 update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
                 vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                     .unwrap();
+                let mixed_transition =
+                    mixed_scene_phase_checkpoint_enabled && async_scene_transition.is_some();
+                let shake_finished =
+                    mixed_scene_phase_checkpoint_enabled && vm.advance_scene_shake(16);
+                if shake_finished {
+                    vm.consume_scene_shake_completion();
+                }
                 if !advance_scene_transition(
                     &mut vm,
                     &mut host,
                     &scene,
                     &noise_effects,
                     &mut async_scene_transition,
+                    &mut phase_effects,
                     &mut update,
                 ) {
                     return false;
                 }
                 if pacing_scene
+                    && !mixed_transition
                     && async_scene_transition.is_none()
                     && (finished != 0
+                        || shake_finished
+                        || (mixed_scene_phase_checkpoint_enabled
+                            && parallel_ticks.is_multiple_of(4)
+                            && vm.scene_shake().is_some_and(|s| s.active()))
                         || (parallel_ticks.is_multiple_of(4)
                             && scene.layer_order().iter().any(|name| {
                                 scene.layer(name).unwrap().payload.animations.is_running()
                             })))
                 {
                     let pc = vm.location().pc;
-                    let render = || render_scene(&scene, &noise_effects, &host, pc);
+                    let transform = if mixed_scene_phase_checkpoint_enabled {
+                        phase_effects.draw(&vm)
+                    } else {
+                        None
+                    };
+                    let render =
+                        || render_scene(&scene, &noise_effects, &host, pc).shake(transform);
                     if !update(SceneUpdate::Motion {
                         pc,
                         render: &render,
@@ -2729,17 +2853,21 @@ pub fn run_scene_probe_with_lazy_frames(
                     .unwrap();
                 vm.consume_pna_events();
                 update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
+                if mixed_scene_phase_checkpoint_enabled && vm.advance_scene_shake(16) {
+                    vm.consume_scene_shake_completion();
+                }
                 if !advance_scene_transition(
                     &mut vm,
                     &mut host,
                     &scene,
                     &noise_effects,
                     &mut async_scene_transition,
+                    &mut phase_effects,
                     &mut update,
                 ) {
                     return false;
                 }
-                if vm.advance_scene_shake(16) {
+                if !mixed_scene_phase_checkpoint_enabled && vm.advance_scene_shake(16) {
                     vm.consume_scene_shake_completion();
                 }
                 continue;
@@ -2966,6 +3094,7 @@ pub fn run_scene_probe_with_lazy_frames(
                     &scene,
                     &noise_effects,
                     &mut async_scene_transition,
+                    &mut phase_effects,
                     &mut update,
                 ) {
                     return false;
@@ -3087,17 +3216,23 @@ pub fn run_scene_probe_with_lazy_frames(
             }
             let transform = shake.and_then(|s| {
                 s.draw_frame(2, [1280, 720], || {
-                    next_shake_random(&mut shake_random_state)
+                    next_shake_random(&mut phase_effects.random)
                 })
             });
-            last_shake_frame = transform;
+            phase_effects.last_shake = transform;
             let render = || {
                 let frame = render_scene(&scene, &noise_effects, &host, wait.from);
-                frame.shake(transform)
+                frame.shake(if mixed_scene_phase_checkpoint_enabled {
+                    None
+                } else {
+                    transform
+                })
             };
+            let text_finish = |frame: Frame| frame.shake(transform);
             if scene_phase_checkpoint_enabled {
                 let transition = async_scene_transition.as_ref().and_then(|transition| {
-                    if vm.scene_shake().is_some_and(|shake| shake.active()) {
+                    if !mixed_scene_phase_checkpoint_enabled
+                        && vm.scene_shake().is_some_and(|shake| shake.active()) {
                         eprintln!(
                             "TEXT_PHASE_COMPOSITION_UNVERIFIED location={location:?} wait={wait:?} reason=simultaneous scene shake and transition; retaining prior T presentation, phase save unavailable"
                         );
@@ -3111,6 +3246,8 @@ pub fn run_scene_probe_with_lazy_frames(
                 });
                 if !update(SceneUpdate::TextPhaseTransition {
                     transition,
+                    finish_render: (mixed_scene_phase_checkpoint_enabled && transform.is_some())
+                        .then_some(&text_finish as &dyn Fn(Frame) -> Frame),
                     render: &render,
                 }) {
                     return false;
@@ -3249,23 +3386,35 @@ pub fn run_scene_probe_with_lazy_frames(
                     update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
                     vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
                         .unwrap();
+                    let mixed_transition =
+                        mixed_scene_phase_checkpoint_enabled && async_scene_transition.is_some();
+                    let mixed_finished =
+                        mixed_scene_phase_checkpoint_enabled && vm.advance_scene_shake(16);
+                    if mixed_finished {
+                        assert!(vm.consume_scene_shake_completion());
+                    }
                     if !advance_scene_transition(
                         &mut vm,
                         &mut host,
                         &scene,
                         &noise_effects,
                         &mut async_scene_transition,
+                        &mut phase_effects,
                         &mut update,
                     ) {
                         return false;
                     }
-                    let finished = vm.advance_scene_shake(16);
-                    if pacing_scene && (tick % 4 == 0 || finished) {
+                    let finished = if mixed_scene_phase_checkpoint_enabled {
+                        mixed_finished
+                    } else {
+                        vm.advance_scene_shake(16)
+                    };
+                    if pacing_scene && !mixed_transition && (tick % 4 == 0 || finished) {
                         let transform =
                             vm.scene_shake().unwrap().draw_frame(2, [1280, 720], || {
-                                next_shake_random(&mut shake_random_state)
+                                next_shake_random(&mut phase_effects.random)
                             });
-                        last_shake_frame = transform;
+                        phase_effects.last_shake = transform;
                         let render = || {
                             let frame = render_scene(&scene, &noise_effects, &host, location.pc);
                             frame.shake(transform)
@@ -3278,7 +3427,9 @@ pub fn run_scene_probe_with_lazy_frames(
                         }
                     }
                     if finished {
-                        assert!(vm.consume_scene_shake_completion());
+                        if !mixed_scene_phase_checkpoint_enabled {
+                            assert!(vm.consume_scene_shake_completion());
+                        }
                         completed = true;
                         break;
                     }
@@ -3710,6 +3861,17 @@ pub fn run_scene_probe_with_lazy_frames(
                         .origin
                         .or_else(|| call_scripts.identity(vm.active_program()))
                         .expect("animation input source is in the loaded script map");
+                    if mixed_scene_phase_checkpoint_enabled
+                        && vm.pending_animation_input().is_some()
+                        && published_animation_input != vm.pending_animation_input()
+                    {
+                        phase_effects.draw(&vm);
+                    }
+                    let transform = vm
+                        .scene_shake()
+                        .filter(|s| s.active())
+                        .and(phase_effects.last_shake);
+                    let animation_finish = |frame: Frame| frame.shake(transform);
                     let phase = scene_phase_checkpoint_enabled.then(|| {
                         let transition = async_scene_transition.as_ref().map(|transition| {
                             let progress = vm
@@ -3725,9 +3887,16 @@ pub fn run_scene_probe_with_lazy_frames(
                             }
                         });
                         (
-                            // This inner animation batch does not tick the shake
-                            // controller. Do not offer a snapshot that loses it.
-                            !vm.scene_shake().is_some_and(|s| s.active()),
+                            // Legacy inner batches do not tick shake; J9 permits
+                            // only the verified mixed capture and shake contract.
+                            if mixed_scene_phase_checkpoint_enabled {
+                                (transition.is_none() || phase_effects.capture_verified)
+                                    && vm.scene_shake().is_none_or(|s| {
+                                        !s.active() || (s.kind(), s.stage()) == (3, 2)
+                                    })
+                            } else {
+                                !vm.scene_shake().is_some_and(|s| s.active())
+                            },
                             transition,
                         )
                     });
@@ -3738,6 +3907,10 @@ pub fn run_scene_probe_with_lazy_frames(
                         AnimationInputContext {
                             script: input_script,
                             phase,
+                            mixed: mixed_scene_phase_checkpoint_enabled,
+                            finish_render: (mixed_scene_phase_checkpoint_enabled
+                                && transform.is_some())
+                            .then_some(&animation_finish as &dyn Fn(Frame) -> Frame),
                         },
                         |scene| render_scene(scene, &noise_effects, &host, location.pc),
                         &mut update,
@@ -3753,14 +3926,27 @@ pub fn run_scene_probe_with_lazy_frames(
                         return false;
                     }
                     noise_effects.advance(16);
+                    let shake_finished =
+                        mixed_scene_phase_checkpoint_enabled && vm.advance_scene_shake(16);
+                    if shake_finished {
+                        vm.consume_scene_shake_completion();
+                    }
                     let count = vm.advance_animations(&mut scene, 16, 16, -1);
                     let pna_finished = vm.advance_pna_animations(&mut scene, 16);
                     vm.consume_pna_events();
                     update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
                     if async_scene_transition.is_none()
-                        && (tick % 4 == 3 || count != 0 || pna_finished != 0)
+                        && (tick % 4 == 3 || count != 0 || pna_finished != 0 || shake_finished)
                     {
-                        let render = || render_scene(&scene, &noise_effects, &host, location.pc);
+                        let transform = if mixed_scene_phase_checkpoint_enabled {
+                            phase_effects.draw(&vm)
+                        } else {
+                            None
+                        };
+                        let render = || {
+                            render_scene(&scene, &noise_effects, &host, location.pc)
+                                .shake(transform)
+                        };
                         let frame = if pacing_scene {
                             SceneUpdate::Motion {
                                 pc: location.pc,
@@ -3782,6 +3968,7 @@ pub fn run_scene_probe_with_lazy_frames(
                         &scene,
                         &noise_effects,
                         &mut async_scene_transition,
+                        &mut phase_effects,
                         &mut update,
                     ) {
                         return false;
@@ -3945,12 +4132,16 @@ pub fn run_scene_probe_with_lazy_frames(
                         if pacing_scene && !update(SceneUpdate::EffectTick(16)) {
                             return false;
                         }
+                        if mixed_scene_phase_checkpoint_enabled && vm.advance_scene_shake(16) {
+                            vm.consume_scene_shake_completion();
+                        }
                         if !advance_scene_transition(
                             &mut vm,
                             &mut host,
                             &scene,
                             &noise_effects,
                             &mut async_scene_transition,
+                            &mut phase_effects,
                             &mut update,
                         ) {
                             return false;
@@ -4147,6 +4338,7 @@ pub fn run_scene_probe_with_lazy_frames(
                         progress: vm.transition_progress().unwrap_or(1.0),
                         complete: tick.completion_event,
                         target: None,
+                        finish_render: None,
                     })
                 {
                     return false;
@@ -4158,6 +4350,7 @@ pub fn run_scene_probe_with_lazy_frames(
                         progress: vm.transition_progress().unwrap_or(1.0),
                         complete: tick.completion_event,
                         target: None,
+                        finish_render: None,
                     })
                 {
                     return false;
@@ -4399,7 +4592,20 @@ pub fn run_scene_probe_with_lazy_frames(
                     || (location.origin == Some(script_identity.as_str())
                         && (transferred || location.pc >= 10269))
                 {
-                    let render = || render_scene(&scene, &noise_effects, &host, location.pc);
+                    let transform = if mixed_scene_phase_checkpoint_enabled {
+                        phase_effects.capture_verified = async_scene_transition.is_none();
+                        if phase_effects.capture_verified {
+                            phase_effects.draw(&vm)
+                        } else {
+                            eprintln!("MIXED_CAPTURE_UNVERIFIED location={location:?} operands={:02x?} reason=capture during an already active transition; phase save unavailable", instruction.operands);
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let render = || {
+                        render_scene(&scene, &noise_effects, &host, location.pc).shake(transform)
+                    };
                     if !update(SceneUpdate::Capture { render: &render }) {
                         return false;
                     }

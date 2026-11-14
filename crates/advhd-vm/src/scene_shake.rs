@@ -54,6 +54,12 @@ impl SceneShake {
             waiting: false,
         })
     }
+    pub fn kind(&self) -> u8 {
+        self.kind
+    }
+    pub fn stage(&self) -> u8 {
+        self.stage
+    }
     pub fn elapsed(&self) -> u32 {
         self.elapsed
     }

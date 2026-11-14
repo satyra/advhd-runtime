@@ -99,6 +99,7 @@ fn start(
             parallel_callbacks_enabled: journal.window_effects_enabled(),
             phase_checkpoint_enabled: journal.phase_checkpoint_enabled(),
             scene_phase_checkpoint_enabled: journal.scene_phase_checkpoint_enabled(),
+            mixed_scene_phase_checkpoint_enabled: journal.mixed_scene_phase_checkpoint_enabled(),
             transferred_text_limit: has_movie.then_some(8344),
             extended_stop: if has_movie { 0x35b36 } else { 0x359d1 },
             ..advhd_probe::ProbeScope::through_composited_transitions()
@@ -394,28 +395,44 @@ fn start(
                                 .join("\t")
                         ));
                     }
-                    if let advhd_probe::SceneUpdate::TextPhaseTransition { transition, render } =
-                        &update
+                    if let advhd_probe::SceneUpdate::TextPhaseTransition {
+                        transition,
+                        render,
+                        finish_render,
+                    } = &update
                     {
-                        *text_phase_frame.borrow_mut() = match transition {
-                            None => None,
-                            Some(advhd_probe::ScenePhaseTransition::Captured { progress }) => {
-                                let (effect, previous, _) = captured_transition
-                                    .as_ref()
-                                    .expect("text phase requires captured transition");
-                                Some(previous.compose_transition(&render(), *effect, *progress))
-                            }
-                            Some(advhd_probe::ScenePhaseTransition::Masked { progress }) => {
-                                let (effect, previous, _, mask) = masked_transition
-                                    .as_ref()
-                                    .expect("text phase requires masked transition");
-                                Some(previous.compose_masked_transition(
-                                    &render(),
-                                    mask,
-                                    *effect,
-                                    *progress,
-                                ))
-                            }
+                        *text_phase_frame.borrow_mut() = if transition.is_none()
+                            && finish_render.is_none()
+                        {
+                            None
+                        } else {
+                            Some(compose_and_finish_frame(
+                                || match transition {
+                                    None => render(),
+                                    Some(advhd_probe::ScenePhaseTransition::Captured {
+                                        progress,
+                                    }) => {
+                                        let (effect, previous, _) = captured_transition
+                                            .as_ref()
+                                            .expect("text phase requires captured transition");
+                                        previous.compose_transition(&render(), *effect, *progress)
+                                    }
+                                    Some(advhd_probe::ScenePhaseTransition::Masked {
+                                        progress,
+                                    }) => {
+                                        let (effect, previous, _, mask) = masked_transition
+                                            .as_ref()
+                                            .expect("text phase requires masked transition");
+                                        previous.compose_masked_transition(
+                                            &render(),
+                                            mask,
+                                            *effect,
+                                            *progress,
+                                        )
+                                    }
+                                },
+                                *finish_render,
+                            ))
                         };
                         return true;
                     }
@@ -435,16 +452,43 @@ fn start(
                             can_checkpoint,
                             transition,
                             render,
-                        } => Some((*id, *can_checkpoint, *transition, *render, false)),
+                            finish_render,
+                        } => Some((
+                            *id,
+                            *can_checkpoint,
+                            *transition,
+                            *render,
+                            *finish_render,
+                            false,
+                        )),
                         advhd_probe::SceneUpdate::AnimationPhase {
                             id,
                             can_checkpoint,
                             transition,
                             render,
-                        } => Some((*id, *can_checkpoint, *transition, *render, true)),
+                            finish_render,
+                        } => Some((
+                            *id,
+                            *can_checkpoint,
+                            *transition,
+                            *render,
+                            *finish_render,
+                            true,
+                        )),
                         _ => None,
                     };
-                    if let Some((id, can_checkpoint, transition, render, animation)) = phase {
+                    if let Some((
+                        id,
+                        can_checkpoint,
+                        transition,
+                        render,
+                        finish_render,
+                        animation,
+                    )) = phase
+                    {
+                        if animation && (transition.is_some() || finish_render.is_some()) {
+                            journal.borrow_mut().mark_mixed_animation();
+                        }
                         let epoch = phase_epoch.get();
                         let ordinal = phase_ordinal.get() + 1;
                         phase_ordinal.set(ordinal);
@@ -543,26 +587,29 @@ fn start(
                             }
                         }
                         let target_frame = render();
-                        let frame = match transition {
-                            None => target_frame,
-                            Some(advhd_probe::ScenePhaseTransition::Captured { progress }) => {
-                                let (effect, previous, _) = captured_transition
-                                    .as_ref()
-                                    .expect("phase requires captured transition");
-                                previous.compose_transition(&target_frame, *effect, progress)
-                            }
-                            Some(advhd_probe::ScenePhaseTransition::Masked { progress }) => {
-                                let (effect, previous, _, mask) = masked_transition
-                                    .as_ref()
-                                    .expect("phase requires masked transition");
-                                previous.compose_masked_transition(
-                                    &target_frame,
-                                    mask,
-                                    *effect,
-                                    progress,
-                                )
-                            }
-                        };
+                        let frame = compose_and_finish_frame(
+                            || match transition {
+                                None => target_frame,
+                                Some(advhd_probe::ScenePhaseTransition::Captured { progress }) => {
+                                    let (effect, previous, _) = captured_transition
+                                        .as_ref()
+                                        .expect("phase requires captured transition");
+                                    previous.compose_transition(&target_frame, *effect, progress)
+                                }
+                                Some(advhd_probe::ScenePhaseTransition::Masked { progress }) => {
+                                    let (effect, previous, _, mask) = masked_transition
+                                        .as_ref()
+                                        .expect("phase requires masked transition");
+                                    previous.compose_masked_transition(
+                                        &target_frame,
+                                        mask,
+                                        *effect,
+                                        progress,
+                                    )
+                                }
+                            },
+                            finish_render,
+                        );
                         if target {
                             let _ = events.send((
                                 if animation {
@@ -727,6 +774,17 @@ fn start(
                         {
                             true
                         }
+                        advhd_probe::SceneUpdate::MaskedProgress { complete, .. }
+                        | advhd_probe::SceneUpdate::CapturedTransitionProgress {
+                            complete, ..
+                        } if journal.borrow().mixed_scene_phase_checkpoint_enabled()
+                            && !pacing.present_idle(complete) =>
+                        {
+                            // Core clocks, draw RNG and the event's journal entry
+                            // already advanced. Only optional host composition/upload
+                            // is omitted; complete frames always refresh the target.
+                            true
+                        }
                         advhd_probe::SceneUpdate::Motion { pc, render }
                         | advhd_probe::SceneUpdate::AnimationMotion { pc, render } => {
                             let started = Instant::now();
@@ -773,6 +831,7 @@ fn start(
                             progress,
                             complete,
                             target,
+                            finish_render,
                         } => {
                             let started = Instant::now();
                             if let Some(render) = target {
@@ -781,17 +840,24 @@ fn start(
                                     .expect("masked transition started")
                                     .2 = render();
                             }
-                            let frame = if complete {
-                                masked_transition
-                                    .take()
-                                    .expect("masked transition started")
-                                    .2
-                            } else {
-                                let (effect, previous, next, mask) = masked_transition
-                                    .as_ref()
-                                    .expect("masked transition started");
-                                previous.compose_masked_transition(next, mask, *effect, progress)
-                            };
+                            let frame = compose_and_finish_frame(
+                                || {
+                                    if complete {
+                                        masked_transition
+                                            .take()
+                                            .expect("masked transition started")
+                                            .2
+                                    } else {
+                                        let (effect, previous, next, mask) = masked_transition
+                                            .as_ref()
+                                            .expect("masked transition started");
+                                        previous.compose_masked_transition(
+                                            next, mask, *effect, progress,
+                                        )
+                                    }
+                                },
+                                finish_render,
+                            );
                             send_motion(pc, frame, started, None)
                         }
                         advhd_probe::SceneUpdate::CapturedTransitionStart {
@@ -812,6 +878,7 @@ fn start(
                             progress,
                             complete,
                             target,
+                            finish_render,
                         } => {
                             let started = Instant::now();
                             if let Some(render) = target {
@@ -820,17 +887,22 @@ fn start(
                                     .expect("captured transition started")
                                     .2 = render();
                             }
-                            let frame = if complete {
-                                captured_transition
-                                    .take()
-                                    .expect("captured transition started")
-                                    .2
-                            } else {
-                                let (effect, previous, next) = captured_transition
-                                    .as_ref()
-                                    .expect("captured transition started");
-                                previous.compose_transition(next, *effect, progress)
-                            };
+                            let frame = compose_and_finish_frame(
+                                || {
+                                    if complete {
+                                        captured_transition
+                                            .take()
+                                            .expect("captured transition started")
+                                            .2
+                                    } else {
+                                        let (effect, previous, next) = captured_transition
+                                            .as_ref()
+                                            .expect("captured transition started");
+                                        previous.compose_transition(next, *effect, progress)
+                                    }
+                                },
+                                finish_render,
+                            );
                             send_motion(pc, frame, started, None)
                         }
                         advhd_probe::SceneUpdate::ParallelTextVisible {
@@ -859,7 +931,12 @@ fn start(
                             pc,
                             id,
                             render,
+                            transition,
+                            finish_render,
                         } => {
+                            if transition.is_some() || finish_render.is_some() {
+                                journal.borrow_mut().mark_mixed_animation();
+                            }
                             if !legacy_animation {
                                 ensure_fingerprint();
                                 journal
@@ -884,7 +961,40 @@ fn start(
                                     let _ = events.send((command.clone(), None));
                                 }
                             }
-                            let sent = events.send((animation_event, Some(render()))).is_ok();
+                            let frame = compose_and_finish_frame(
+                                || {
+                                    let target_frame = render();
+                                    match transition {
+                                        None => target_frame,
+                                        Some(advhd_probe::ScenePhaseTransition::Captured {
+                                            progress,
+                                        }) => {
+                                            let (effect, previous, _) = captured_transition.as_ref().expect("animation boundary requires captured transition");
+                                            previous.compose_transition(
+                                                &target_frame,
+                                                *effect,
+                                                progress,
+                                            )
+                                        }
+                                        Some(advhd_probe::ScenePhaseTransition::Masked {
+                                            progress,
+                                        }) => {
+                                            let (effect, previous, _, mask) =
+                                                masked_transition.as_ref().expect(
+                                                    "animation boundary requires masked transition",
+                                                );
+                                            previous.compose_masked_transition(
+                                                &target_frame,
+                                                mask,
+                                                *effect,
+                                                progress,
+                                            )
+                                        }
+                                    }
+                                },
+                                finish_render,
+                            );
+                            let sent = events.send((animation_event, Some(frame))).is_ok();
                             if legacy_animation {
                                 let _ = events.send(("S\t-\tfalse\t".into(), None));
                             } else if (!journal_restore.get() && !replaying.get()) || target {
@@ -1565,6 +1675,17 @@ fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
         Tick(delta) => format!("tick:{delta}"),
         EffectTick(delta) => format!("effect:{delta}"),
         AnimationTick(delta) => format!("animation-tick:{delta}"),
+    }
+}
+
+fn compose_and_finish_frame(
+    compose: impl FnOnce() -> advhd_probe::Frame,
+    finish_render: Option<&dyn Fn(advhd_probe::Frame) -> advhd_probe::Frame>,
+) -> advhd_probe::Frame {
+    let frame = compose();
+    match finish_render {
+        Some(finish) => finish(frame),
+        None => frame,
     }
 }
 
@@ -2719,6 +2840,73 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeVolumeAction(
 #[cfg(test)]
 mod phase_tick_tests {
     use super::*;
+
+    #[test]
+    fn scene_finalizer_runs_once_after_captured_masked_and_completion_frames() {
+        use advhd_probe::{CapturedTransition, Frame, MaskedTransition};
+        let old = Frame {
+            width: 2,
+            height: 2,
+            argb: vec![-16777216, -65536, -16711936, -16776961],
+        };
+        let next = Frame {
+            width: 2,
+            height: 2,
+            argb: vec![-1, -256, -65281, -16711681],
+        };
+        for kind in 0..4 {
+            let expected = match kind {
+                0 => old.compose_transition(&next, CapturedTransition::VerticalCrop, 0.25),
+                1 => old.compose_masked_transition(
+                    &next,
+                    &[0, 85, 170, 255],
+                    MaskedTransition::Fade,
+                    0.5,
+                ),
+                _ => next.clone(),
+            };
+            let order = RefCell::new(Vec::new());
+            let finish = |mut frame: Frame| {
+                order.borrow_mut().push("finish");
+                assert_eq!(
+                    frame.argb, expected.argb,
+                    "finalizer must receive the completed compositor output"
+                );
+                frame.argb.rotate_right(1);
+                frame
+            };
+            let result = compose_and_finish_frame(
+                || {
+                    order.borrow_mut().push("compose");
+                    match kind {
+                        0 => old.compose_transition(&next, CapturedTransition::VerticalCrop, 0.25),
+                        1 => old.compose_masked_transition(
+                            &next,
+                            &[0, 85, 170, 255],
+                            MaskedTransition::Fade,
+                            0.5,
+                        ),
+                        _ => next.clone(),
+                    }
+                },
+                Some(&finish),
+            );
+            let mut transformed = expected.argb.clone();
+            transformed.rotate_right(1);
+            assert_eq!(result.argb, transformed);
+            assert_eq!(&*order.borrow(), &["compose", "finish"]);
+        }
+        let calls = Cell::new(0);
+        let unchanged = compose_and_finish_frame(
+            || {
+                calls.set(calls.get() + 1);
+                old.clone()
+            },
+            None,
+        );
+        assert_eq!(unchanged.argb, old.argb);
+        assert_eq!(calls.get(), 1);
+    }
 
     #[test]
     fn late_old_b_request_cannot_save_new_t_with_the_same_id() {

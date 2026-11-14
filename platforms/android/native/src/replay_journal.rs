@@ -18,7 +18,7 @@ pub(crate) struct Journal {
 impl Journal {
     pub fn new(encoded: &str) -> Result<Self, String> {
         let mut replay = VecDeque::new();
-        let mut version = 8;
+        let mut version = 9;
         let mut decoded_events = 0usize;
         let mut decoded_bytes = 0usize;
         if !encoded.is_empty() {
@@ -32,6 +32,7 @@ impl Journal {
                 Some("J6") => 6,
                 Some("J7") => 7,
                 Some("J8") => 8,
+                Some("J9") => 9,
                 _ => return Err("Unsupported checkpoint journal version".into()),
             };
             for part in parts {
@@ -122,6 +123,10 @@ impl Journal {
     }
     pub fn scene_phase_checkpoint_enabled(&self) -> bool {
         self.version >= 8
+    }
+    /// Only J9 may change the mixed shake/transition scheduling and visuals.
+    pub fn mixed_scene_phase_checkpoint_enabled(&self) -> bool {
+        self.version >= 9
     }
     pub fn window_effects_enabled(&self) -> bool {
         self.version >= 6
@@ -214,6 +219,13 @@ impl Journal {
     /// even if no gesture interrupted an animation. Preserve those recorded ticks.
     pub fn mark_timed_text(&mut self) {
         self.requires_replay = true;
+    }
+    /// J9 mixed B execution changes shared clocks and draw history even without
+    /// a gesture. Later text saves must replay that history rather than PC-seek.
+    pub fn mark_mixed_animation(&mut self) {
+        if self.mixed_scene_phase_checkpoint_enabled() {
+            self.requires_replay = true;
+        }
     }
     pub fn requires_input_replay(&self) -> bool {
         self.requires_replay
@@ -333,6 +345,7 @@ mod tests {
         let mut seek = Journal::new_session("", true).unwrap();
         assert!(seek.phase_checkpoint_enabled());
         assert!(!seek.scene_phase_checkpoint_enabled());
+        assert!(!seek.mixed_scene_phase_checkpoint_enabled());
         // PC-only seeks skip historical B presentation. They must not acquire
         // J8 animation-phase polls or require skipped transition captures.
         seek.observe("animation-wait:CO_01:396:0");
@@ -367,17 +380,73 @@ mod tests {
     fn session_version_selection_only_changes_empty_pc_only_seeks() {
         let mut new_game = Journal::new_session("", false).unwrap();
         assert!(new_game.scene_phase_checkpoint_enabled());
+        assert!(new_game.mixed_scene_phase_checkpoint_enabled());
         new_game.observe("T:CO_01:2278:0");
-        assert!(new_game.snapshot().unwrap().starts_with("J8;"));
-        for version in 1..=8 {
+        assert!(new_game.snapshot().unwrap().starts_with("J9;"));
+        for version in 1..=9 {
             let encoded = format!("J{version};1,T:CO_01:2278:0=");
             for seeking in [false, true] {
                 let mut restored = Journal::new_session(&encoded, seeking).unwrap();
                 assert_eq!(restored.scene_phase_checkpoint_enabled(), version >= 8);
+                assert_eq!(
+                    restored.mixed_scene_phase_checkpoint_enabled(),
+                    version >= 9
+                );
                 restored.observe("T:CO_01:2278:0");
                 assert_eq!(restored.snapshot().unwrap(), encoded);
             }
         }
+    }
+
+    #[test]
+    fn mixed_animation_natural_completion_preserves_replay_for_later_text() {
+        for version in [8, 9] {
+            let start = format!("J{version};1,B:ROOT:42:1=");
+            let mut live = Journal::new(&start).unwrap();
+            live.observe_animation_boundary("ROOT", 42, 1);
+            live.finish_restore();
+            live.mark_mixed_animation();
+            live.observe("animation-end:1");
+            live.observe("T:ROOT:43:0");
+            let saved = live.snapshot().unwrap();
+            assert_eq!(live.requires_input_replay(), version >= 9);
+            assert!(live
+                .snapshot_event("T")
+                .starts_with(&format!("S\tT\t{}\tJ{version};", version >= 9)));
+            let mut cold = Journal::new(&saved).unwrap();
+            cold.observe_animation_boundary("ROOT", 42, 1);
+            cold.mark_mixed_animation();
+            cold.observe("animation-end:1");
+            cold.observe("T:ROOT:43:0");
+            assert!(cold.at_target());
+            assert_eq!(cold.snapshot().unwrap(), saved);
+            assert_eq!(cold.requires_input_replay(), version >= 9);
+            cold.finish_restore();
+            cold.observe("T:ROOT:44:2");
+            assert!(cold
+                .snapshot_event("T")
+                .starts_with(&format!("S\tT\t{}\tJ{version};", version >= 9)));
+        }
+    }
+
+    #[test]
+    fn explicit_j8_phase_history_replays_without_enabling_mixed_effects() {
+        let saved = "J8;1,T:ROOT:42:0=;1,phase-save:0:1=true;1,P:ROOT:42:0:1=;1,animation-wait:ROOT:43:0=;1,B:ROOT:43:0=;1,animation-phase-save:0:1=true;1,Q:ROOT:43:0:1=";
+        let mut replay = Journal::new_session(saved, true).unwrap();
+        assert!(replay.scene_phase_checkpoint_enabled());
+        assert!(!replay.mixed_scene_phase_checkpoint_enabled());
+        replay.observe("T:ROOT:42:0");
+        assert!(replay.exchange_phase_save("ROOT", 42, 0, 1, false));
+        assert!(!replay.at_target());
+        replay.observe("animation-wait:ROOT:43:0");
+        replay.observe_animation_boundary("ROOT", 43, 0);
+        assert!(replay.exchange_animation_phase_save("ROOT", 43, 0, 1, false));
+        assert!(replay.at_target());
+        assert_eq!(replay.snapshot().unwrap(), saved);
+        replay.finish_restore();
+        replay.observe("T:ROOT:44:1");
+        assert!(replay.snapshot().unwrap().starts_with("J8;"));
+        assert!(!replay.mixed_scene_phase_checkpoint_enabled());
     }
 
     #[test]
@@ -519,7 +588,7 @@ mod tests {
         live.exchange("skip", "false");
         live.observe_marker_boundary("CO_01", 2279, 1, true);
         let saved = live.snapshot().unwrap();
-        assert!(saved.starts_with("J8;"));
+        assert!(saved.starts_with("J9;"));
         assert!(saved.ends_with(";1,A:CO_01:2279:1:true="));
         let mut replay = Journal::new(&saved).unwrap();
         replay.observe("animation-wait:CO_01:1301:1");
@@ -566,7 +635,7 @@ mod tests {
         fresh.observe("T:CLAIRE_13:24805:124");
         assert_eq!(
             fresh.snapshot_event("T"),
-            "S\tT\ttrue\tJ8;1,T:CLAIRE_13:24805:124="
+            "S\tT\ttrue\tJ9;1,T:CLAIRE_13:24805:124="
         );
         for version in [1, 2, 3, 4] {
             let encoded = format!(
@@ -654,7 +723,7 @@ mod tests {
         assert!(fresh.timer_input_enabled());
         assert!(fresh.pna_input_enabled());
         fresh.observe("T:CO_01:2278:1");
-        assert!(fresh.snapshot().unwrap().starts_with("J8;"));
+        assert!(fresh.snapshot().unwrap().starts_with("J9;"));
         for version in [1, 2, 3, 4, 5, 6] {
             let original = format!("J{version};1,T:CO_01:2278:1=");
             let mut restored = Journal::new(&original).unwrap();
@@ -739,7 +808,7 @@ mod tests {
         journal.exchange("skip", "false");
         journal.observe("resources:abc");
         journal.observe("T:CO_01:2278:1");
-        assert!(journal.snapshot_event("T").starts_with("S\tT\tfalse\tJ8;"));
+        assert!(journal.snapshot_event("T").starts_with("S\tT\tfalse\tJ9;"));
         let mut restored = Journal::new(&journal.snapshot().unwrap()).unwrap();
         for identity in [
             "checkpoint:false",
@@ -754,7 +823,7 @@ mod tests {
         restored.observe("checkpoint:true");
         restored.exchange("skip", "false");
         restored.observe("T:CO_01:2323:2");
-        assert!(restored.snapshot_event("T").starts_with("S\tT\tfalse\tJ8;"));
+        assert!(restored.snapshot_event("T").starts_with("S\tT\tfalse\tJ9;"));
         // Ordinary PC/marker saves remain eligible after leaving the callback;
         // neither J2 nor a fingerprint implies animation input history.
         let legacy = Journal::new("J1;1,T:CO_01:2278:1=").unwrap();
@@ -766,12 +835,12 @@ mod tests {
         let mut journal = Journal::new("").unwrap();
         journal.observe("resources:abc");
         journal.observe_animation_boundary("CO_01", 1299, 1);
-        assert!(journal.snapshot_event("B").starts_with("S\tB\ttrue\tJ8;"));
+        assert!(journal.snapshot_event("B").starts_with("S\tB\ttrue\tJ9;"));
         assert!(!journal.exchange_animation_input(1, false));
         journal.observe("animation-end:1");
         assert_eq!(journal.unavailable_snapshot_event(), "S\t-\tfalse\t");
         journal.observe("T:CO_01:2278:1");
-        assert!(journal.snapshot_event("T").starts_with("S\tT\tfalse\tJ8;"));
+        assert!(journal.snapshot_event("T").starts_with("S\tT\tfalse\tJ9;"));
         let mut restored = Journal::new(&journal.snapshot().unwrap()).unwrap();
         restored.observe("resources:abc");
         restored.observe_animation_boundary("CO_01", 1299, 1);
@@ -779,7 +848,7 @@ mod tests {
         restored.observe("animation-end:1");
         restored.observe("T:CO_01:2278:1");
         assert!(restored.at_target());
-        assert!(restored.snapshot_event("T").starts_with("S\tT\tfalse\tJ8;"));
+        assert!(restored.snapshot_event("T").starts_with("S\tT\tfalse\tJ9;"));
     }
 
     #[test]
@@ -791,7 +860,7 @@ mod tests {
         journal.observe("resources:abc");
         journal.observe_animation_boundary("CO_01", 1299, 1);
         let boundary = journal.snapshot().unwrap();
-        assert!(boundary.starts_with("J8;"));
+        assert!(boundary.starts_with("J9;"));
         let mut restored = Journal::new(&boundary).unwrap();
         restored.observe("animation-wait:CO_01:1299:1");
         restored.exchange("skip", "true");
@@ -829,7 +898,7 @@ mod tests {
             }
         }
         assert!(replay.at_target());
-        assert!(replay.snapshot_event("T").starts_with("S\tT\ttrue\tJ8;"));
+        assert!(replay.snapshot_event("T").starts_with("S\tT\ttrue\tJ9;"));
         assert_eq!(replay.snapshot().unwrap(), continued);
     }
 
@@ -952,7 +1021,7 @@ mod tests {
     #[test]
     fn rejects_versions_runs_and_nonboundary_endpoints() {
         for value in [
-            "J9;1,T:a=",
+            "J10;1,T:a=",
             "J1",
             "J1;0,T:a=",
             "J1;1,p:1=false",

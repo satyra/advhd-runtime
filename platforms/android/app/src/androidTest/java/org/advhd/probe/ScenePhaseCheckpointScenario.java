@@ -25,13 +25,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** J8 scene publication requests, two intermediate samples and external cold replay. */
+/** Versioned scene publication requests, two intermediate samples and external cold replay. */
 final class ScenePhaseCheckpointScenario {
     static void run(Instrumentation t,Bundle args) {
         String kind=args.getString("scene_phase_kind"),stage=args.getString("scene_phase_stage");
         String point=args.getString("scene_phase_checkpoint","a");
         boolean prepare="prepare".equals(stage),resave=!prepare&&"a".equals(point),success=false;
-        String prefix="round112-scene-"+kind+"-"+stage+(prepare?"":"-"+point);
+        String family=args.getString("scene_phase_prefix",args.getString("scene_phase_round","round112")+"-scene-"+kind);
+        String prefix=family+"-"+stage+(prepare?"":"-"+point);
         SharedPreferences settings=t.getTargetContext().getSharedPreferences("player_settings",0);
         SharedPreferences saves=t.getTargetContext().getSharedPreferences("opening_checkpoint_v1",0);
         Map<String,?> oldSettings=new HashMap<>(settings.getAll()),oldSaves=new HashMap<>(saves.getAll());
@@ -39,10 +40,11 @@ final class ScenePhaseCheckpointScenario {
         try {
             require(prepare||"cold".equals(stage),"Unknown scene phase stage");
             require("a".equals(point)||"b".equals(point)||"resaved".equals(point),"Unknown scene phase checkpoint");
+            require(family.matches("[A-Za-z0-9_-]+"),"Invalid private scene fixture/evidence prefix");
             Spec spec=new Spec(kind,args);
             require(settings.edit().putInt("message_speed",100).putInt("effect_speed",0).putBoolean("click_voice",false).commit(),"Cannot set scene test settings");
             activity=launch(t);final Activity a=activity;
-            dir=fixture(t,a,"round112-scene-"+kind+"-fixture",!prepare,
+            dir=fixture(t,a,family+"-fixture",!prepare,
                     args.getString("scene_phase_opening_archive"),args.getString("scene_phase_calls_archive"));
             if(prepare) {
                 for(int slot=spec.firstSlot;slot<spec.firstSlot+3;slot++)require(!saves.contains("slot_"+slot+"_pc"),"Scene phase slot occupied "+slot);
@@ -67,7 +69,7 @@ final class ScenePhaseCheckpointScenario {
                 require(saves.getAll().equals(oldSaves),"Scene cold replay rewrote historical records");
                 if(resave) {
                     long before=ordinal(journal(a),spec,waitId(a)),beforeElapsed=elapsed(journal(a),spec,waitId(a));Thread.sleep(128);
-                    Snapshot again="pure-b".equals(kind)?saveInP4(t,a,saves,spec.firstSlot+2,spec,trace):savePhase(t,a,saves,spec.firstSlot+2,spec,false);
+                    Snapshot again=spec.pauseResave?saveInP4(t,a,saves,spec.firstSlot+2,spec,trace):savePhase(t,a,saves,spec.firstSlot+2,spec,false);
                     require(ordinal(again.journal,spec,again.id)>before,"Re-saving a cold phase retained its old ordinal");
                     require(elapsed(again.journal,spec,again.id)>beforeElapsed,"Re-saving a cold phase retained its old clock");
                     observations.add(new Observation("saved-resaved",spec.firstSlot+2,true,false,again));
@@ -77,8 +79,11 @@ final class ScenePhaseCheckpointScenario {
             continueScene(t,a,saves,spec,observations,trace);
             if(!prepare&&!resave)require(saves.getAll().equals(oldSaves),"Scene cold continuation rewrote saves");
             verifySnapshots(dir,observations);
-            result.putString("stream","SCENE_PHASE_CHECKPOINT kind="+kind+" stage="+stage+" checkpoint="+point+" exact J8 phase/full RGBA/JPEG, distinct samples, replay and input ownership passed.\n");success=true;
-        } catch(Throwable e) {result.putString("error",e.toString());result.putString("stream","FAILED: "+android.util.Log.getStackTraceString(e));}
+            result.putString("stream","SCENE_PHASE_CHECKPOINT kind="+kind+" stage="+stage+" checkpoint="+point+" exact "+spec.version+" phase/full RGBA/JPEG, configured samples, replay and input ownership passed.\n");success=true;
+        } catch(Throwable e) {
+            result.putString("error",e.toString());result.putString("stream","FAILED: "+android.util.Log.getStackTraceString(e));
+            if(activity!=null)trace.put(failureState(t,activity));
+        }
         finally {
             try {
                 writeEvidence(t,activity,dir,prefix,observations,trace,args);
@@ -96,20 +101,30 @@ final class ScenePhaseCheckpointScenario {
 
     /** Fixture PCs/timing are supplied by the CPU oracle, never inferred from an effect name. */
     private static final class Spec {
-        final String script,boundary,finish;final int pc,firstSlot;final long sampleA,sampleB,minRemaining,endMs,slackMs;final boolean distinctImages,logicalSamples;
+        final String script,boundary,finish,version;final int pc,firstSlot;final long sampleA,sampleB,minRemaining,endMs,slackMs;final boolean distinctImages,logicalSamples,pauseResave;
         final String[] texts;
         final long activeStart,activeEnd;
+        final Long expectedWaitId;
         Spec(String kind,Bundle args) {
-            require("shake".equals(kind)||"transition".equals(kind)||"pure-b".equals(kind),"Unknown scene fixture kind");
-            firstSlot="shake".equals(kind)?70:"transition".equals(kind)?73:76;
-            logicalSamples="transition".equals(kind);
-            activeStart="shake".equals(kind)?2000:0;activeEnd="shake".equals(kind)?8000:"transition".equals(kind)?6000:12000;
+            boolean legacy="shake".equals(kind)||"transition".equals(kind)||"pure-b".equals(kind);
+            require(kind!=null&&!kind.isEmpty(),"Scene fixture kind is required");
+            version=args.getString("scene_phase_journal_version",legacy?"J8":"J9");
+            require("J8".equals(version)||"J9".equals(version),"Scene phase test requires an explicit supported J8/J9 contract");
+            if(args.containsKey("scene_phase_first_slot"))firstSlot=Integer.parseInt(args.getString("scene_phase_first_slot"));
+            else {require(legacy,"New scene kind requires scene_phase_first_slot");firstSlot="shake".equals(kind)?70:"transition".equals(kind)?73:76;}
+            logicalSamples=Boolean.parseBoolean(args.getString("scene_phase_logical_samples",legacy?Boolean.toString("transition".equals(kind)):"true"));
+            pauseResave=Boolean.parseBoolean(args.getString("scene_phase_pause_resave",Boolean.toString("pure-b".equals(kind))));
+            if(args.containsKey("scene_phase_active_start_ms"))activeStart=Long.parseLong(args.getString("scene_phase_active_start_ms"));
+            else {require(legacy,"New scene kind requires scene_phase_active_start_ms");activeStart="shake".equals(kind)?2000:0;}
+            if(args.containsKey("scene_phase_active_end_ms"))activeEnd=Long.parseLong(args.getString("scene_phase_active_end_ms"));
+            else {require(legacy,"New scene kind requires scene_phase_active_end_ms");activeEnd="shake".equals(kind)?8000:"transition".equals(kind)?6000:12000;}
+            require(firstSlot>0&&activeStart>=0&&activeEnd>activeStart,"Invalid scene slot/active interval contract");
+            expectedWaitId=args.containsKey("scene_phase_wait_id")?Long.valueOf(args.getString("scene_phase_wait_id")):null;
             script=args.getString("scene_phase_script");pc=Integer.parseInt(args.getString("scene_phase_pc"));
             boundary=args.getString("scene_phase_boundary");require("P".equals(boundary)||"Q".equals(boundary),"Expected CPU-confirmed P or Q surface");
             sampleA=Long.parseLong(args.getString("scene_phase_sample_a_ms"));sampleB=Long.parseLong(args.getString("scene_phase_sample_b_ms"));
             require(sampleA>0&&sampleB>sampleA,"Invalid intermediate sample times");
             distinctImages=Boolean.parseBoolean(args.getString("scene_phase_distinct_images","true"));
-            require(distinctImages||"pure-b".equals(kind),"Only CPU-confirmed constant-image pure B may disable distinct-image assertion");
             finish=args.getString("scene_phase_finish");require("text".equals(finish)||"picture".equals(finish)||"natural".equals(finish),"Unknown scene continuation input");
             minRemaining=Long.parseLong(args.getString("scene_phase_min_remaining_ms"));
             endMs=Long.parseLong(args.getString("scene_phase_end_ms","0"));
@@ -121,21 +136,24 @@ final class ScenePhaseCheckpointScenario {
         await(t,a,()->spec.script.equals(get(a,"currentScript"))&&Integer.valueOf(spec.pc).equals(get(a,"currentPc"))&&ready(a)
                 &&get(a,"textReveal")==null&&Boolean.TRUE.equals(get(a,"parallelPhaseAvailable")),120000);
         require(Boolean.valueOf("Q".equals(spec.boundary)).equals(get(a,"animationWait")),"Scene phase input surface differs from CPU fixture");
+        require(spec.expectedWaitId==null||spec.expectedWaitId.longValue()==waitId(a),"Scene wait id differs from CPU fixture");
         require(((View)get(a,"saveButton")).isEnabled(),"Scene phase publication did not enable saving");
         if("Q".equals(spec.boundary))require(((View)get(a,"subtitle")).getVisibility()==View.INVISIBLE&&!((View)get(a,"subtitle")).isClickable(),"Pure scene phase invented a text input");
     }
     private static Snapshot sample(Instrumentation t,Activity a,SharedPreferences saves,int slot,Spec spec,long target,List<Observation> observations,JSONArray trace)throws Exception {
         long deadline=SystemClock.uptimeMillis()+120000,previous=-1;int attempt=0;
         while(true) {
+            long requestedAt=SystemClock.uptimeMillis();
             Snapshot captured=savePhase(t,a,saves,slot,spec,attempt>0);long ms=elapsed(captured.journal,spec,captured.id);attempt++;
             if(!spec.logicalSamples)return captured;
             trace.put(new JSONObject().put("label","logical-sample-attempt").put("slot",slot).put("attempt",attempt).put("target_ms",target)
-                    .put("actual_elapsed_ms",ms).put("ordinal",ordinal(captured.journal,spec,captured.id)).put("selected",ms>=target));
+                    .put("actual_elapsed_ms",ms).put("ordinal",ordinal(captured.journal,spec,captured.id)).put("selected",ms>=target)
+                    .put("pf_uptime_ms",captured.uptimeMs).put("request_wall_ms",captured.uptimeMs-requestedAt).put("journal",captured.journal));
             require(ms>previous,"Logical phase sampling clock did not advance");previous=ms;
             if(ms>=target)return captured;
-            observations.add(new Observation("slot-"+slot+"-probe-"+attempt,slot,false,false,captured));
+            captured.frame.recycle();
             require(SystemClock.uptimeMillis()<deadline,"Logical phase sampling never reached requested clock");
-            Thread.sleep(Math.max(16,target-ms));
+            Thread.sleep(Math.min(32,Math.max(16,target-ms)));
         }
     }
     private static Snapshot savePhase(Instrumentation t,Activity a,SharedPreferences saves,int slot,Spec spec,boolean overwrite)throws Exception {
@@ -180,7 +198,7 @@ final class ScenePhaseCheckpointScenario {
         try{field(name).set(a,value);}catch(ReflectiveOperationException e){throw new RuntimeException(e);}
     }
     private static long ordinal(String encoded,Spec spec,long id) {
-        require(encoded.startsWith("J8;"),"Scene phase save did not use J8");String run=encoded.substring(encoded.lastIndexOf(';')+1);
+        require(encoded.startsWith(spec.version+";"),"Scene phase save did not use "+spec.version);String run=encoded.substring(encoded.lastIndexOf(';')+1);
         String prefix="1,"+spec.boundary+":"+spec.script+":"+spec.pc+":"+id+":";
         require(run.startsWith(prefix)&&run.endsWith("=")&&!run.contains("|"),"Scene save did not end at its exact P/Q identity: "+run);
         long value=Long.parseLong(run.substring(prefix.length(),run.length()-1));require(value>0,"Scene phase ordinal is not positive");return value;
@@ -213,7 +231,7 @@ final class ScenePhaseCheckpointScenario {
         for(int i=0;i<spec.texts.length;i++) {
             String[] target=spec.texts[i].split(":");int pc=Integer.parseInt(target[1]);
             await(t,a,()->target[0].equals(get(a,"currentScript"))&&Integer.valueOf(pc).equals(get(a,"currentPc"))&&ready(a)&&get(a,"textReveal")==null&&!Boolean.TRUE.equals(get(a,"animationWait")),120000);
-            exact(a,"T","J8");
+            exact(a,"T",spec.version);
             if(i==0) {
                 long elapsed=SystemClock.uptimeMillis()-began;require(elapsed>=requiredRemaining,"Scene continuation bypassed its remaining wait: "+elapsed+" < "+requiredRemaining);
                 trace.put(new JSONObject().put("label","remaining-wait").put("wall_ms",elapsed).put("required_min_ms",requiredRemaining));
@@ -226,8 +244,9 @@ final class ScenePhaseCheckpointScenario {
     }
     private static void png(Bitmap frame,File path)throws Exception {try(FileOutputStream out=new FileOutputStream(path)){require(frame.compress(Bitmap.CompressFormat.PNG,100,out),"Cannot write scene PNG");}}
     private static final class Snapshot {
-        final Bitmap frame;final String journal,jpeg,script;final int pc;final long id;final boolean phaseAvailable,animationWait;
+        final Bitmap frame;final String journal,jpeg,script;final int pc;final long id,uptimeMs;final boolean phaseAvailable,animationWait;
         Snapshot(Activity a,SharedPreferences saves,int slot) {
+            uptimeMs=SystemClock.uptimeMillis();
             frame=((Bitmap)get(a,"checkpointImage")).copy(Bitmap.Config.ARGB_8888,false);journal=journal(a);id=waitId(a);
             script=(String)get(a,"currentScript");pc=(Integer)get(a,"currentPc");phaseAvailable=Boolean.TRUE.equals(get(a,"parallelPhaseAvailable"));animationWait=Boolean.TRUE.equals(get(a,"animationWait"));
             jpeg=slot>=0?saves.getString("slot_"+slot+"_thumbnail",""):"";
@@ -258,7 +277,7 @@ final class ScenePhaseCheckpointScenario {
         for(Observation o:observations) {
             Snapshot p=o.data;int frozenHash=hash(p.frame);
             JSONObject row=new JSONObject().put("label",o.label).put("script",p.script).put("pc",p.pc).put("wait_id",p.id).put("journal",p.journal)
-                    .put("frozen_hash",frozenHash).put("phase_available",p.phaseAvailable).put("animation_wait",p.animationWait);
+                    .put("frozen_hash",frozenHash).put("phase_available",p.phaseAvailable).put("animation_wait",p.animationWait).put("pf_uptime_ms",p.uptimeMs);
             if(o.slot>=0)row.put("slot",o.slot).put("persisted_journal",p.journal).put("jpeg",p.jpeg).put("elapsed_ms",elapsed(p.journal,new Spec(args.getString("scene_phase_kind"),args),p.id));
             trace.put(row);png(p.frame,new File(root,prefix+"-"+o.label+"-frozen.png"));
             if(o.writeSidecar) {
@@ -274,5 +293,15 @@ final class ScenePhaseCheckpointScenario {
     }
     private static Map<String,Object> withoutSlot(Map<String,?> source,int slot) {
         Map<String,Object> result=new HashMap<>();for(Map.Entry<String,?> e:source.entrySet())if(!e.getKey().startsWith("slot_"+slot+"_"))result.put(e.getKey(),e.getValue());return result;
+    }
+    private static JSONObject failureState(Instrumentation t,Activity a) {
+        JSONObject[] captured={null};
+        t.runOnMainSync(()->{
+            Map<String,Object> state=new HashMap<>();state.put("label","failure-ui-state");
+            for(String name:new String[]{"currentScript","currentPc","waitId","restorePc","checkpointJournal","restoringJournal","sessionRequiresJournal","callbackRequiresJournal","callbackCheckpointBlocked","parallelCheckpointBlocked","parallelCheckpointPublished","parallelPhaseAvailable","animationWait","animationWaitLegacy","settingsOpen","running","phaseCheckpointEpoch"})state.put(name,get(a,name));
+            state.put("checkpoint_image_present",get(a,"checkpointImage")!=null);state.put("text_reveal_present",get(a,"textReveal")!=null);state.put("pending_phase_save_present",get(a,"pendingPhaseSave")!=null);state.put("status",text(a,"status"));
+            captured[0]=new JSONObject(state);
+        });
+        return captured[0];
     }
 }

@@ -151,14 +151,36 @@ enum FixtureKind {
     CrossNewShake,
     ScenePhaseShake,
     ScenePhaseTransitionAsync,
+    MixedTextTransitionFirst,
+    MixedTextShakeFirst,
+    MixedInnerAnimation,
+    MixedActiveCapture,
+    PreloadedCaptureControl,
+    MixedUnverifiedRecapture,
     CrossNewTransition,
     CrossWindow,
     CrossWindowNoYield,
 }
 
 fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixture, usize) {
+    let fixture_kind = timer;
     let scene_shake = timer == FixtureKind::ScenePhaseShake;
-    let scene_async = timer == FixtureKind::ScenePhaseTransitionAsync;
+    let active_capture = timer == FixtureKind::MixedActiveCapture;
+    let unverified_recapture = timer == FixtureKind::MixedUnverifiedRecapture;
+    let preload_capture = matches!(
+        timer,
+        FixtureKind::MixedActiveCapture | FixtureKind::PreloadedCaptureControl
+    );
+    let mixed = match timer {
+        FixtureKind::MixedTextTransitionFirst => Some((8.0f32, 6.0f32, false)),
+        FixtureKind::MixedTextShakeFirst => Some((6.0f32, 8.0f32, false)),
+        FixtureKind::MixedInnerAnimation => Some((6.0f32, 4.0f32, true)),
+        FixtureKind::MixedActiveCapture => Some((8.0f32, 6.0f32, false)),
+        FixtureKind::MixedUnverifiedRecapture => Some((8.0f32, 6.0f32, false)),
+        _ => None,
+    };
+    let scene_async =
+        timer == FixtureKind::ScenePhaseTransitionAsync || mixed.is_some() || preload_capture;
     let scene_static = scene_shake || scene_async;
     let timer = if scene_shake {
         FixtureKind::CrossNewShake
@@ -239,7 +261,7 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         let mut decoder =
             advhd_script::Decoder::new(&body, advhd_script::Profile::AdvHd19910Candidate);
         std::iter::from_fn(|| decoder.next_instruction().unwrap())
-            .find(|i| i.pc >= 10269 + 80)
+            .find(|i| i.pc >= 10269 + if mixed.is_some() { 180 } else { 80 })
             .unwrap()
             .pc
     } else {
@@ -430,7 +452,7 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         println!("round109 {timer:?} E6 pc={} child={} split={split} proof_flag=950 false_target={} end={} tail_capture={}",0x4e8,0x4e8+9,0x547,0x8ac,split+16);
     }
     if scene_async {
-        playback = cross_transition(6.0);
+        playback = cross_transition(mixed.map_or(6.0, |(_, transition, _)| transition));
         playback[3..5].copy_from_slice(&36i16.to_le_bytes());
         let mut position = b"\x46st03\0\x00\x00\x00".to_vec();
         for value in [80.0f32, 0.0, 0.0, 0.0] {
@@ -439,6 +461,31 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         playback.splice(2..2, position);
         let mode = playback.len() - 2;
         playback[mode] = 0;
+        if let Some((seconds, _, inner)) = mixed {
+            let mut shake = cross_shake(seconds);
+            *shake.last_mut().unwrap() = 0;
+            let parameters =
+                advhd_script::native_shake::ShakeParameters::parse(&shake[1..]).unwrap();
+            assert_eq!(parameters.wait_mode, 0);
+            // Capture precedes quake start: source has no active-shake history.
+            if active_capture {
+                playback.splice(0..0, shake);
+            } else {
+                playback.splice(2..2, shake);
+            }
+            if inner {
+                playback.extend(position_animation(b"st03", b"MIXED", 160.0, 8.0));
+                playback.extend(animation_wait(b"st03", b"MIXED", 2));
+            }
+        }
+        if unverified_recapture {
+            playback.extend([0x64, 0]);
+        }
+        if preload_capture {
+            let mut prelude = timer_create(b"pre", 0.016);
+            prelude.extend(timer_wait(b"pre"));
+            playback.splice(0..0, prelude);
+        }
         playback.push(0x06);
         playback.extend(0x8acu32.to_le_bytes());
         let scene_pc = 10269;
@@ -446,7 +493,11 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         body[scene_pc..scene_pc + playback.len()].copy_from_slice(&playback);
         playback = vec![0x06];
         playback.extend((scene_pc as u32).to_le_bytes());
-        println!("round112 independent async capture10269 position10271 effect10296 rootT2278 duration6s effect36 mode0 no_callback_registration");
+        if mixed.is_some() {
+            println!("round113 mixed={mixed:?} active_capture={active_capture} preload_timer={preload_capture}; effect36 mode0, direct operands, no callback registration");
+        } else {
+            println!("round112 independent async capture10269 position10271 effect10296 rootT2278 duration6s effect36 mode0 no_callback_registration");
+        }
     }
     assert!(playback.len() <= 0x548 - 0x4e8);
     body[0x4e8..0x548].fill(0);
@@ -764,7 +815,7 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
     repacked.extend(index);
     repacked.extend(payload);
     let dir = std::env::temp_dir().join(format!(
-        "advhd-callback-{}-{autoremove}-{timer:?}",
+        "advhd-callback-{}-{autoremove}-{fixture_kind:?}",
         std::process::id()
     ));
     fs::create_dir(&dir).unwrap();
@@ -2430,6 +2481,7 @@ fn scene_phase_fixtures_preserve_active_effects_and_text_free_waits() {
                         can_checkpoint,
                         transition,
                         render,
+                        ..
                     } if !pure && pages.get() == 1 && (125..350).contains(&ticks.get()) => {
                         assert_eq!(Some(id), root_id.get());
                         assert!(can_checkpoint);
@@ -2453,6 +2505,7 @@ fn scene_phase_fixtures_preserve_active_effects_and_text_free_waits() {
                         can_checkpoint,
                         transition,
                         render,
+                        ..
                     } if pure && Some(id) == animation_id.get() => {
                         assert_eq!(Some(id), animation_id.get());
                         assert!(can_checkpoint);
@@ -2586,6 +2639,7 @@ fn scene_phase_independent_async_transition_advances_without_other_waits() {
                     can_checkpoint,
                     transition,
                     render,
+                    ..
                 } if [200, 250].contains(&(ticks.get() - root_tick.get()))
                     && samples
                         .borrow()
@@ -2678,4 +2732,686 @@ fn scene_phase_independent_async_transition_advances_without_other_waits() {
     assert_eq!(samples.len(), 2);
     assert!(samples[0].1 < samples[1].1);
     assert!(samples[0].2.argb != samples[1].2.argb);
+}
+
+fn mixed_phase_frame(
+    source: &Frame,
+    render: &dyn Fn() -> Frame,
+    transition: Option<advhd_probe::ScenePhaseTransition>,
+    finish: Option<&dyn Fn(Frame) -> Frame>,
+) -> (Frame, bool) {
+    let target = render();
+    assert!(
+        target.argb == render().argb,
+        "raw phase rendering resampled RNG"
+    );
+    let compose = |target: &Frame| match transition {
+        Some(advhd_probe::ScenePhaseTransition::Captured { progress }) => source
+            .compose_transition(
+                target,
+                advhd_probe::CapturedTransition::VerticalCrop,
+                progress,
+            ),
+        Some(advhd_probe::ScenePhaseTransition::Masked { .. }) => {
+            panic!("fixture requires effect36")
+        }
+        None => target.clone(),
+    };
+    let composed = compose(&target);
+    if let Some(finish) = finish {
+        let frame = finish(composed.clone());
+        assert!(
+            frame.argb == finish(composed).argb,
+            "finish_render resampled RNG"
+        );
+        assert!(target.argb == render().argb);
+        let order_diff = transition.is_some() && frame.argb != compose(&finish(target)).argb;
+        (frame, order_diff)
+    } else {
+        (composed, false)
+    }
+}
+
+#[test]
+#[ignore = "licensed mixed stage2 shake/transition and inner48 phase fixtures"]
+fn mixed_scene_phase_fixtures_preserve_order_and_independent_remaining_waits() {
+    let cases = [
+        (
+            FixtureKind::MixedTextTransitionFirst,
+            "round113-scene-transition-first",
+            8.0f32,
+            6.0f32,
+            false,
+        ),
+        (
+            FixtureKind::MixedTextShakeFirst,
+            "round113-scene-shake-first",
+            6.0,
+            8.0,
+            false,
+        ),
+        (
+            FixtureKind::MixedInnerAnimation,
+            "round113-scene-inner",
+            6.0,
+            4.0,
+            true,
+        ),
+    ];
+    let fixtures: Vec<_> = cases
+        .into_iter()
+        .map(|(kind, prefix, shake, transition, inner)| {
+            let (files, fixture, _) = fixture_variant(false, kind);
+            if let Some(output) = std::env::var_os("ADVHD_CALLBACK_FIXTURE_DIR") {
+                let output = PathBuf::from(output);
+                fs::copy(
+                    fixture.0.join("AdvHD.cmv"),
+                    output.join(format!("{prefix}-opening.arc")),
+                )
+                .unwrap();
+                fs::copy(
+                    fixture.0.join("Rio.arc"),
+                    output.join(format!("{prefix}-calls.arc")),
+                )
+                .unwrap();
+            }
+            let archive_bytes = fs::read(&files.opening).unwrap();
+            let archive = WillV2Archive::parse(&archive_bytes).unwrap();
+            let entry = archive
+                .entries()
+                .iter()
+                .find(|e| e.name().eq_ignore_ascii_case("CO_01.ws2"))
+                .unwrap();
+            let body: Vec<_> = Footer8Envelope::split_raw(entry.raw_payload())
+                .unwrap()
+                .encoded_body
+                .iter()
+                .map(|b| b.rotate_right(2))
+                .collect();
+            let mut decoder =
+                advhd_script::Decoder::new(&body, advhd_script::Profile::AdvHd19910Candidate);
+            let mut opcodes = Vec::new();
+            while let Some(i) = decoder.next_instruction().unwrap() {
+                if i.pc < 10269 {
+                    continue;
+                }
+                println!(
+                    "round113 {prefix} PC{} op{:02x} operands={:02x?}",
+                    i.pc, i.opcode, i.operands
+                );
+                opcodes.push(i.opcode);
+                match i.opcode {
+                    0x64 => assert_eq!(i.operands, [0]),
+                    0x67 => assert_eq!(
+                        advhd_script::native_shake::ShakeParameters::parse(i.operands).unwrap(),
+                        advhd_script::native_shake::ShakeParameters {
+                            kind: 3,
+                            stage: 2,
+                            repeats: 0,
+                            seconds: shake,
+                            values: [24., 24., 0., 0.],
+                            wait_mode: 0
+                        }
+                    ),
+                    0x46 => {
+                        assert_eq!(&i.operands[..8], b"st03\0\x00\x00\x00");
+                        assert_eq!(
+                            f32::from_le_bytes(i.operands[8..12].try_into().unwrap()),
+                            80.0
+                        );
+                        assert!(i.operands[12..].iter().all(|b| *b == 0));
+                    }
+                    0x65 => assert_eq!(
+                        advhd_script::native_effects::TransitionParameters::parse(i.operands)
+                            .unwrap(),
+                        advhd_script::native_effects::TransitionParameters {
+                            effect_index: 36,
+                            style: 0,
+                            primary: transition,
+                            secondary: 0.,
+                            mode: 0,
+                            resource: b""
+                        }
+                    ),
+                    0x47 => assert_eq!(
+                        advhd_script::native_animation::AnimationParameters::parse(i.operands)
+                            .unwrap(),
+                        advhd_script::native_animation::AnimationParameters {
+                            layer_name: b"st03",
+                            animation_name: b"MIXED",
+                            group: 1,
+                            curve: 0,
+                            indirect_mask: 0,
+                            values: [160., 0., 0., 0.],
+                            duration_seconds: 8.,
+                            repeat: 0,
+                            delay_seconds: 0.
+                        }
+                    ),
+                    0x48 => assert_eq!(
+                        advhd_script::native_animation::AnimationWaitParameters::parse(i.operands)
+                            .unwrap(),
+                        advhd_script::native_animation::AnimationWaitParameters {
+                            layer_name: b"st03",
+                            animation_name: b"MIXED",
+                            repeat_override: 0,
+                            wait_mode: 2,
+                            flag: 0,
+                            callback: b""
+                        }
+                    ),
+                    0x06 => {
+                        assert_eq!(i.operands, 2220u32.to_le_bytes());
+                        break;
+                    }
+                    _ => panic!("unexpected mixed fixture opcode"),
+                }
+            }
+            assert_eq!(
+                opcodes,
+                if inner {
+                    vec![0x64, 0x67, 0x46, 0x65, 0x47, 0x48, 0x06]
+                } else {
+                    vec![0x64, 0x67, 0x46, 0x65, 0x06]
+                }
+            );
+            (kind, prefix, files, fixture, inner)
+        })
+        .collect();
+    for (kind, prefix, files, _fixture, inner) in fixtures {
+        let ticks = Cell::new(0u32);
+        let pages = Cell::new(0usize);
+        let boundary_id = Cell::new(None);
+        let capture = RefCell::new(None::<Frame>);
+        let samples = RefCell::new(Vec::<(u32, Frame)>::new());
+        let observed = RefCell::new(Vec::<u32>::new());
+        let order_diff = Cell::new(false);
+        let sample_ticks: &[u32] = if inner {
+            &[150, 200]
+        } else if kind == FixtureKind::MixedTextTransitionFirst {
+            &[250, 420]
+        } else {
+            &[300, 420]
+        };
+        assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+            &files,
+            ProbeScope {
+                delegate_audio_playback: true,
+                retain_history_checkpoints: false,
+                phase_checkpoint_enabled: true,
+                scene_phase_checkpoint_enabled: true,
+                mixed_scene_phase_checkpoint_enabled: true,
+                ..ProbeScope::through_composited_transitions()
+            },
+            |text, wait, can_continue, _| {
+                assert_eq!(String::from_utf16(&text.script).unwrap(), "CO_01");
+                let page = pages.get();
+                pages.set(page + 1);
+                assert_eq!(wait.next_pc, [2278, 2323][page]);
+                println!(
+                    "round113 {prefix} tick{} T CO_01:{}",
+                    ticks.get(),
+                    wait.next_pc
+                );
+                if page == 0 {
+                    assert_eq!(ticks.get(), if inner { 500 } else { 0 });
+                    if !inner {
+                        boundary_id.set(Some(wait.id));
+                    }
+                    assert_eq!(samples.borrow().len(), if inner { 2 } else { 0 });
+                    can_continue
+                } else {
+                    assert_eq!(ticks.get(), if inner { 500 } else { 600 });
+                    false
+                }
+            },
+            |_| {},
+            |event| {
+                let mut phase = None;
+                match event {
+                    SceneUpdate::Tick(_) | SceneUpdate::EffectTick(_) => {
+                        ticks.set(ticks.get() + 1);
+                        assert!(ticks.get() < 800);
+                    }
+                    SceneUpdate::Capture { render } => {
+                        let frame = render();
+                        assert!(frame.argb.iter().all(|p| *p == -16777216));
+                        *capture.borrow_mut() = Some(frame);
+                    }
+                    SceneUpdate::PollParallelText { advance, .. } => *advance = ticks.get() >= 600,
+                    SceneUpdate::PollAnimationWait { advance, .. } => *advance = false,
+                    SceneUpdate::AnimationWait { script, pc, id, .. } if inner && pc == 10395 => {
+                        assert_eq!(script, "CO_01");
+                        assert_eq!(ticks.get(), 0);
+                        assert_eq!(pages.get(), 0);
+                        boundary_id.set(Some(id));
+                        println!(
+                            "round113 {prefix} B {script}:{pc} id{id} tick{}",
+                            ticks.get()
+                        );
+                    }
+                    SceneUpdate::ParallelPhase {
+                        id,
+                        can_checkpoint,
+                        transition,
+                        render,
+                        finish_render,
+                    } if !inner && pages.get() == 1 => {
+                        assert_eq!(Some(id), boundary_id.get());
+                        assert!(can_checkpoint);
+                        phase = Some((transition, render, finish_render));
+                    }
+                    SceneUpdate::AnimationPhase {
+                        id,
+                        can_checkpoint,
+                        transition,
+                        render,
+                        finish_render,
+                    } if inner && Some(id) == boundary_id.get() => {
+                        assert_eq!(pages.get(), 0);
+                        assert!(can_checkpoint);
+                        phase = Some((transition, render, finish_render));
+                    }
+                    _ => {}
+                }
+                if let Some((transition, render, finish)) = phase {
+                    let tick = ticks.get();
+                    let milestones = if inner {
+                        &[150u32, 200, 300, 400][..]
+                    } else {
+                        sample_ticks
+                    };
+                    if milestones.contains(&tick) && !observed.borrow().contains(&tick) {
+                        observed.borrow_mut().push(tick);
+                        if inner {
+                            assert_eq!(transition.is_some(), tick < 250);
+                            assert_eq!(finish.is_some(), tick < 375);
+                        } else if tick == 420 {
+                            assert_eq!(
+                                transition.is_some(),
+                                kind == FixtureKind::MixedTextShakeFirst
+                            );
+                            assert_eq!(
+                                finish.is_some(),
+                                kind == FixtureKind::MixedTextTransitionFirst
+                            );
+                        } else {
+                            assert!(transition.is_some());
+                            assert!(finish.is_some());
+                        }
+                        println!("round113 {prefix} phase tick{tick} transition={transition:?} shake_finish={}",finish.is_some());
+                        if sample_ticks.contains(&tick) {
+                            let (frame, diff) = mixed_phase_frame(
+                                capture.borrow().as_ref().unwrap(),
+                                render,
+                                transition,
+                                finish,
+                            );
+                            order_diff.set(order_diff.get() || diff);
+                            assert_eq!((frame.width, frame.height), (1280, 720));
+                            assert!(frame.argb.iter().any(|p| *p != -16777216));
+                            let hash = frame
+                                .argb
+                                .iter()
+                                .flat_map(|p| p.to_le_bytes())
+                                .fold(0xcbf29ce484222325u64, |h, b| {
+                                    (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                                });
+                            println!("round113 {prefix} sampled tick{tick} fnv1a64={hash:016x} final_vs_target_only_diff={diff}");
+                            samples.borrow_mut().push((tick, frame));
+                        }
+                    }
+                }
+                true
+            }
+        ));
+        assert_eq!(pages.get(), 2);
+        assert_eq!(samples.borrow().len(), 2);
+        assert!(samples.borrow()[0].1.argb != samples.borrow()[1].1.argb);
+        assert!(
+            order_diff.get(),
+            "must distinguish shake after composition from shaking target only"
+        );
+        assert_eq!(observed.borrow().len(), if inner { 4 } else { 2 });
+    }
+}
+
+#[test]
+#[ignore = "licensed stage2 active-quake capture history and post-composition phase"]
+fn mixed_scene_active_capture_preserves_baked_source_and_cached_finish() {
+    let sources = RefCell::new(Vec::<Frame>::new());
+    for kind in [
+        FixtureKind::PreloadedCaptureControl,
+        FixtureKind::MixedActiveCapture,
+    ] {
+        let active = kind == FixtureKind::MixedActiveCapture;
+        let (files, fixture, _) = fixture_variant(false, kind);
+        if active {
+            if let Some(output) = std::env::var_os("ADVHD_CALLBACK_FIXTURE_DIR") {
+                let output = PathBuf::from(output);
+                fs::copy(
+                    fixture.0.join("AdvHD.cmv"),
+                    output.join("round113-scene-active-capture-opening.arc"),
+                )
+                .unwrap();
+                fs::copy(
+                    fixture.0.join("Rio.arc"),
+                    output.join("round113-scene-active-capture-calls.arc"),
+                )
+                .unwrap();
+            }
+        }
+        let archive_bytes = fs::read(&files.opening).unwrap();
+        let archive = WillV2Archive::parse(&archive_bytes).unwrap();
+        let entry = archive
+            .entries()
+            .iter()
+            .find(|e| e.name().eq_ignore_ascii_case("CO_01.ws2"))
+            .unwrap();
+        let body: Vec<_> = Footer8Envelope::split_raw(entry.raw_payload())
+            .unwrap()
+            .encoded_body
+            .iter()
+            .map(|b| b.rotate_right(2))
+            .collect();
+        let mut decoder =
+            advhd_script::Decoder::new(&body, advhd_script::Profile::AdvHd19910Candidate);
+        let mut ops = Vec::new();
+        while let Some(i) = decoder.next_instruction().unwrap() {
+            if i.pc < 10269 {
+                continue;
+            }
+            println!(
+                "round113 active-capture={active} PC{} op{:02x} operands={:02x?}",
+                i.pc, i.opcode, i.operands
+            );
+            ops.push(i.opcode);
+            match i.opcode {
+                0x11 => {
+                    let mut expected = b"pre\0\0".to_vec();
+                    expected.extend(0.016f32.to_le_bytes());
+                    assert_eq!(i.operands, expected);
+                }
+                0x12 => assert_eq!(i.operands, b"pre\0\0\0"),
+                0x67 => assert_eq!(
+                    advhd_script::native_shake::ShakeParameters::parse(i.operands).unwrap(),
+                    advhd_script::native_shake::ShakeParameters {
+                        kind: 3,
+                        stage: 2,
+                        repeats: 0,
+                        seconds: 8.,
+                        values: [24., 24., 0., 0.],
+                        wait_mode: 0
+                    }
+                ),
+                0x64 => assert_eq!(i.operands, [0]),
+                0x46 => {
+                    assert_eq!(&i.operands[..8], b"st03\0\x00\x00\x00");
+                    assert_eq!(
+                        f32::from_le_bytes(i.operands[8..12].try_into().unwrap()),
+                        80.
+                    );
+                    assert!(i.operands[12..].iter().all(|b| *b == 0));
+                }
+                0x65 => assert_eq!(
+                    advhd_script::native_effects::TransitionParameters::parse(i.operands).unwrap(),
+                    advhd_script::native_effects::TransitionParameters {
+                        effect_index: 36,
+                        style: 0,
+                        primary: 6.,
+                        secondary: 0.,
+                        mode: 0,
+                        resource: b""
+                    }
+                ),
+                0x06 => {
+                    assert_eq!(i.operands, 2220u32.to_le_bytes());
+                    break;
+                }
+                _ => panic!("unexpected preloaded capture opcode"),
+            }
+        }
+        assert_eq!(
+            ops,
+            if active {
+                vec![0x11, 0x12, 0x67, 0x64, 0x46, 0x65, 0x06]
+            } else {
+                vec![0x11, 0x12, 0x64, 0x46, 0x65, 0x06]
+            }
+        );
+        let ticks = Cell::new(0u32);
+        let initial_wait = Cell::new(None);
+        let after_initial_wait = Cell::new(false);
+        let preload_ms = Cell::new(0u32);
+        let root_tick = Cell::new(0u32);
+        let pages = Cell::new(0usize);
+        let root = Cell::new(None);
+        let sampled = RefCell::new(Vec::<(u32, Frame)>::new());
+        let capture = RefCell::new(None::<Frame>);
+        assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+            &files,
+            ProbeScope {
+                delegate_audio_playback: true,
+                retain_history_checkpoints: false,
+                phase_checkpoint_enabled: true,
+                scene_phase_checkpoint_enabled: true,
+                mixed_scene_phase_checkpoint_enabled: true,
+                ..ProbeScope::through_composited_transitions()
+            },
+            |text, wait, can_continue, _| {
+                assert_eq!(String::from_utf16(&text.script).unwrap(), "CO_01");
+                let page = pages.get();
+                pages.set(page + 1);
+                assert_eq!(wait.next_pc, [2278, 2323][page]);
+                println!(
+                    "round113 active-capture={active} tick{} T CO_01:{}",
+                    ticks.get(),
+                    wait.next_pc
+                );
+                if page == 0 {
+                    assert_eq!(
+                        preload_ms.get(),
+                        16,
+                        "pre timer must advance exactly16ms before quake/capture"
+                    );
+                    root_tick.set(ticks.get());
+                    root.set(Some(wait.id));
+                    if active {
+                        can_continue
+                    } else {
+                        false
+                    }
+                } else {
+                    assert_eq!(ticks.get() - root_tick.get(), 600);
+                    false
+                }
+            },
+            |_| {},
+            |event| {
+                match event {
+                    SceneUpdate::Tick(delta) | SceneUpdate::EffectTick(delta) => {
+                        ticks.set(ticks.get() + 1);
+                        assert!(ticks.get() < 800);
+                        if after_initial_wait.get() && capture.borrow().is_none() {
+                            preload_ms.set(preload_ms.get() + delta);
+                        }
+                    }
+                    SceneUpdate::AnimationTick(delta)
+                        if after_initial_wait.get() && capture.borrow().is_none() =>
+                    {
+                        preload_ms.set(preload_ms.get() + delta)
+                    }
+                    SceneUpdate::AnimationWait { pc: 396, id, .. } => initial_wait.set(Some(id)),
+                    SceneUpdate::AnimationWaitEnd { id } if Some(id) == initial_wait.get() => {
+                        after_initial_wait.set(true)
+                    }
+                    SceneUpdate::PollParallelText { advance, .. } => {
+                        *advance = ticks.get() >= root_tick.get() + 600
+                    }
+                    SceneUpdate::PollAnimationWait { advance, .. } => *advance = false,
+                    SceneUpdate::Capture { render } => {
+                        let frame = render();
+                        assert!(frame.argb == render().argb);
+                        assert!(
+                            frame.argb.iter().any(|p| *p != -16777216),
+                            "preload tick must select real STILL before capture"
+                        );
+                        let hash = frame
+                            .argb
+                            .iter()
+                            .flat_map(|p| p.to_le_bytes())
+                            .fold(0xcbf29ce484222325u64, |h, b| {
+                                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                            });
+                        println!("round113 active-capture={active} source_nonblack={} fnv1a64={hash:016x}",frame.argb.iter().filter(|p|**p!=-16777216).count());
+                        *capture.borrow_mut() = Some(frame);
+                    }
+                    SceneUpdate::ParallelPhase {
+                        id,
+                        can_checkpoint,
+                        transition,
+                        render,
+                        finish_render,
+                    } if active
+                        && pages.get() == 1
+                        && [150, 250].contains(&(ticks.get() - root_tick.get()))
+                        && sampled
+                            .borrow()
+                            .iter()
+                            .all(|(tick, _)| *tick != ticks.get() - root_tick.get()) =>
+                    {
+                        assert_eq!(Some(id), root.get());
+                        assert!(can_checkpoint);
+                        assert!(finish_render.is_some());
+                        let source = capture.borrow();
+                        let source = source.as_ref().unwrap();
+                        if ticks.get() - root_tick.get() == 150 {
+                            let target = render();
+                            let last_visible_row =
+                                target.argb.iter().rposition(|p| *p != -16777216).unwrap()
+                                    / target.width as usize;
+                            println!("round113 midpoint target_last_nonblack_row={last_visible_row} source_nonblack={} target_nonblack={}",source.argb.iter().filter(|p|**p!=-16777216).count(),target.argb.iter().filter(|p|**p!=-16777216).count());
+                            // Original51CAA0 at the exact device journal elapsed values
+                            // samples only these target bottom rows (including bilinear neighbours).
+                            for (elapsed, first_sample_row) in
+                                [(3008u32, 716usize), (3072, 692), (3136, 668)]
+                            {
+                                assert!(last_visible_row < first_sample_row);
+                                assert!(target.argb[first_sample_row * target.width as usize..]
+                                    .iter()
+                                    .all(|p| *p == -16777216));
+                                let progress = (f64::from(elapsed) / 6000.0) as f32;
+                                let combined = source.compose_transition(
+                                    &target,
+                                    advhd_probe::CapturedTransition::VerticalCrop,
+                                    progress,
+                                );
+                                assert!(combined.argb.iter().all(|p| *p == -16777216));
+                                let finished = finish_render.unwrap()(combined);
+                                assert!(finished.argb.iter().all(|p| *p == -16777216));
+                                println!("round113 midpoint elapsed{elapsed} progress{progress:.8} target_first_sample_row{first_sample_row} composed_and_finished_nonblack=0");
+                            }
+                            for elapsed in [2752u32, 3200, 4288, 6000] {
+                                let progress = (f64::from(elapsed) / 6000.0) as f32;
+                                let combined = source.compose_transition(
+                                    &target,
+                                    advhd_probe::CapturedTransition::VerticalCrop,
+                                    progress,
+                                );
+                                let finished = finish_render.unwrap()(combined);
+                                let visible =
+                                    finished.argb.iter().filter(|p| **p != -16777216).count();
+                                assert!(visible>0,"temporary midpoint crop must recover visible source/target content");
+                                println!("round113 midpoint recovery elapsed{elapsed} progress{progress:.8} finished_nonblack={visible}");
+                            }
+                            assert!(
+                                target.argb == render().argb,
+                                "extra midpoint inspection must not change cached draw state"
+                            );
+                        }
+                        let (frame, diff) =
+                            mixed_phase_frame(source, render, transition, finish_render);
+                        assert!(diff,"active capture still needs one fresh final shake after transition composition");
+                        let hash = frame
+                            .argb
+                            .iter()
+                            .flat_map(|p| p.to_le_bytes())
+                            .fold(0xcbf29ce484222325u64, |h, b| {
+                                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                            });
+                        println!("round113 active-capture phase relative_tick{} transition={transition:?} post_vs_target_only_diff={diff} fnv1a64={hash:016x}",ticks.get()-root_tick.get());
+                        sampled
+                            .borrow_mut()
+                            .push((ticks.get() - root_tick.get(), frame));
+                    }
+                    _ => {}
+                }
+                true
+            }
+        ));
+        sources.borrow_mut().push(capture.into_inner().unwrap());
+        assert_eq!(pages.get(), if active { 2 } else { 1 });
+        if active {
+            assert_eq!(sampled.borrow().len(), 2);
+            assert!(sampled.borrow()[0].1.argb != sampled.borrow()[1].1.argb);
+        }
+    }
+    assert!(
+        sources.borrow()[0].argb != sources.borrow()[1].argb,
+        "capture made during quake must retain its baked stage2 transform"
+    );
+}
+
+#[test]
+#[ignore = "licensed negative mixed capture during already active asynchronous transition"]
+fn mixed_scene_recapture_during_transition_refuses_phase_checkpoint() {
+    let (files, _fixture, _) = fixture_variant(false, FixtureKind::MixedUnverifiedRecapture);
+    let root = Cell::new(None);
+    let captures = Cell::new(0u32);
+    let rejected = Cell::new(false);
+    assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+        &files,
+        ProbeScope {
+            delegate_audio_playback: true,
+            retain_history_checkpoints: false,
+            phase_checkpoint_enabled: true,
+            scene_phase_checkpoint_enabled: true,
+            mixed_scene_phase_checkpoint_enabled: true,
+            ..ProbeScope::through_composited_transitions()
+        },
+        |text, wait, can_continue, _| {
+            assert_eq!(String::from_utf16(&text.script).unwrap(), "CO_01");
+            assert_eq!(wait.next_pc, 2278);
+            root.set(Some(wait.id));
+            can_continue
+        },
+        |_| {},
+        |event| {
+            match event {
+                SceneUpdate::Capture { .. } => captures.set(captures.get() + 1),
+                SceneUpdate::PollAnimationWait { advance, .. } => *advance = false,
+                SceneUpdate::PollParallelText { advance, .. } => *advance = false,
+                SceneUpdate::ParallelPhase {
+                    id,
+                    can_checkpoint,
+                    transition,
+                    ..
+                } => {
+                    assert_eq!(Some(id), root.get());
+                    assert_eq!(captures.get(), 2);
+                    assert!(transition.is_some());
+                    assert!(
+                        !can_checkpoint,
+                        "unverified recapture must not offer a misleading snapshot"
+                    );
+                    rejected.set(true);
+                    println!("round113 active-transition recapture refused root CO_01:2278 id{id}; no save/input requested");
+                    return false;
+                }
+                _ => {}
+            }
+            true
+        }
+    ));
+    assert!(rejected.get());
 }

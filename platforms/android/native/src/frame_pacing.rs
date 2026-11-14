@@ -37,6 +37,60 @@ impl FramePacing {
 mod tests {
     use super::*;
 
+    fn transition_pipeline(optional_progress: bool) -> (Duration, Duration, usize, usize, usize) {
+        let pacing = FramePacing::default();
+        let tick = Duration::from_millis(16);
+        let mut wall = Duration::ZERO;
+        let mut max_lag = Duration::ZERO;
+        let mut presented = 0;
+        let mut core_draws = 0;
+        for step in 1..=375 {
+            wall += pacing.tick_delay(tick);
+            let complete = step == 375;
+            if step % 4 == 0 || complete {
+                // Core has already advanced both clocks, sampled its draw RNG,
+                // and emitted the journal event before the host's frame policy.
+                core_draws += 1;
+                if !optional_progress || pacing.present_idle(complete) {
+                    let work = Duration::from_millis(109);
+                    wall += work;
+                    pacing.account_work(work);
+                    presented += 1;
+                }
+            }
+            max_lag = max_lag.max(wall - tick * step);
+        }
+        let end_credit = pacing.credit.get();
+        let mut burst_ticks = 0;
+        while !pacing.credit.get().is_zero() {
+            if pacing.tick_delay(tick).is_zero() {
+                burst_ticks += 1;
+            }
+        }
+        (max_lag, end_credit, presented, core_draws, burst_ticks)
+    }
+
+    #[test]
+    fn forced_transition_progress_reproduces_multi_second_catch_up_debt() {
+        let (max_lag, end_credit, presented, core_draws, burst_ticks) = transition_pipeline(false);
+        assert_eq!((presented, core_draws), (94, 94));
+        assert!(max_lag > Duration::from_secs(4));
+        assert!(end_credit > Duration::from_secs(4));
+        assert!(burst_ticks > 250);
+    }
+
+    #[test]
+    fn optional_transition_progress_bounds_debt_without_skipping_core_draws() {
+        let (max_lag, end_credit, presented, core_draws, burst_ticks) = transition_pipeline(true);
+        // An optional draw leaves at most one draw's work; the mandatory final
+        // frame may add a second. No clock debt is discarded or clamped.
+        assert!(max_lag <= Duration::from_millis(218));
+        assert!(end_credit <= Duration::from_millis(218));
+        assert!(presented < 94);
+        assert_eq!(core_draws, 94);
+        assert!(burst_ticks <= 14);
+    }
+
     #[test]
     fn slow_render_and_queue_submission_do_not_slow_the_vm_clock() {
         let pacing = FramePacing::default();

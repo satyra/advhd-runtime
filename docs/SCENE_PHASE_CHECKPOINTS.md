@@ -1,5 +1,7 @@
 # 活动场景与纯演出相位检查点（round112）
 
+后续J9对限定震动/转场混合组合的扩展见[round113记录](MIXED_SCENE_PHASE_CHECKPOINTS.md)；下文的J8限制与历史验收保持原含义。
+
 2026-11-14；调查基线300214b。本节分别记录原处理器证据、自有Runtime支持范围与设备验收，不能将独立codec实验写成原GUI完整存读档。原EXE SHA256仍为f3826cfc878aec4fee75b624fd8b04245e5bd26b915f6ca78836dfa8ae9c59b1。原程序、资源、完整原值记录和Unicorn脚本只留本机。
 
 ## 原震动保存：直接实跑
@@ -51,7 +53,7 @@ J8 是 Runtime 自有确定性重放格式，不是原商业存档格式。J1–
 
 本轮构造夹具保留原资源，商业封包只导出到本机round112-scene-fixtures；最终两个测试覆盖以下三类并全部通过。失败的中间版本另留本机，不计作通过。
 
-ScenePhaseShake复用CrossNewShake；仅在ANA039A子脚本补上既有已验证st03真实PNA load及STILL frame3、fraction0、flag0、duration0/mode0，用以保留静态可见图像；不附加position动画或等待，旧CrossNewShake不改。CO_01根T2278 tick0，源PNA2秒callback在tick125启动type3/stage2/repeat0、duration6秒、振幅[20,20,0,0]、mode2震动；callback PNA等待B55在tick500发布，T79在tick875发布，随后CO_01 T2323。root相位tick200/250（3.2/4.0秒）为真实1280×720非黑图，FNV1a64为44673077b04874f1/7e9ef874229fc20e，完整像素不同；同一phase的render重复调用两次像素完全相同。此范围观察226次活动root相位，含同tick调度点，不当作独立帧数。
+ScenePhaseShake复用CrossNewShake；仅在ANA039A子脚本补上既有已验证st03真实PNA load及STILL frame3、fraction0、flag0、duration0/mode0，用以保留静态可见图像；不附加position动画或等待，旧CrossNewShake不改。CO_01根T2278 tick0，源PNA2秒callback在tick125启动type3/stage2/repeat0、duration6秒、振幅[24,24,0,0]、mode2震动；callback PNA等待B55在tick500发布，T79在tick875发布，随后CO_01 T2323。root相位tick200/250（3.2/4.0秒）为真实1280×720非黑图，FNV1a64为44673077b04874f1/7e9ef874229fc20e，完整像素不同；同一phase的render重复调用两次像素完全相同。此范围观察226次活动root相位，含同tick调度点，不当作独立帧数。
 
 纯演出直接复用PnaInputBeforeText的既有已验证参数，CO_01尚未发布任何T。初始CO_01:106和396的B仍在日志中；本次取样目标明确限定实际CALLBACK_TEST:29所发布B的id，不把前置B混称callback。目标B在tick125，旧st03 PNA6秒，新st02 PNA12秒/mode2/callback空；不输入，自然到callback T53 tick875，再返回CO_01 T2278。目标相位tick200/650为B后1200/8400ms，1280×720非黑图FNV1a64为7c1a07907e65ff5f/e71c56970e851b71，完整像素不同，同phase重复render相同；共750次目标相位观察。早期tick200/250同图只是较短取样跨度，不能据此宣称PNA状态不推进；最终宽跨度可见差异已验证。
 
