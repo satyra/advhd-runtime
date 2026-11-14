@@ -37,6 +37,17 @@ import kotlin.math.roundToInt
  * Rust owns decoding, VM state, history and the input wait. Android lays out
  * Unicode text and sends a single request-scoped user click back through JNI.
  */
+private fun acceptPhasePublication(
+    activeId: Long?, activeEpoch: Long?, consumedId: Long?, consumedEpoch: Long?,
+    incomingId: Long, incomingEpoch: Long?
+): Boolean {
+    if (activeId == null && consumedId == incomingId &&
+        (consumedEpoch == null || consumedEpoch == incomingEpoch)) return false
+    check(activeId == incomingId) { "相位存档边界与当前等待不匹配" }
+    check(activeEpoch == null || activeEpoch == incomingEpoch) { "相位存档能力与当前等待不匹配" }
+    return true
+}
+
 class MainActivity : Activity() {
     companion object { init { System.loadLibrary("advhd_android_probe") } }
     private external fun nativeStart(root: String, script: String, restoreTo: Int, restoreMarker: Int, choices: String, foreground: Boolean, journal: String, checkpointRoot: String, entry: String, expectedResources: String)
@@ -138,6 +149,8 @@ class MainActivity : Activity() {
     private var parallelCheckpointPublished = false
     private var parallelPhaseAvailable = false
     private var phaseCheckpointEpoch: Long? = null
+    private var consumedPhaseWaitId: Long? = null
+    private var consumedPhaseEpoch: Long? = null
     private data class PhaseSave(val slot: Int, val id: Long, val pc: Int, val script: String, val preview: String, val epoch: Long)
     private var pendingPhaseSave: PhaseSave? = null
     private var phaseAdvanceQueued = false
@@ -1188,6 +1201,8 @@ class MainActivity : Activity() {
         parallelCheckpointPublished = false
         parallelPhaseAvailable = false
         phaseCheckpointEpoch = null
+        consumedPhaseWaitId = null
+        consumedPhaseEpoch = null
         pendingPhaseSave = null
         phaseAdvanceQueued = false
         callbackCheckpointBlocked = false
@@ -1668,6 +1683,8 @@ class MainActivity : Activity() {
                             status.text = "演出 · PC ${fields[1]}"
                         }
                         "T" -> {
+                            consumedPhaseWaitId = null
+                            consumedPhaseEpoch = null
                             animationWait = false
                             animationWaitLegacy = false
                             invalidateJournalBoundary()
@@ -1725,6 +1742,8 @@ class MainActivity : Activity() {
                             messageMenu.invalidate()
                         }
                         "W" -> {
+                            consumedPhaseWaitId = null
+                            consumedPhaseEpoch = null
                             animationWait = false
                             animationWaitLegacy = false
                             invalidateJournalBoundary()
@@ -1741,6 +1760,8 @@ class MainActivity : Activity() {
                             scheduleAutomaticAdvance()
                         }
                         "Z" -> {
+                            consumedPhaseWaitId = null
+                            consumedPhaseEpoch = null
                             val fields = event.split('\t')
                             animationWait = true
                             animationWaitLegacy = !fields[4].toBooleanStrict()
@@ -1800,13 +1821,20 @@ class MainActivity : Activity() {
                         }
                         "PS" -> {
                             val fields = event.split('\t')
-                            check(waitId == fields[1].toLong()) { "相位存档边界与当前等待不匹配" }
-                            check(checkpointRequiresJournal && checkpointJournal.isNotEmpty() && checkpointImage != null) { "并行存档缺少完整发布状态" }
-                            parallelCheckpointPublished = true
-                            parallelPhaseAvailable = fields[2].toBooleanStrict()
-                            phaseCheckpointEpoch = if (parallelPhaseAvailable) fields[3].toLong() else null
-                            saveButton.isEnabled = !dataActionsDisabled && !callbackCheckpointBlocked
-                            messageMenu.invalidate()
+                            val id = fields[1].toLong()
+                            val available = fields[2].toBooleanStrict()
+                            val epoch = if (available) fields[3].toLong() else null
+                            if (acceptPhasePublication(waitId, phaseCheckpointEpoch,
+                                    consumedPhaseWaitId, consumedPhaseEpoch, id, epoch)) {
+                                check(checkpointRequiresJournal && checkpointJournal.isNotEmpty() && checkpointImage != null) { "并行存档缺少完整发布状态" }
+                                parallelCheckpointPublished = true
+                                parallelPhaseAvailable = available
+                                phaseCheckpointEpoch = epoch
+                                saveButton.isEnabled = !dataActionsDisabled && !callbackCheckpointBlocked
+                                messageMenu.invalidate()
+                            } else {
+                                android.util.Log.d("AdvHDInput", "Expired phase publication ignored id=$id epoch=$epoch after consumed wait")
+                            }
                         }
                         "PE" -> {
                             val id = event.substringAfter('\t').toLong()
@@ -2062,6 +2090,8 @@ class MainActivity : Activity() {
                     return@setOnClickListener
                 }
                 val id = waitId ?: return@setOnClickListener
+                consumedPhaseWaitId = id
+                consumedPhaseEpoch = phaseCheckpointEpoch
                 android.util.Log.d("AdvHDInput", "${if (animationWait) "animation" else "subtitle"} advance id=$id pc=$currentPc script=$currentScript playback=$playback callback_checkpoint_blocked=$callbackCheckpointBlocked")
                 val advancingAnimation = animationWait
                 val legacyAnimation = animationWaitLegacy

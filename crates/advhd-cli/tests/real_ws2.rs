@@ -896,6 +896,7 @@ fn opening_state_trace(
             phase_checkpoint_enabled: false,
             scene_phase_checkpoint_enabled: false,
             mixed_scene_phase_checkpoint_enabled: false,
+            staged_scene_capture_enabled: false,
         },
         |_, _, can_continue| can_continue
     ));
@@ -1916,4 +1917,101 @@ fn real_opening_runs_through_deferred_pna_and_async_composites() {
         [0x2ca72, 0x2d536, 0x2e012, 0x30483, 0x3059d]
     );
     assert!(se03);
+}
+
+#[test]
+#[ignore = "requires the licensed sample in ADVHD_SAMPLE_DIR"]
+fn real_opening_timer_click_during_async_transition_reaches_following_text() {
+    use advhd_probe::{ProbeScope, SceneUpdate};
+    use std::cell::{Cell, RefCell};
+    let files = advhd_probe::OpeningFiles::from_env();
+    let archive_bytes = std::fs::read(&files.opening).unwrap();
+    let archive = advhd_archive::WillV2Archive::parse(&archive_bytes).unwrap();
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name().eq_ignore_ascii_case("co_01.ws2"))
+        .unwrap();
+    let body: Vec<_> = advhd_script::Footer8Envelope::split_raw(entry.raw_payload())
+        .unwrap()
+        .encoded_body
+        .iter()
+        .map(|b| b.rotate_right(2))
+        .collect();
+    assert_eq!(
+        &body[9905..9919],
+        b"\x65\x00\x00\x00\x00\x00\x80\x3f\x00\x00\x00\x00\x00\x00"
+    );
+    assert_eq!(&body[10032..10046], b"\x11timer01\0\0\0\0\x80\x3f");
+    assert_eq!(&body[10046..10057], b"\x12timer01\0\x01\0");
+    assert_eq!(&body[10057..10060], b"\x15\0\0");
+    let target = Cell::new(None);
+    let elapsed = Cell::new(0u32);
+    let accepted = Cell::new(false);
+    let ended = Cell::new(false);
+    let pages = RefCell::new(Vec::new());
+    assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+        &files,
+        ProbeScope {
+            delegate_audio_playback: true,
+            retain_history_checkpoints: false,
+            phase_checkpoint_enabled: true,
+            scene_phase_checkpoint_enabled: true,
+            mixed_scene_phase_checkpoint_enabled: true,
+            staged_scene_capture_enabled: true,
+            ..ProbeScope::through_composited_transitions()
+        },
+        |_, wait, can_continue, _| {
+            if wait.next_pc > 10057 {
+                assert!(accepted.get() && ended.get());
+                pages.borrow_mut().push(wait.next_pc);
+                if pages.borrow().len() == 2 {
+                    return false;
+                }
+            }
+            can_continue
+        },
+        |_| {},
+        |event| {
+            match event {
+                SceneUpdate::AnimationWait {
+                    id,
+                    pc: 10057,
+                    script,
+                    ..
+                } => {
+                    assert_eq!(script, "CO_01");
+                    assert_eq!(id, (1u64 << 62) | 6);
+                    target.set(Some(id));
+                    elapsed.set(0);
+                }
+                SceneUpdate::Tick(ms)
+                | SceneUpdate::EffectTick(ms)
+                | SceneUpdate::AnimationTick(ms)
+                    if target.get().is_some() && !accepted.get() =>
+                {
+                    elapsed.set(elapsed.get() + ms)
+                }
+                SceneUpdate::PollAnimationWait { id, advance } => {
+                    *advance = target.get() == Some(id) && elapsed.get() >= 208 && !accepted.get();
+                    if *advance {
+                        accepted.set(true);
+                        println!(
+                            "round114 original timer click CO_01 PC10057 id{id} after{}ms",
+                            elapsed.get()
+                        );
+                    }
+                }
+                SceneUpdate::AnimationWaitEnd { id } if target.get() == Some(id) => {
+                    assert!(accepted.get());
+                    ended.set(true);
+                }
+                SceneUpdate::PollParallelText { advance, .. } => *advance = true,
+                _ => {}
+            }
+            true
+        },
+    ));
+    assert!(accepted.get() && ended.get());
+    assert_eq!(*pages.borrow(), [10116, 10181]);
 }

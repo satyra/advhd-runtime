@@ -100,6 +100,7 @@ fn start(
             phase_checkpoint_enabled: journal.phase_checkpoint_enabled(),
             scene_phase_checkpoint_enabled: journal.scene_phase_checkpoint_enabled(),
             mixed_scene_phase_checkpoint_enabled: journal.mixed_scene_phase_checkpoint_enabled(),
+            staged_scene_capture_enabled: journal.staged_scene_capture_enabled(),
             transferred_text_limit: has_movie.then_some(8344),
             extended_stop: if has_movie { 0x35b36 } else { 0x359d1 },
             ..advhd_probe::ProbeScope::through_composited_transitions()
@@ -460,6 +461,7 @@ fn start(
                             *render,
                             *finish_render,
                             false,
+                            false,
                         )),
                         advhd_probe::SceneUpdate::AnimationPhase {
                             id,
@@ -467,12 +469,14 @@ fn start(
                             transition,
                             render,
                             finish_render,
+                            scene_effect_history,
                         } => Some((
                             *id,
                             *can_checkpoint,
                             *transition,
                             *render,
                             *finish_render,
+                            *scene_effect_history,
                             true,
                         )),
                         _ => None,
@@ -483,11 +487,14 @@ fn start(
                         transition,
                         render,
                         finish_render,
+                        scene_effect_history,
                         animation,
                     )) = phase
                     {
-                        if animation && (transition.is_some() || finish_render.is_some()) {
-                            journal.borrow_mut().mark_mixed_animation();
+                        if animation {
+                            journal
+                                .borrow_mut()
+                                .mark_mixed_animation(scene_effect_history);
                         }
                         let epoch = phase_epoch.get();
                         let ordinal = phase_ordinal.get() + 1;
@@ -756,9 +763,18 @@ fn start(
                                 .expect("invalid journal click decision");
                             true
                         }
-                        advhd_probe::SceneUpdate::Capture { render } => {
+                        advhd_probe::SceneUpdate::Capture {
+                            render,
+                            replace_active_source,
+                        } => {
                             let frame = render();
-                            captured = Some(frame.clone());
+                            store_scene_capture(
+                                &frame,
+                                replace_active_source,
+                                &mut captured,
+                                &mut captured_transition,
+                                &mut masked_transition,
+                            );
                             events.send(("C".into(), Some(frame))).is_ok()
                         }
                         advhd_probe::SceneUpdate::Picture { pc, fade, render } => {
@@ -933,10 +949,11 @@ fn start(
                             render,
                             transition,
                             finish_render,
+                            scene_effect_history,
                         } => {
-                            if transition.is_some() || finish_render.is_some() {
-                                journal.borrow_mut().mark_mixed_animation();
-                            }
+                            journal
+                                .borrow_mut()
+                                .mark_mixed_animation(scene_effect_history);
                             if !legacy_animation {
                                 ensure_fingerprint();
                                 journal
@@ -1114,6 +1131,10 @@ fn start(
                                 .borrow_mut()
                                 .observe(&format!("W:{id}:{clear_page}"));
                             let target = journal.borrow().at_target();
+                            let staged_frame = journal
+                                .borrow()
+                                .staged_scene_capture_enabled()
+                                .then(|| take_prepared_scene_frame(&text_phase_frame, render));
                             if target {
                                 events.quiet.set(false);
                                 if let Some(command) = window_command.borrow().as_ref() {
@@ -1121,11 +1142,14 @@ fn start(
                                 }
                                 let _ = events.send((
                                     last_text.borrow().clone().expect("W requires published T"),
-                                    Some(render()),
+                                    Some(staged_frame.as_ref().cloned().unwrap_or_else(render)),
                                 ));
                             }
                             let sent = events
-                                .send((format!("W\t{id}\t{clear_page}"), Some(render())))
+                                .send((
+                                    format!("W\t{id}\t{clear_page}"),
+                                    Some(staged_frame.unwrap_or_else(render)),
+                                ))
                                 .is_ok();
                             if fingerprinted.get()
                                 && ((!journal_restore.get() && !replaying.get()) || target)
@@ -1676,6 +1700,49 @@ fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
         EffectTick(delta) => format!("effect:{delta}"),
         AnimationTick(delta) => format!("animation-tick:{delta}"),
     }
+}
+
+fn take_prepared_scene_frame(
+    prepared: &RefCell<Option<advhd_probe::Frame>>,
+    render: &dyn Fn() -> advhd_probe::Frame,
+) -> advhd_probe::Frame {
+    prepared.borrow_mut().take().unwrap_or_else(render)
+}
+
+fn store_scene_capture(
+    frame: &advhd_probe::Frame,
+    replace_active_source: Option<advhd_probe::ScenePhaseTransition>,
+    captured: &mut Option<advhd_probe::Frame>,
+    active_captured: &mut Option<(
+        advhd_probe::CapturedTransition,
+        advhd_probe::Frame,
+        advhd_probe::Frame,
+    )>,
+    active_masked: &mut Option<(
+        advhd_probe::MaskedTransition,
+        advhd_probe::Frame,
+        advhd_probe::Frame,
+        Vec<u8>,
+    )>,
+) {
+    match replace_active_source {
+        Some(advhd_probe::ScenePhaseTransition::Captured { .. }) => {
+            active_captured
+                .as_mut()
+                .expect("capture requires active captured transition")
+                .1 = frame.clone();
+        }
+        Some(advhd_probe::ScenePhaseTransition::Masked { .. }) => {
+            active_masked
+                .as_mut()
+                .expect("capture requires active masked transition")
+                .1 = frame.clone();
+        }
+        None => {}
+    }
+    // The native stage-1 surface is also the source for a subsequent transition.
+    // Existing target/effect/mask state and the core-owned clock stay untouched.
+    *captured = Some(frame.clone());
 }
 
 fn compose_and_finish_frame(
@@ -2840,6 +2907,95 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeVolumeAction(
 #[cfg(test)]
 mod phase_tick_tests {
     use super::*;
+
+    #[test]
+    fn staged_wait_consumes_one_prepared_frame_for_restored_text_and_wait() {
+        use advhd_probe::Frame;
+        let composed = Frame {
+            width: 2,
+            height: 1,
+            argb: vec![-65536, -16711936],
+        };
+        let raw = Frame {
+            width: 2,
+            height: 1,
+            argb: vec![-16777216; 2],
+        };
+        let prepared = RefCell::new(Some(composed.clone()));
+        let calls = Cell::new(0);
+        let render = || {
+            calls.set(calls.get() + 1);
+            raw.clone()
+        };
+        let wait = take_prepared_scene_frame(&prepared, &render);
+        let restored_text = wait.clone();
+        assert_eq!(restored_text.argb, wait.argb);
+        assert_eq!(wait.argb, composed.argb);
+        assert!(prepared.borrow().is_none());
+        assert_eq!(calls.get(), 0);
+        let fallback = take_prepared_scene_frame(&prepared, &render);
+        assert_eq!(fallback.argb, raw.argb);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn staged_capture_replaces_active_source_without_composing_or_replacing_target() {
+        use advhd_probe::{CapturedTransition, Frame, ScenePhaseTransition};
+        let source = Frame {
+            width: 2,
+            height: 2,
+            argb: vec![-16777216; 4],
+        };
+        let target = Frame {
+            width: 2,
+            height: 2,
+            argb: vec![-1; 4],
+        };
+        let recaptured = Frame {
+            width: 2,
+            height: 2,
+            argb: vec![-65536, -16711936, -16776961, -256],
+        };
+        for replace in [false, true] {
+            let progress = 0.25;
+            let mut active = Some((
+                CapturedTransition::VerticalCrop,
+                source.clone(),
+                target.clone(),
+            ));
+            let before =
+                source.compose_transition(&target, CapturedTransition::VerticalCrop, progress);
+            let mut pending = None;
+            store_scene_capture(
+                &recaptured,
+                replace.then_some(ScenePhaseTransition::Captured { progress }),
+                &mut pending,
+                &mut active,
+                &mut None,
+            );
+            let (effect, current_source, current_target) = active.as_ref().unwrap();
+            assert!(matches!(effect, CapturedTransition::VerticalCrop));
+            assert_eq!(current_target.argb, target.argb);
+            assert_eq!(pending.as_ref().unwrap().argb, recaptured.argb);
+            assert_eq!(
+                current_source.argb,
+                if replace {
+                    &recaptured.argb
+                } else {
+                    &source.argb
+                }
+                .to_vec()
+            );
+            let after = current_source.compose_transition(current_target, *effect, progress);
+            assert_eq!(after.argb != before.argb, replace);
+            assert_eq!(
+                current_source
+                    .compose_transition(current_target, *effect, 1.0)
+                    .argb,
+                target.argb
+            );
+        }
+    }
 
     #[test]
     fn scene_finalizer_runs_once_after_captured_masked_and_completion_frames() {

@@ -472,6 +472,22 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         if self.pending_wait_input() != Some(id) {
             return Ok(false);
         }
+        let timer = self.first_input_consumer();
+        let selected: Vec<_> = self
+            .animations
+            .input_registrations
+            .iter()
+            .filter(|(_, order)| {
+                order.is_some_and(|order| {
+                    timer.is_none_or(|(_, timer_order, _)| order < timer_order)
+                })
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        // Native type-2 selection removes only its timer. A non-blocking
+        // transition remains alive; attribute/PNA cross-selection is unverified.
+        let async_timer_only =
+            matches!(timer, Some((InputConsumer::Timer(_), _, _))) && selected.is_empty();
         let unsupported_context = if self.pending_text.is_some() {
             Some("text")
         } else if self.parallel_active() {
@@ -484,7 +500,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             Some("message window")
         } else if self.pending_capture.is_some() {
             Some("scene capture")
-        } else if self.transition.waiting || self.transition_active() {
+        } else if self.transition.waiting || (self.transition_active() && !async_timer_only) {
             Some("transition")
         } else if self.has_pending_shake_wait()
             || self
@@ -502,18 +518,6 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                 context,
             });
         }
-        let timer = self.first_input_consumer();
-        let selected: Vec<_> = self
-            .animations
-            .input_registrations
-            .iter()
-            .filter(|(_, order)| {
-                order.is_some_and(|order| {
-                    timer.is_none_or(|(_, timer_order, _)| order < timer_order)
-                })
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
         self.check_animation_input(scene, &selected)?;
         let changed_animation = !selected.is_empty();
         self.apply_animation_input(scene, selected);
@@ -1261,6 +1265,153 @@ mod tests {
         bytes[3..7].copy_from_slice(&2.0f32.to_le_bytes());
         bytes.extend([1, 0, 5]);
         bytes
+    }
+
+    #[derive(Default)]
+    struct AsyncInputTransitionHost {
+        resets: usize,
+        clears: usize,
+    }
+    impl crate::TransitionCompletionHost for AsyncInputTransitionHost {
+        fn clear_transition_capture(&mut self) {
+            self.clears += 1;
+        }
+        fn has_mos(&mut self) -> bool {
+            false
+        }
+        fn notify_mos(&mut self, _: bool) {}
+        fn reset_special_layers(&mut self) {
+            self.resets += 1;
+        }
+    }
+    impl crate::TransitionHost for AsyncInputTransitionHost {
+        type Error = ();
+        fn prepare_transition_resources(&mut self) -> Result<(), ()> {
+            Ok(())
+        }
+        fn capture_present(&self) -> bool {
+            true
+        }
+        fn effect_available(&self, index: u16) -> bool {
+            index == 0
+        }
+        fn select_transition(&mut self, _: u16, _: u8) -> Result<(), ()> {
+            Ok(())
+        }
+        fn clear_captured_layer(&mut self) {
+            self.clears += 1;
+        }
+    }
+    fn async_input_transition_program() -> (Vec<u8>, usize, usize) {
+        let mut bytes = timer_input_program();
+        bytes[3..7].copy_from_slice(&1.0f32.to_le_bytes());
+        bytes.pop();
+        let transition_pc = bytes.len();
+        bytes.extend([0x65, 0, 0, 0]);
+        bytes.extend(1.0f32.to_le_bytes());
+        bytes.extend(0.0f32.to_le_bytes());
+        bytes.extend([0, 0]);
+        let speaker_pc = bytes.len();
+        bytes.extend([0x15, 0, 0]);
+        (bytes, transition_pc, speaker_pc)
+    }
+    fn start_async_input_transition(
+        vm: &mut NativeScriptVm<'_, '_>,
+        transition_pc: usize,
+    ) -> AsyncInputTransitionHost {
+        vm.control.pc = transition_pc;
+        let mut host = AsyncInputTransitionHost::default();
+        vm.step_transition(
+            &mut host,
+            crate::TransitionSettings {
+                speed: 0,
+                first_tick_cap: 16,
+            },
+        )
+        .unwrap();
+        assert!(!vm.advance_transition(16).completion_event);
+        assert!(!vm.advance_transition(184).completion_event);
+        host
+    }
+
+    #[test]
+    fn async_transition_timer_input_keeps_clock_pc_and_mode0_animation_until_natural_completion() {
+        let (bytes, transition_pc, speaker_pc) = async_input_transition_program();
+        let program = NativeProgram::decode(&bytes, 4).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        vm.set_timer_input_enabled(true);
+        let mut host = start_async_input_transition(&mut vm, transition_pc);
+        register_input_timer_for_test(&mut vm);
+        vm.callback_batch = false;
+        vm.control.pc = speaker_pc;
+        let mut scene = input_scene();
+        vm.advance_animations(&mut scene, 200, 1000, -1);
+        let position = scene.layers[&vec![1]].payload.vectors[0];
+        let progress = vm.transition_progress();
+        let token = vm.pending_animation_input().unwrap();
+        assert!(!vm.interrupt_animation_waits(&mut scene, token + 1).unwrap());
+        assert!(vm.interrupt_animation_waits(&mut scene, token).unwrap());
+        assert_eq!(vm.control.pc, speaker_pc);
+        assert_eq!(vm.transition_progress(), progress);
+        assert!(vm.transition_active());
+        assert!(!vm.transition_wait_blocks_dispatch());
+        assert!(!vm.has_pending_timer_wait());
+        assert!(vm.timers().get(&[116]).is_none());
+        assert_eq!(vm.consume_timer_events(), 0);
+        assert_eq!(scene.layers[&vec![1]].payload.vectors[0], position);
+        assert_eq!(vm.animation_input_generation(), 1);
+        assert!(!vm.consume_transition_completion(&mut host, true));
+        assert_eq!((host.resets, host.clears), (0, 0));
+        vm.advance_animations(&mut scene, 16, 1000, -1);
+        assert!(scene.layers[&vec![1]].payload.vectors[0][0] < 100.0);
+        assert!(!vm.advance_transition(799).completion_event);
+        assert!(!vm.consume_transition_completion(&mut host, true));
+        assert!(vm.advance_transition(1).completion_event);
+        assert!(vm.consume_transition_completion(&mut host, true));
+        assert!(!vm.transition_active());
+        assert_eq!((host.resets, host.clears), (1, 0));
+        assert_eq!(vm.control.pc, speaker_pc);
+    }
+
+    #[test]
+    fn async_transition_input_still_rejects_blocking_property_and_pna_combinations() {
+        let (bytes, transition_pc, _) = async_input_transition_program();
+        let program = NativeProgram::decode(&bytes, 4).unwrap();
+        for kind in ["blocking", "property", "pna"] {
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+            vm.set_timer_input_enabled(true);
+            vm.set_pna_input_enabled(true);
+            start_async_input_transition(&mut vm, transition_pc);
+            if kind == "property" {
+                vm.register_animation_wait(AnimationKey {
+                    layer: vec![1],
+                    animation: vec![2],
+                    context: -1,
+                });
+                vm.end_animation_dispatch_batch();
+            }
+            if kind == "pna" {
+                vm.register_pna_wait(vec![7], vec![8], true);
+            }
+            register_input_timer_for_test(&mut vm);
+            vm.callback_batch = false;
+            vm.transition.waiting = kind == "blocking";
+            let token = vm.pending_animation_input().unwrap();
+            let waiting = vm.timers.waiting.clone();
+            let progress = vm.transition_progress();
+            let mut scene = input_scene();
+            assert!(matches!(
+                vm.interrupt_animation_waits(&mut scene, token),
+                Err(AnimationError::UnsupportedInputContext {
+                    context: "transition",
+                    ..
+                })
+            ));
+            assert_eq!(vm.pending_animation_input(), Some(token));
+            assert_eq!(vm.timers.waiting, waiting);
+            assert_eq!(vm.transition_progress(), progress);
+            assert_eq!(vm.animation_input_generation(), 0);
+        }
     }
 
     #[test]

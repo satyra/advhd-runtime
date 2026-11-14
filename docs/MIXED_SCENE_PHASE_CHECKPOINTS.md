@@ -2,6 +2,8 @@
 
 2026-11-14；基线34b90f9。下文分别记录原码研究、共享Runtime实现与实际验收，不将原码切片实验直接当作Android完成证据。EXE为AdvHD_CN.exe 1.9.9.10，SHA256 f3826cfc878aec4fee75b624fd8b04245e5bd26b915f6ca78836dfa8ae9c59b1；商业程序与资源、完整原值、Unicorn脚本及JSON均仅留本机。
 
+> 后续round114纠正：本轮“合成后震动”原码实验使用人工capture.stage2，不能推广到真实64 mode0的stage1路径。真实mode0先stage2震动、再捕获、再stage1转场。J10已按新证据修正，旧J9仅作为旧档契约保留；见[转场中再次捕获](TRANSITION_RECAPTURE_CHECKPOINTS.md)。下文为round113当时的实现与验收记录。
+
 ## 可接入的最小组合
 
 证据支持先完成64 mode0捕获且当时无活动震动，再启动type3/stage2震动与effect36/style0的异步转场；两者可同时活动。stage2的顺序是先转场合成，再对该阶段输出施加一次震动，而不是分别为source和target重新采样随机偏移。此处“输出”指场景stage2，不能推广成stage1、stage3或所有窗口/UI也必须震动。
