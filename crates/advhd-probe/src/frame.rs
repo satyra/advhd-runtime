@@ -84,6 +84,25 @@ fn shatter_motion(
     ([dx * q * columns, dy * q * rows], q)
 }
 
+fn transition_tile_size(width: u32, height: u32) -> u32 {
+    let (mut tile, mut remainder) = (width, height);
+    while remainder != 0 {
+        (tile, remainder) = (remainder, tile % remainder);
+    }
+    while tile != 0 && tile < 64 {
+        tile *= 2;
+    }
+    assert!(
+        tile != 0
+            && tile <= width
+            && tile <= height
+            && width.is_multiple_of(tile)
+            && height.is_multiple_of(tile),
+        "unsupported tiled transition layout: {width}x{height}, tile={tile}"
+    );
+    tile
+}
+
 fn shatter_triangle(
     source: [[f32; 2]; 3],
     [cx, cy]: [f32; 2],
@@ -356,19 +375,12 @@ impl Frame {
     }
 
     fn radial_shatter(&self, next: &Self, progress: f32) -> Self {
+        let tile = transition_tile_size(self.width, self.height);
         if progress <= 0.0 {
             return self.clone();
         }
         if progress >= 1.0 {
             return next.clone();
-        }
-        let mut tile = self.width;
-        let mut remainder = self.height;
-        while remainder != 0 {
-            (tile, remainder) = (remainder, tile % remainder);
-        }
-        while tile < 64 {
-            tile *= 2;
         }
         let sub = tile / 2;
         let center = [self.width as f32 / 2.0, self.height as f32 / 2.0];
@@ -513,16 +525,10 @@ impl Frame {
 
     /// Effect 23 reveals growing, translucent squares from the new target.
     fn tile_reveal(&self, next: &Self, progress: f32) -> Self {
+        let tile = transition_tile_size(self.width, self.height) as usize;
         let mut frame = self.clone();
         let width = self.width as usize;
         let height = self.height as usize;
-        let (mut tile, mut remainder) = (width, height);
-        while remainder != 0 {
-            (tile, remainder) = (remainder, tile % remainder);
-        }
-        while tile < 64 {
-            tile *= 2;
-        }
         let step = (f64::from(progress) * tile as f64) as usize;
         for row in 0..height / tile {
             for column in 0..width / tile {
@@ -2063,6 +2069,47 @@ mod tests {
         let middle = old.compose_transition(&next, effect, 0.5);
         assert!(middle.argb.contains(&next.argb[0]));
         assert!(middle.argb.iter().any(|pixel| *pixel != next.argb[0]));
+    }
+
+    #[test]
+    fn tiled_transitions_keep_the_native_1280_by_720_grid() {
+        use super::CapturedTransition::{RadialShatter, TileReveal};
+
+        let old = Frame::black(1280, 720);
+        let mut next = Frame::black(1280, 720);
+        let white = 0xffffffffu32.cast_signed();
+        next.argb.fill(white);
+        let frame = old.compose_transition(&next, TileReveal, 0.5);
+        assert_eq!(frame.argb[39], 0xff808080u32.cast_signed());
+        assert_eq!(frame.argb[40], old.argb[40]);
+        assert_eq!(frame.argb[80], 0xff838383u32.cast_signed());
+        assert_eq!(
+            old.compose_transition(&next, TileReveal, 1.0).argb,
+            next.argb
+        );
+
+        let shatter = next.compose_transition(&old, RadialShatter, 0.5);
+        assert!(shatter.argb.contains(&old.argb[0]));
+        assert!(shatter.argb.iter().any(|&pixel| pixel != old.argb[0]));
+    }
+
+    #[test]
+    fn tiled_transitions_reject_empty_or_partial_grids() {
+        use super::CapturedTransition::{RadialShatter, TileReveal};
+
+        for effect in [TileReveal, RadialShatter] {
+            for (width, height) in [(0, 0), (64, 48), (128, 96)] {
+                let frame = Frame {
+                    width,
+                    height,
+                    argb: vec![0; (width * height) as usize],
+                };
+                assert!(std::panic::catch_unwind(|| {
+                    frame.compose_transition(&frame, effect, 0.5)
+                })
+                .is_err());
+            }
+        }
     }
 
     #[test]

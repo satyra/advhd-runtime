@@ -19,6 +19,8 @@ public final class SaveRotationInstrumentation extends Instrumentation {
     @Override public void onCreate(Bundle arguments) { super.onCreate(arguments); this.arguments = arguments; start(); }
 
     @Override public void onStart() {
+        if (arguments != null && arguments.containsKey("legacy_clear_journal")) { LegacyCaptureClearScenario.run(this, arguments); return; }
+        if (arguments != null && arguments.containsKey("audit_name")) { AuditRegressionScenario.run(this, arguments); return; }
         if (arguments != null && arguments.containsKey("original_transition_timer_stage")) { OriginalTransitionTimerScenario.run(this, arguments); return; }
         if (arguments != null && arguments.containsKey("phase_capability_stage")) { PhaseCapabilityScenario.run(this, arguments); return; }
         if (arguments != null && arguments.containsKey("scene_phase_kind")) { ScenePhaseCheckpointScenario.run(this, arguments); return; }

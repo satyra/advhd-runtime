@@ -22,8 +22,8 @@ impl NativeScriptVm<'_, '_> {
     ) -> Result<ScriptStepOutcome, FaceError<H::Error>> {
         self.validate_callback_instruction()
             .map_err(FaceError::Session)?;
-        if self.parallel_wait_pending() {
-            return self.step(|_| None).map_err(FaceError::Session);
+        if let Some(wait) = self.pending_dispatch_wait() {
+            return Ok(wait);
         }
         let pc = self.control.pc;
         let program = self.control.program;

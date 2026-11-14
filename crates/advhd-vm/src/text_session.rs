@@ -198,15 +198,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         host: &mut H,
         script: &[u16],
     ) -> Result<ScriptStepOutcome, TextError<H::Error>> {
-        if self.pending_text.is_some()
-            || self.pending_window.is_some()
-            || self.pending_capture.is_some()
-            || self.transition_wait_blocks_dispatch()
-            || self.timer_wait_blocks_dispatch()
-            || self.animation_wait_blocks_dispatch()
-            || self.pna_wait_blocks_dispatch()
-        {
-            return self.step(|_| None).map_err(TextError::Session);
+        if let Some(wait) = self.pending_dispatch_wait() {
+            return Ok(wait);
         }
         self.validate_callback_instruction()
             .map_err(TextError::Session)?;

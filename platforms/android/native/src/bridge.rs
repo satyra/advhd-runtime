@@ -13,7 +13,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -28,10 +28,14 @@ enum Input {
     Cancel,
 }
 struct Session {
+    id: u64,
+    parallel_skip: Arc<AtomicBool>,
+    canceled: Arc<AtomicBool>,
     input: Sender<Input>,
     events: Receiver<(String, Option<advhd_probe::Frame>)>,
     frame: Option<advhd_probe::Frame>,
 }
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PHASE_EPOCH: AtomicU64 = AtomicU64::new(1);
 static EFFECT_SPEED: AtomicU8 = AtomicU8::new(0);
 static CLICK_VOICE: AtomicBool = AtomicBool::new(false);
@@ -53,7 +57,7 @@ fn start(
     checkpoint_root: String,
     entry: advhd_probe::StoryEntry,
     expected_resources: String,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     if restore_to < 0 || restore_marker < 0 {
         return Err("Negative checkpoint PC or marker ordinal".into());
     }
@@ -85,6 +89,11 @@ fn start(
     let (tx, input) = mpsc::channel();
     // Backpressure keeps full-resolution frames bounded if UI polling falls behind.
     let (events, rx) = mpsc::sync_channel(4);
+    let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+    let parallel_skip = Arc::new(AtomicBool::new(false));
+    let worker_parallel_skip = Arc::clone(&parallel_skip);
+    let canceled = Arc::new(AtomicBool::new(false));
+    let worker_canceled = Arc::clone(&canceled);
     std::thread::spawn(move || {
         // Assertions belong to the shared regression probe. Catch only at this
         // development worker boundary, and expose failures to the UI explicitly.
@@ -97,6 +106,7 @@ fn start(
             pna_input_enabled: journal.pna_input_enabled(),
             window_effects_enabled: journal.window_effects_enabled(),
             parallel_callbacks_enabled: journal.window_effects_enabled(),
+            parallel_skip_enabled: journal.parallel_skip_enabled(),
             phase_checkpoint_enabled: journal.phase_checkpoint_enabled(),
             scene_phase_checkpoint_enabled: journal.scene_phase_checkpoint_enabled(),
             mixed_scene_phase_checkpoint_enabled: journal.mixed_scene_phase_checkpoint_enabled(),
@@ -155,18 +165,39 @@ fn start(
             if !fingerprinted.get() {
                 native_progress("fingerprint start at first callback registration");
                 let fingerprint_started = Instant::now();
-                let (fingerprint, cached) =
-                    crate::resource_cache::load_or_compute(Path::new(&root), || {
-                        resource_fingerprint(Path::new(&root), |percent| {
-                            events.send((format!("Y\t{percent}"), None)).map_err(|_| {
-                                std::io::Error::new(
-                            std::io::ErrorKind::Interrupted,
-                            "checkpoint resource fingerprint canceled: event receiver closed",
-                        )
-                            })
+                let receiver_closed = Cell::new(false);
+                let result = crate::resource_cache::load_or_compute(Path::new(&root), || {
+                    resource_fingerprint(Path::new(&root), |percent| {
+                        events.send((format!("Y\t{percent}"), None)).map_err(|_| {
+                            receiver_closed.set(true);
+                            std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "checkpoint resource fingerprint canceled: event receiver closed",
+                            )
                         })
                     })
-                    .expect("checkpoint resource fingerprint");
+                });
+                if receiver_closed.get() {
+                    return false;
+                }
+                let (fingerprint, cache_status) = result.expect("checkpoint resource fingerprint");
+                let cached = matches!(cache_status, crate::resource_cache::CacheStatus::Hit);
+                if let crate::resource_cache::CacheStatus::Miss {
+                    read_error,
+                    write_error,
+                } = cache_status
+                {
+                    if let Some(error) = read_error {
+                        native_progress(&format!(
+                            "resource fingerprint cache read failed: {error}"
+                        ));
+                    }
+                    if let Some(error) = write_error {
+                        native_progress(&format!(
+                            "resource fingerprint cache write failed: {error}"
+                        ));
+                    }
+                }
                 native_progress(&format!(
                     "fingerprint end elapsed_ms={} cached={cached}",
                     fingerprint_started.elapsed().as_millis()
@@ -183,6 +214,7 @@ fn start(
                 }
                 fingerprinted.set(true);
             }
+            true
         };
         let mut captured = None;
         let mut masked_transition: Option<(
@@ -201,7 +233,9 @@ fn start(
                 journal
                     .borrow_mut()
                     .observe(&format!("entry:{entry_token}"));
-                ensure_fingerprint();
+                if !ensure_fingerprint() {
+                    return false;
+                }
             }
             native_progress(&format!(
                 "probe enter journal_restore={}",
@@ -380,6 +414,31 @@ fn start(
                     }
                 },
                 |update| {
+                    if matches!(update, advhd_probe::SceneUpdate::PollCancellation) {
+                        return !worker_canceled.load(Ordering::Relaxed);
+                    }
+                    if let advhd_probe::SceneUpdate::UnstartedCapturedTransition { pc } = update {
+                        if journal.borrow_mut().replay_unstarted_capture(pc) == Some(false) {
+                            captured
+                                .take()
+                                .expect("legacy transition observation requires capture");
+                        }
+                        return true;
+                    }
+                    if let advhd_probe::SceneUpdate::ParallelSkip(value) = update {
+                        *value = journal
+                            .borrow_mut()
+                            .exchange_parallel_skip(worker_parallel_skip.load(Ordering::Relaxed));
+                        return !*value || ensure_fingerprint();
+                    }
+                    if let advhd_probe::SceneUpdate::TransitionCanceled { pc } = update {
+                        journal.borrow_mut().observe_transition_canceled(pc);
+                        captured = None;
+                        captured_transition = None;
+                        masked_transition = None;
+                        text_phase_frame.borrow_mut().take();
+                        return events.quiet.get() || events.send(("VCANCEL".into(), None)).is_ok();
+                    }
                     if let advhd_probe::SceneUpdate::WindowOpacity {
                         alphas,
                         open,
@@ -671,7 +730,9 @@ fn start(
                     if matches!(&update, advhd_probe::SceneUpdate::AnimationInputAccepted) {
                         // The text a:/p: decision is already in J1/J2. This is a
                         // deterministic VM effect, not a new replay identity.
-                        ensure_fingerprint();
+                        if !ensure_fingerprint() {
+                            return false;
+                        }
                         journal.borrow_mut().mark_animation_input_accepted();
                         let previous_credit = pacing.reset_for_input();
                         native_progress(&format!(
@@ -743,7 +804,11 @@ fn start(
                         advhd_probe::SceneUpdate::ParallelPhase { .. }
                         | advhd_probe::SceneUpdate::AnimationPhase { .. }
                         | advhd_probe::SceneUpdate::PhaseCheckpointEnd { .. }
-                        | advhd_probe::SceneUpdate::TextPhaseTransition { .. } => {
+                        | advhd_probe::SceneUpdate::TextPhaseTransition { .. }
+                        | advhd_probe::SceneUpdate::PollCancellation
+                        | advhd_probe::SceneUpdate::ParallelSkip(_)
+                        | advhd_probe::SceneUpdate::UnstartedCapturedTransition { .. }
+                        | advhd_probe::SceneUpdate::TransitionCanceled { .. } => {
                             unreachable!("phase handled before journal event")
                         }
                         advhd_probe::SceneUpdate::WindowOpacity { .. } => events
@@ -929,9 +994,10 @@ fn start(
                             // A later page's scene can depend on this page's idle
                             // ticks without any animation-interrupting input.
                             journal.borrow_mut().mark_timed_text();
-                            if root_checkpoint && journal.borrow().scene_phase_checkpoint_enabled()
-                            {
-                                ensure_fingerprint();
+                            let scene_checkpoint = root_checkpoint
+                                && journal.borrow().scene_phase_checkpoint_enabled();
+                            if scene_checkpoint && !ensure_fingerprint() {
+                                return false;
                             }
                             idle_text_id.set(Some(id));
                             parallel_text_id.set(parallel.then_some(id));
@@ -955,7 +1021,9 @@ fn start(
                                 .borrow_mut()
                                 .mark_mixed_animation(scene_effect_history);
                             if !legacy_animation {
-                                ensure_fingerprint();
+                                if !ensure_fingerprint() {
+                                    return false;
+                                }
                                 journal
                                     .borrow_mut()
                                     .observe_animation_boundary(script, pc, id);
@@ -1111,8 +1179,8 @@ fn start(
                             true
                         }
                         advhd_probe::SceneUpdate::CheckpointAvailability(allowed) => {
-                            if !allowed {
-                                ensure_fingerprint();
+                            if !allowed && !ensure_fingerprint() {
+                                return false;
                             }
                             events
                                 .send((
@@ -1500,7 +1568,7 @@ fn start(
                 },
             );
             assert!(
-                !journal_restore.get(),
+                !journal_restore.get() || worker_canceled.load(Ordering::Relaxed),
                 "checkpoint journal endpoint was not reached"
             );
             completed
@@ -1519,14 +1587,19 @@ fn start(
         };
         // Activity closure intentionally drops the receiver.
         native_progress(&format!("worker outcome {outcome}"));
-        let _ = events.send((outcome, None));
+        if !worker_canceled.load(Ordering::Relaxed) {
+            let _ = events.send((outcome, None));
+        }
     });
     *current = Some(Session {
+        id,
+        parallel_skip,
+        canceled,
         input: tx,
         events: rx,
         frame: None,
     });
-    Ok(())
+    Ok(id)
 }
 
 #[link(name = "log")]
@@ -1632,6 +1705,14 @@ fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
         GalleryFlags { .. } => unreachable!("gallery progress has no journal identity"),
         TextPageConsumed => unreachable!("text effect has no journal identity"),
         AnimationInputAccepted => unreachable!("input effect has no journal identity"),
+        ParallelSkip(_) => unreachable!("E6 skip is recorded as a host decision"),
+        PollCancellation => unreachable!("cancellation poll has no journal identity"),
+        UnstartedCapturedTransition { .. } => {
+            unreachable!("historical capture observation handled separately")
+        }
+        TransitionCanceled { .. } => {
+            unreachable!("transition cancellation has versioned observation")
+        }
         Capture { .. } => "capture".into(),
         Picture { pc, .. } => format!("picture:{pc}"),
         Motion { pc, .. } => format!("motion:{pc}"),
@@ -1923,6 +2004,23 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeForeground(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeParallelSkip(
+    _: JNIEnv,
+    _: JObject,
+    session_id: jlong,
+    active: jboolean,
+) {
+    if let Ok(current) = session().lock() {
+        if let Some(session) = current
+            .as_ref()
+            .filter(|session| session.id == session_id as u64)
+        {
+            session.parallel_skip.store(active != 0, Ordering::Relaxed);
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeAudioSample(
     mut env: JNIEnv,
     _: JObject,
@@ -2052,9 +2150,9 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
     checkpoint_root: JString,
     entry: JString,
     expected_resources: JString,
-) {
+) -> jlong {
     native_progress("nativeStart entered");
-    let result = (|| -> Result<(), String> {
+    let result = (|| -> Result<u64, String> {
         let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
         let script = String::from(env.get_string(&restore_script).map_err(|e| e.to_string())?);
         let choices = String::from(env.get_string(&choices).map_err(|e| e.to_string())?);
@@ -2087,8 +2185,12 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
             expected_resources,
         )
     })();
-    if let Err(e) = result {
-        throw(&mut env, e);
+    match result {
+        Ok(id) => id as jlong,
+        Err(error) => {
+            throw(&mut env, error);
+            0
+        }
     }
 }
 
@@ -2414,6 +2516,7 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStop(mut env: JNI
                 native_progress(
                     "nativeStop took active session; sending Cancel and dropping event receiver",
                 );
+                s.canceled.store(true, Ordering::Relaxed);
                 let _ = s.input.send(Input::Cancel);
             }
         }

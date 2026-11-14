@@ -118,6 +118,11 @@ impl<'a> NativeProgram<'a> {
         self
     }
 
+    /// Decoded top-level records of this exact script body.
+    pub fn instructions(&self) -> &[Instruction<'a>] {
+        &self.instructions
+    }
+
     fn index(&self, pc: usize) -> Result<usize, VmError> {
         if pc == self.body_len {
             return Ok(self.instructions.len());

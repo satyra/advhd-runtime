@@ -17,6 +17,7 @@ import java.io.File;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -25,6 +26,9 @@ import java.util.Map;
 
 /** Constructed callback scripts; resource links remain read-only. */
 final class CallbackInputScenario {
+    private static final String OWNERSHIP_MARKER=".advhd-callback-fixture";
+    private static final String EXISTING_FIXTURE="Callback fixture directory already exists";
+
     static void run(Instrumentation test, Bundle args) {
         Bundle result=new Bundle();Activity[] active={null};
         SharedPreferences settings=test.getTargetContext().getSharedPreferences("player_settings",0);
@@ -38,13 +42,24 @@ final class CallbackInputScenario {
         String phase=args.getString("callback_journal_phase","");
         boolean prepare=phase.equals("prepare"),cold=phase.equals("cold");
         File fixture=new File(test.getTargetContext().getFilesDir(),animationInput?"animation-early-callback-input-fixture":textAnimation?"text-animation-callback-input-fixture":animationWaits?"animation-waits-callback-input-fixture":movie?"movie-callback-input-fixture":textPna?"pna-text-callback-input-fixture":pnaWaits?"pna-waits-callback-input-fixture":textTimer?"pna-text-timer-input-fixture":timer?"pna-timer-input-fixture":auto?"pna-autoremove-input-fixture":"pna-callback-input-fixture");
+        File ownership=new File(fixture,OWNERSHIP_MARKER);
+        boolean ownsFixture=false;
+        boolean expectExisting=prepare&&args.containsKey("callback_existing_fixture");
+        byte[] existingMarker=null;
+        boolean refusedExisting=false;
         try {
             active[0]=launch(test);Activity target=active[0];
-            if(cold)require(fixture.isDirectory(),"Cold callback fixture is absent");
+            if(cold) {
+                require(Files.isDirectory(fixture.toPath(),LinkOption.NOFOLLOW_LINKS),"Cold callback fixture is absent");
+                ownsFixture=Files.isRegularFile(ownership.toPath(),LinkOption.NOFOLLOW_LINKS);
+            }
             else {
-                require(!fixture.exists(),"Callback fixture directory already exists");
+                if(expectExisting)existingMarker=Files.readAllBytes(ownership.toPath());
+                require(!Files.exists(fixture.toPath(),LinkOption.NOFOLLOW_LINKS),EXISTING_FIXTURE);
                 require(!saves.contains("slot_90_pc")&&!saves.contains("slot_89_pc"),"Callback test slots are occupied");
-                File original=(File)get(target,"gameRoot");Files.createDirectories(fixture.toPath());
+                File original=(File)get(target,"gameRoot");Files.createDirectory(fixture.toPath());
+                ownsFixture=true;
+                Files.createFile(ownership.toPath());
                 for(File resource:original.listFiles())if(resource.isFile()&&!resource.getName().startsWith(".")&&!resource.getName().equals("AdvHD.cmv")&&!resource.getName().equals("Rio.arc"))
                     Files.createSymbolicLink(new File(fixture,resource.getName()).toPath(),resource.toPath());
                 Files.copy(new File(args.getString("callback_opening_archive")).toPath(),new File(fixture,"AdvHD.cmv").toPath(),StandardCopyOption.COPY_ATTRIBUTES);
@@ -103,13 +118,27 @@ final class CallbackInputScenario {
             }
             if(prepare&&(textAnimation||animationWaits||animationInput))result.putString("stream",(animationInput?"ANIMATION_INPUT":"ANIMATION_CALLBACK")+" prepared persisted full boundary hashes/JPEG thumbnails for external force-stop.\n");
             if(!result.containsKey("stream"))result.putString("stream",textPna?"Pending CO_01 PC2278 T survived its ready PNA callback for 4.5s; click1 entered CALLBACK_TEST PC53 and click2 returned directly to CO_01 PC2323 without W.\n":pnaWaits?"Competing old/new PNA waits dispatched CALLBACK_TEST PC53 first; one click returned to CO_01 PC2278.\n":textTimer?"Pending CO_01 PC2278 T survived its ready four-second timer; click1 entered CALLBACK_TEST PC"+callbackPc+" and click2 returned directly to CO_01 PC2323 without W.\n":timer?"Original timer callback entered CALLBACK_TEST PC"+callbackPc+" after the timed source wait; one click returned to CO_01 PC2278.\n":(auto?"AUTOREMOVE":"CALLBACK_TEST")+" journal "+(prepare?"prepared persisted snapshots for external force-stop":cold?"restored after external force-stop and Activity restarts":"saved and restored across Activity restarts")+"; "+(auto||args.containsKey("callback_restore_t_only")?"T replay":"T/W replay")+", frozen snapshot thumbnails, click count, original story return and marker rejection passed.\n");
-        }catch(Throwable error){result.putString("stream","FAILED: "+android.util.Log.getStackTraceString(error));result.putString("error",error.toString());}
+        }catch(Throwable error){
+            refusedExisting=error instanceof AssertionError&&EXISTING_FIXTURE.equals(error.getMessage());
+            result.putString("stream","FAILED: "+android.util.Log.getStackTraceString(error));
+            result.putString("error",error.toString());
+        }
         finally {
             if(active[0]!=null)close(test,active[0]);
             AutoSaveMarkerScenario.restore(settings,oldSettings);
             if(!prepare||result.containsKey("error"))AutoSaveMarkerScenario.restore(saves,oldSaves);
             require(settings.getAll().equals(oldSettings)&&(prepare||saves.getAll().equals(oldSaves)),"Callback QA did not restore original player data");
-            if((!prepare&&!movie)||result.containsKey("error"))removeFixture(fixture);
+            if(ownsFixture&&((!prepare&&!movie)||result.containsKey("error")))removeFixture(fixture);
+        }
+        if(expectExisting&&existingMarker!=null&&refusedExisting) {
+            try {
+                require(Arrays.equals(existingMarker,Files.readAllBytes(ownership.toPath()))
+                        &&Files.isRegularFile(new File(fixture,"AdvHD.cmv").toPath())
+                        &&Files.isRegularFile(new File(fixture,"Rio.arc").toPath()),
+                        "Repeated prepare damaged the original callback fixture");
+                result.remove("error");
+                result.putString("stream","CALLBACK_FIXTURE_RETAINED repeated prepare left the existing fixture available for cold replay.\n");
+            }catch(java.io.IOException error){throw new RuntimeException(error);}
         }
         test.finish(result.containsKey("error")?Activity.RESULT_CANCELED:Activity.RESULT_OK,result);
     }
@@ -312,7 +341,7 @@ final class CallbackInputScenario {
     }
     private static void rejectCorruption(Instrumentation test,Activity target,SharedPreferences saves,File fixture)throws Exception {
         String journal=saves.getString("slot_90_journal",null);
-        require(saves.edit().putString("slot_90_journal","J11"+journal.substring(journal.indexOf(';'))).commit(),"Cannot prepare invalid journal version");
+        require(saves.edit().putString("slot_90_journal","J12"+journal.substring(journal.indexOf(';'))).commit(),"Cannot prepare invalid journal version");
         try {
             load(test,target,90);
             await(test,target,()->((TextView)get(target,"status")).getText().toString().contains("Unsupported checkpoint journal version"),10000);

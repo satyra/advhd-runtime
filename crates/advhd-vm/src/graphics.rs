@@ -170,6 +170,7 @@ pub enum GraphicsStepError<E> {
     UnsupportedSceneEffect { pc: usize, id: i16 },
     UnsupportedCharacterParts { pc: usize, mode: u8, visible: u8 },
     UnsupportedMovie { pc: usize },
+    MoviePlayBlocked { wait: ScriptStepOutcome },
 }
 
 impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
@@ -183,17 +184,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
         self.validate_callback_instruction()
             .map_err(GraphicsStepError::Session)?;
-        if self.pending_text.is_some()
-            || self.pending_window.is_some()
-            || self.pending_capture.is_some()
-            || self.transition_wait_blocks_dispatch()
-            || self.timer_wait_blocks_dispatch()
-            || self.animation_wait_blocks_dispatch()
-            || self.pna_wait_blocks_dispatch()
-        {
-            return self
-                .step_with_scene(scene, resolve_script)
-                .map_err(GraphicsStepError::Session);
+        if let Some(wait) = self.pending_dispatch_wait() {
+            return Ok(wait);
         }
         if matches!(self.location().opcode, Some(0x42 | 0x43)) {
             return self.step_layer_effect(scene, host, limits);
@@ -290,6 +282,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H>> {
         self.validate_callback_instruction()
             .map_err(GraphicsStepError::Session)?;
+        if let Some(wait) = self.pending_dispatch_wait() {
+            return Ok(wait);
+        }
         let pc = self.control.pc;
         let index = self
             .control
@@ -345,6 +340,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 
     /// Verified natural completion path. The host waits for its media backend;
     /// on cancellation the play instruction remains at its original PC.
+    /// An existing VM wait prevents calling the media backend.
     pub fn step_movie_play<P, E, H>(
         &mut self,
         scene: &mut SceneState<StandardGraphic<P>, E>,
@@ -353,6 +349,9 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     ) -> Result<bool, GraphicsStepError<H>> {
         self.validate_callback_instruction()
             .map_err(GraphicsStepError::Session)?;
+        if let Some(wait) = self.pending_dispatch_wait() {
+            return Err(GraphicsStepError::MoviePlayBlocked { wait });
+        }
         let pc = self.control.pc;
         let index = self
             .control
@@ -390,16 +389,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H>> {
         self.validate_callback_instruction()
             .map_err(GraphicsStepError::Session)?;
-        if self.pending_text.is_some()
-            || self.pending_window.is_some()
-            || self.pending_capture.is_some()
-            || self.transition_wait_blocks_dispatch()
-            || self.timer_wait_blocks_dispatch()
-            || self.animation_wait_blocks_dispatch()
-            || self.pna_wait_blocks_dispatch()
-            || self.shake_wait_blocks_dispatch()
-        {
-            return self.step(|_| None).map_err(GraphicsStepError::Session);
+        if let Some(wait) = self.pending_dispatch_wait() {
+            return Ok(wait);
         }
         let pc = self.control.pc;
         let index = self
@@ -450,15 +441,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     ) -> Result<ScriptStepOutcome, GraphicsStepError<H::Error>> {
         self.validate_callback_instruction()
             .map_err(GraphicsStepError::Session)?;
-        if self.pending_text.is_some()
-            || self.pending_window.is_some()
-            || self.pending_capture.is_some()
-            || self.transition_wait_blocks_dispatch()
-            || self.timer_wait_blocks_dispatch()
-            || self.animation_wait_blocks_dispatch()
-            || self.pna_wait_blocks_dispatch()
-            || self.location().opcode != Some(0x34)
-        {
+        if let Some(wait) = self.pending_dispatch_wait() {
+            return Ok(wait);
+        }
+        if self.location().opcode != Some(0x34) {
             return self.step_with_graphics(scene, host, state, limits, |_| None);
         }
         let index = self
@@ -515,7 +501,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         self.validate_callback_instruction()
             .map_err(GraphicsStepError::Session)?;
         use advhd_script::native_graphics::CharacterPartParameters;
-        if self.parallel_wait_pending() || self.location().opcode != Some(0x39) {
+        if let Some(wait) = self.pending_dispatch_wait() {
+            return Ok(wait);
+        }
+        if self.location().opcode != Some(0x39) {
             return self.step_with_graphics(scene, host, state, limits, |_| None);
         }
         let pc = self.control.pc;

@@ -358,7 +358,10 @@ impl crate::NativeScriptVm<'_, '_> {
     }
 
     pub fn parallel_wait_pending(&self) -> bool {
-        self.timer_wait_blocks_dispatch() || self.transition.waiting || self.parallel_other_wait()
+        self.timer_wait_blocks_dispatch()
+            || self.shake_wait_blocks_dispatch()
+            || self.transition.waiting
+            || self.parallel_other_wait()
     }
 
     fn parallel_other_wait(&self) -> bool {
@@ -407,13 +410,31 @@ impl crate::NativeScriptVm<'_, '_> {
         &mut self,
         host: &mut impl crate::TransitionHost,
     ) -> Result<bool, ParallelExecutionError> {
+        self.dispatch_parallel_batch_with_skip(host, false)
+    }
+
+    /// The native scheduler checks skip once, when the root first yields to E6.
+    pub fn parallel_needs_skip_decision(&self) -> bool {
+        self.parallel.as_ref().is_some_and(|parallel| {
+            parallel.schedule.phase() == ParallelPhase::AwaitRootWait
+                && (!self.timers.waiting.is_empty() || self.pending_text.is_some())
+        })
+    }
+
+    pub fn dispatch_parallel_batch_with_skip(
+        &mut self,
+        host: &mut impl crate::TransitionHost,
+        skip_active: bool,
+    ) -> Result<bool, ParallelExecutionError> {
         let pc = self.control.pc;
         let child_wait = self.parallel_wait_pending();
         let callback_ready = self.pending_pna_callback().is_some();
+        let shake_wait = self.has_pending_shake_wait();
         let unsupported_cancel_wait = self.pending_text.is_some()
             || self.pending_window.is_some()
             || self.pending_capture.is_some()
-            || !self.pna_session.waiting.is_empty();
+            || !self.pna_session.waiting.is_empty()
+            || shake_wait;
         let transition_active = self.transition_active();
         let Some(parallel) = &mut self.parallel else {
             return Ok(true);
@@ -428,7 +449,7 @@ impl crate::NativeScriptVm<'_, '_> {
         let plan = parallel.schedule.plan_tick(ParallelTickInput {
             root_wait_pending,
             child_wait_pending: parallel.root.is_some() && child_wait,
-            skip_active: false,
+            skip_active,
             transition_active,
         });
         match plan {
@@ -458,7 +479,8 @@ impl crate::NativeScriptVm<'_, '_> {
                     || self.pending_capture.is_some()
                     || self.animations.waiting.is_some()
                     || !self.pna_session.waiting.is_empty()
-                    || self.transition.waiting;
+                    || self.transition.waiting
+                    || shake_wait;
                 if dispatch.cancel_child_events
                     && !std::ptr::eq(self.control.program, parallel.program)
                 {
@@ -761,41 +783,71 @@ mod tests {
         assert!(vm.timers.waiting.front().unwrap().accepts_input);
     }
 
+    struct NoTransition;
+    impl crate::TransitionCompletionHost for NoTransition {
+        fn clear_transition_capture(&mut self) {
+            unreachable!()
+        }
+        fn has_mos(&mut self) -> bool {
+            unreachable!()
+        }
+        fn notify_mos(&mut self, _: bool) {
+            unreachable!()
+        }
+        fn reset_special_layers(&mut self) {
+            unreachable!()
+        }
+    }
+    impl crate::TransitionHost for NoTransition {
+        type Error = ();
+        fn prepare_transition_resources(&mut self) -> Result<(), ()> {
+            unreachable!()
+        }
+        fn capture_present(&self) -> bool {
+            unreachable!()
+        }
+        fn effect_available(&self, _: u16) -> bool {
+            unreachable!()
+        }
+        fn select_transition(&mut self, _: u16, _: u8) -> Result<(), ()> {
+            unreachable!()
+        }
+        fn clear_captured_layer(&mut self) {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn skip_dispatches_tail_instead_of_prefix_at_first_root_wait() {
+        let program =
+            crate::NativeProgram::decode(&[0xe6, 10, 0, 0, 0, 11, 0, 0, 0, 0x71, 0x71, 0x71], 4)
+                .unwrap();
+        let mut root = crate::NativeScriptVm::new(
+            crate::NativeControlVm::new(&program, vec![], 0).unwrap(),
+            0,
+        );
+        assert!(!root.parallel_needs_skip_decision());
+        root.begin_parallel().unwrap();
+        assert_eq!(root.location().pc, 11);
+        assert!(!root.parallel_needs_skip_decision());
+        root.pending_text = Some(crate::TextWait {
+            id: 0,
+            from: 0,
+            next_pc: 11,
+        });
+        assert!(root.parallel_needs_skip_decision());
+        let mut manual = root.clone();
+        assert!(manual.dispatch_parallel_batch(&mut NoTransition).unwrap());
+        assert_eq!(manual.location().pc, 9);
+        assert!(root
+            .dispatch_parallel_batch_with_skip(&mut NoTransition, true)
+            .unwrap());
+        assert_eq!(root.location().pc, 10);
+        assert!(!root.parallel_needs_skip_decision());
+    }
+
     #[test]
     fn parallel_root_timer_metadata_survives_clone_and_cursor_restore() {
-        struct NoTransition;
-        impl crate::TransitionCompletionHost for NoTransition {
-            fn clear_transition_capture(&mut self) {
-                unreachable!()
-            }
-            fn has_mos(&mut self) -> bool {
-                unreachable!()
-            }
-            fn notify_mos(&mut self, _: bool) {
-                unreachable!()
-            }
-            fn reset_special_layers(&mut self) {
-                unreachable!()
-            }
-        }
-        impl crate::TransitionHost for NoTransition {
-            type Error = ();
-            fn prepare_transition_resources(&mut self) -> Result<(), ()> {
-                unreachable!()
-            }
-            fn capture_present(&self) -> bool {
-                unreachable!()
-            }
-            fn effect_available(&self, _: u16) -> bool {
-                unreachable!()
-            }
-            fn select_transition(&mut self, _: u16, _: u8) -> Result<(), ()> {
-                unreachable!()
-            }
-            fn clear_captured_layer(&mut self) {
-                unreachable!()
-            }
-        }
         let program = crate::NativeProgram::decode(&[], 1).unwrap();
         let mut vm = crate::NativeScriptVm::new(
             crate::NativeControlVm::new(&program, vec![], 0).unwrap(),

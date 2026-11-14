@@ -109,7 +109,7 @@ final class ScenePhaseCheckpointScenario {
             boolean legacy="shake".equals(kind)||"transition".equals(kind)||"pure-b".equals(kind);
             require(kind!=null&&!kind.isEmpty(),"Scene fixture kind is required");
             version=args.getString("scene_phase_journal_version",legacy?"J8":"J9");
-            require("J8".equals(version)||"J9".equals(version)||"J10".equals(version),"Scene phase test requires an explicit supported J8/J9/J10 contract");
+            require("J8".equals(version)||"J9".equals(version)||"J10".equals(version)||"J11".equals(version),"Scene phase test requires an explicit supported J8–J11 contract");
             if(args.containsKey("scene_phase_first_slot"))firstSlot=Integer.parseInt(args.getString("scene_phase_first_slot"));
             else {require(legacy,"New scene kind requires scene_phase_first_slot");firstSlot="shake".equals(kind)?70:"transition".equals(kind)?73:76;}
             logicalSamples=Boolean.parseBoolean(args.getString("scene_phase_logical_samples",legacy?Boolean.toString("transition".equals(kind)):"true"));

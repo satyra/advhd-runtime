@@ -136,15 +136,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     ) -> Result<ScriptStepOutcome, PnaPlaybackError<H::Error>> {
         self.validate_callback_instruction()
             .map_err(PnaPlaybackError::Session)?;
-        if self.pending_text.is_some()
-            || self.pending_window.is_some()
-            || self.pending_capture.is_some()
-            || self.transition_wait_blocks_dispatch()
-            || self.timer_wait_blocks_dispatch()
-            || self.animation_wait_blocks_dispatch()
-            || self.pna_wait_blocks_dispatch()
-        {
-            return self.step(|_| None).map_err(PnaPlaybackError::Session);
+        if let Some(wait) = self.pending_dispatch_wait() {
+            return Ok(wait);
         }
         let from = self.control.pc;
         if self.location().opcode != Some(0x52) {

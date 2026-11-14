@@ -50,7 +50,8 @@ private fun acceptPhasePublication(
 
 class MainActivity : Activity() {
     companion object { init { System.loadLibrary("advhd_android_probe") } }
-    private external fun nativeStart(root: String, script: String, restoreTo: Int, restoreMarker: Int, choices: String, foreground: Boolean, journal: String, checkpointRoot: String, entry: String, expectedResources: String)
+    private external fun nativeStart(root: String, script: String, restoreTo: Int, restoreMarker: Int, choices: String, foreground: Boolean, journal: String, checkpointRoot: String, entry: String, expectedResources: String): Long
+    private external fun nativeParallelSkip(sessionId: Long, active: Boolean)
     private external fun nativeChoose(pc: Int, id: Int)
     private external fun nativeForeground(foreground: Boolean)
     private external fun nativePoll(): String
@@ -164,10 +165,12 @@ class MainActivity : Activity() {
     private var checkpointImage: Bitmap? = null
     private var restoringJournal = false
     private var ownsNativeSession = false
+    private var nativeSessionId = 0L
 
     private fun stopOwnedSession() {
         if (ownsNativeSession) {
             ownsNativeSession = false
+            nativeSessionId = 0L
             nativeStop()
         }
     }
@@ -204,6 +207,12 @@ class MainActivity : Activity() {
 
     private enum class Playback { Manual, Automatic, ReadOnly, SkipAll }
     private var playback = Playback.Manual
+        set(value) {
+            if (field == value) return
+            field = value
+            // ReadOnly uses the UI's displayed page. E6 may decide before that page is received.
+            if (nativeSessionId != 0L) nativeParallelSkip(nativeSessionId, value == Playback.SkipAll)
+        }
     private var settingsOpen = false
     private var gestureStartX = 0f
     private var gestureStartY = 0f
@@ -1257,7 +1266,7 @@ class MainActivity : Activity() {
         }
         nativeEffectSpeed(settings.getInt("effect_speed", 0))
         nativeClickVoice(settings.getBoolean("click_voice", false))
-        nativeStart(gameRoot.absolutePath, script, target ?: 0, marker, choices, foreground, journal, File(filesDir, "movie-checkpoints").absolutePath, entry, expectedResources)
+        nativeSessionId = nativeStart(gameRoot.absolutePath, script, target ?: 0, marker, choices, foreground, journal, File(filesDir, "movie-checkpoints").absolutePath, entry, expectedResources)
         ownsNativeSession = true
         running = true
         status.text = if (target == null) "正在开始游戏…" else "正在恢复存档…"
@@ -1650,6 +1659,10 @@ class MainActivity : Activity() {
                         }
                         "K" -> showStoryChoices(event)
                         "C" -> capturedFrame = nativeBitmap(nativeTakeFrame())
+                        "VCANCEL" -> {
+                            clearCrossfade()
+                            capturedFrame = null
+                        }
                         "M" -> {
                             val fields = event.split('\t')
                             val pc = fields[1]

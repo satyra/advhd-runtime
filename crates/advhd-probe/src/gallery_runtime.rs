@@ -93,28 +93,20 @@ impl GalleryRuntime {
     }
     pub fn wheel(&mut self, amount: f32) -> Result<GalleryCommand, String> {
         if let Some(browser) = &mut self.browser {
-            browser.viewport.wheel(amount);
-            self.refresh()?;
+            let mut viewport = browser.viewport;
+            viewport.wheel(amount);
+            self.presentation = self
+                .screen
+                .browser_presentation(&browser.image, &viewport)?;
+            browser.viewport = viewport;
         }
         Ok(GalleryCommand::None)
     }
 
-    fn refresh(&mut self) -> Result<(), String> {
-        self.presentation = if self.entry {
-            self.screen.title_presentation()?
-        } else if let Some(after) = &self.after {
-            self.screen.after_presentation(after)?
-        } else if let Some(browser) = &self.browser {
-            self.screen
-                .browser_presentation(&browser.image, &browser.viewport)?
-        } else {
-            self.screen.presentation()?
-        };
-        Ok(())
-    }
     fn open_variant(&mut self, variants: Vec<CgVariant>, index: usize) -> Result<(), String> {
         let image = cg_browser::cg_image(&self.screen.root, &variants[index].resource)?;
         let viewport = CgViewport::new([image.width(), image.height()]);
+        self.presentation = self.screen.browser_presentation(&image, &viewport)?;
         self.browser = Some(Browser {
             variants,
             index,
@@ -137,23 +129,24 @@ impl GalleryRuntime {
                         std::array::from_fn(|i| self.screen.flags.contains(&(1008 + i as u16)));
                     let metadata =
                         after_gallery::after_gallery_metadata(&self.screen.root, flags, true)?;
+                    self.presentation = self.screen.after_presentation(&metadata)?;
                     result = GalleryCommand::Transition(metadata.transition_ms);
                     self.after = Some(metadata);
                     self.entry = false;
                 }
                 GalleryAction::Tab(tab) => {
-                    self.entry = false;
-                    self.screen.tab = tab;
+                    let playing = self.screen.playing.unwrap_or(20);
                     result = GalleryCommand::Enter {
-                        music: gallery::gallery_bgm(
-                            &self.screen.root,
-                            self.screen.playing.unwrap_or(20),
-                            500,
-                        )?,
+                        music: gallery::gallery_bgm(&self.screen.root, playing, 500)?,
                         stop_fade_ms: 10,
                         transition_ms: 500,
                     };
-                    self.screen.playing = Some(self.screen.playing.unwrap_or(20));
+                    self.presentation =
+                        self.screen
+                            .tab_presentation(tab, self.screen.page, Some(playing))?;
+                    self.entry = false;
+                    self.screen.tab = tab;
+                    self.screen.playing = Some(playing);
                 }
                 GalleryAction::Title => {
                     return Ok(GalleryCommand::Close {
@@ -167,11 +160,15 @@ impl GalleryRuntime {
         } else if self.browser.is_some() {
             match cg_browser::cg_browser_action(action, false, action == -1)? {
                 cg_browser::CgBrowserAction::None => {}
-                cg_browser::CgBrowserAction::Exit => self.browser = None,
+                cg_browser::CgBrowserAction::Exit => {
+                    self.presentation = self.screen.presentation()?;
+                    self.browser = None;
+                }
                 cg_browser::CgBrowserAction::Next => {
                     let browser = self.browser.as_ref().unwrap();
                     let next = browser.index + 1;
                     if next == browser.variants.len() {
+                        self.presentation = self.screen.presentation()?;
                         self.browser = None;
                     } else {
                         self.open_variant(browser.variants.clone(), next)?;
@@ -181,8 +178,9 @@ impl GalleryRuntime {
             }
         } else {
             let action = if action == -1 { 13 } else { action };
-            let previous_tab = self.screen.tab;
-            match self.screen.action(action)? {
+            let action = self.screen.resolve_action(action)?;
+            let (tab, page, playing) = self.screen.state_after(&action);
+            match action {
                 GalleryAction::OpenCg(index) => {
                     let variants = cg_browser::cg_group(&self.screen.root, index)?
                         .into_iter()
@@ -191,6 +189,7 @@ impl GalleryRuntime {
                     if !variants.is_empty() {
                         self.open_variant(variants, 0)?;
                     }
+                    return Ok(result);
                 }
                 GalleryAction::PlayBgm(index) => {
                     result =
@@ -203,12 +202,13 @@ impl GalleryRuntime {
                     } else {
                         None
                     };
+                    self.presentation = self.screen.title_presentation()?;
                     self.screen.playing = Some(20);
                     self.entry = true;
-                    result = GalleryCommand::ReturnToEntry {
+                    return Ok(GalleryCommand::ReturnToEntry {
                         music,
                         transition_ms: self.screen.title.transition_ms,
-                    };
+                    });
                 }
                 GalleryAction::Title => {
                     return Ok(GalleryCommand::Close {
@@ -216,7 +216,7 @@ impl GalleryRuntime {
                     });
                 }
                 GalleryAction::Quit => return Ok(GalleryCommand::Quit),
-                GalleryAction::Tab(tab) if tab != previous_tab => {
+                GalleryAction::Tab(tab) if tab != self.screen.tab => {
                     result = GalleryCommand::TabFade(300);
                 }
                 GalleryAction::Tab(_) | GalleryAction::CgPage(_) | GalleryAction::None => {}
@@ -224,8 +224,9 @@ impl GalleryRuntime {
                     return Err("AFTER is only available from GalleryTitle".into());
                 }
             }
+            self.presentation = self.screen.tab_presentation(tab, page, playing)?;
+            (self.screen.tab, self.screen.page, self.screen.playing) = (tab, page, playing);
         }
-        self.refresh()?;
         Ok(result)
     }
     fn after_action(
@@ -265,6 +266,7 @@ impl GalleryRuntime {
                 }
             }
             AfterGalleryAction::Back => {
+                self.presentation = self.screen.title_presentation()?;
                 self.after = None;
                 self.entry = true;
                 // mainmenu reopens GalleryTitle with argument 0. It preserves
@@ -278,7 +280,6 @@ impl GalleryRuntime {
                 restart_title_music: false,
             },
         };
-        self.refresh()?;
         Ok(command)
     }
 
@@ -339,6 +340,67 @@ impl GalleryRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires original licensed gallery resources"]
+    fn gallery_failed_actions_preserve_the_displayed_boundary() {
+        let archive = std::env::var_os("ADVHD_ARCHIVE_PATH").unwrap();
+        let root = Path::new(&archive).parent().unwrap();
+        let temporary =
+            std::env::temp_dir().join(format!("advhd-gallery-atomic-{}", std::process::id()));
+        std::fs::create_dir(&temporary).unwrap();
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let fixture = Fixture(temporary);
+        for name in ["Script.arc", "SysGraphic.arc"] {
+            std::fs::hard_link(root.join(name), fixture.0.join(name))
+                .or_else(|_| std::fs::copy(root.join(name), fixture.0.join(name)).map(|_| ()))
+                .unwrap();
+        }
+        let gallery_metadata = gallery::gallery_metadata(&fixture.0).unwrap();
+        let track = gallery_metadata
+            .bgm_tracks
+            .iter()
+            .find(|track| track.index != 20)
+            .unwrap();
+        let mut runtime = GalleryRuntime::open(
+            &fixture.0,
+            BTreeSet::from([track.flag]),
+            GalleryPosition::default(),
+        )
+        .unwrap()
+        .0;
+        let title_info = runtime.info();
+        let title_pixels = runtime.presentation.frame.argb.clone();
+        let bgm = fixture.0.join("Bgm.arc");
+        assert!(runtime.action(3).is_err());
+        assert_eq!(runtime.info(), title_info);
+        assert_eq!(runtime.presentation.frame.argb, title_pixels);
+
+        std::fs::hard_link(root.join("Bgm.arc"), &bgm)
+            .or_else(|_| std::fs::copy(root.join("Bgm.arc"), &bgm).map(|_| ()))
+            .unwrap();
+        assert!(matches!(
+            runtime.action(3).unwrap(),
+            GalleryCommand::Enter { .. }
+        ));
+        let menu_info = runtime.info();
+        let menu_pixels = runtime.presentation.frame.argb.clone();
+        let track_action = 300 + i32::from(track.index);
+        std::fs::remove_file(&bgm).unwrap();
+        assert!(runtime.action(track_action).is_err());
+        assert_eq!(runtime.info(), menu_info);
+        assert_eq!(runtime.presentation.frame.argb, menu_pixels);
+        assert!(matches!(
+            runtime.action(13).unwrap(),
+            GalleryCommand::ReturnToEntry { music: None, .. }
+        ));
+        assert_eq!(runtime.info(), title_info);
+    }
 
     #[test]
     #[ignore = "requires original licensed gallery/AFTER resources"]

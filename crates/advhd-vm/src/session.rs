@@ -116,6 +116,27 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         self.step_with_message_skip(resolve, None)
     }
 
+    pub(crate) fn pending_dispatch_wait(&self) -> Option<ScriptStepOutcome> {
+        if let Some(wait) = self.pending_text {
+            Some(ScriptStepOutcome::WaitingForText(wait))
+        } else if self.pna_wait_blocks_dispatch() {
+            Some(ScriptStepOutcome::WaitingForPnaAnimation)
+        } else if self.animation_wait_blocks_dispatch() {
+            Some(ScriptStepOutcome::WaitingForAnimation)
+        } else if self.shake_wait_blocks_dispatch() {
+            Some(ScriptStepOutcome::WaitingForSceneShake)
+        } else if self.timer_wait_blocks_dispatch() {
+            Some(ScriptStepOutcome::WaitingForTimer)
+        } else if self.transition_wait_blocks_dispatch() {
+            Some(ScriptStepOutcome::WaitingForTransition)
+        } else if let Some(pending) = self.pending_window {
+            Some(ScriptStepOutcome::WaitingForMessageWindow(pending.request))
+        } else {
+            self.pending_capture
+                .map(|pending| ScriptStepOutcome::WaitingForSceneCapture(pending.request))
+        }
+    }
+
     /// Executes the verified GetMsgSkip callback using the host's current
     /// message-skip state and dispatches the verified DisableSC subset.
     pub fn step_with_message_skip(
@@ -123,30 +144,11 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         mut resolve: impl FnMut(&[u8]) -> Option<&'program NativeProgram<'bytes>>,
         message_skip: Option<bool>,
     ) -> Result<ScriptStepOutcome, SessionError> {
-        if let Some(wait) = self.pending_text {
-            return Ok(ScriptStepOutcome::WaitingForText(wait));
+        if self.pending_text.is_none() {
+            self.validate_callback_instruction()?;
         }
-        self.validate_callback_instruction()?;
-        if self.pna_wait_blocks_dispatch() {
-            return Ok(ScriptStepOutcome::WaitingForPnaAnimation);
-        }
-        if self.animation_wait_blocks_dispatch() {
-            return Ok(ScriptStepOutcome::WaitingForAnimation);
-        }
-        if self.shake_wait_blocks_dispatch() {
-            return Ok(ScriptStepOutcome::WaitingForSceneShake);
-        }
-        if self.timer_wait_blocks_dispatch() {
-            return Ok(ScriptStepOutcome::WaitingForTimer);
-        }
-        if self.transition_wait_blocks_dispatch() {
-            return Ok(ScriptStepOutcome::WaitingForTransition);
-        }
-        if let Some(pending) = self.pending_window {
-            return Ok(ScriptStepOutcome::WaitingForMessageWindow(pending.request));
-        }
-        if let Some(pending) = self.pending_capture {
-            return Ok(ScriptStepOutcome::WaitingForSceneCapture(pending.request));
+        if let Some(wait) = self.pending_dispatch_wait() {
+            return Ok(wait);
         }
         let pc = self.control.pc;
         let position = self

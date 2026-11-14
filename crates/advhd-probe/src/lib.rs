@@ -122,6 +122,8 @@ pub struct ProbeScope {
     pub mixed_scene_phase_checkpoint_enabled: bool,
     /// J10: actual mode-0 capture stage and verified active source replacement.
     pub staged_scene_capture_enabled: bool,
+    /// J11 records the explicitly requested E6 skip decision.
+    pub parallel_skip_enabled: bool,
 }
 impl ProbeScope {
     pub fn through_composited_transitions() -> Self {
@@ -342,6 +344,7 @@ impl ProbeScope {
             scene_phase_checkpoint_enabled: false,
             mixed_scene_phase_checkpoint_enabled: false,
             staged_scene_capture_enabled: false,
+            parallel_skip_enabled: false,
         }
     }
 }
@@ -539,6 +542,19 @@ pub enum SceneUpdate<'a> {
         effect: CapturedTransition,
         render: &'a dyn Fn() -> Frame,
     },
+    /// E6 canceled the actual controller; this is not a completion notification.
+    TransitionCanceled {
+        pc: usize,
+    },
+    /// A captured effect was decoded but the VM did not start its controller.
+    /// Only historical replay bookkeeping may observe this; never present a start.
+    UnstartedCapturedTransition {
+        pc: usize,
+    },
+    /// Queried only at the initial E6 skip decision, never inferred from text speed.
+    ParallelSkip(&'a mut bool),
+    /// Cancellation only: no logical time or replay observation.
+    PollCancellation,
     CapturedTransitionProgress {
         pc: usize,
         progress: f32,
@@ -955,6 +971,7 @@ pub fn run_scene_probe_with_lazy_frames(
         scene_phase_checkpoint_enabled,
         mixed_scene_phase_checkpoint_enabled,
         staged_scene_capture_enabled,
+        parallel_skip_enabled,
     } = scope;
     assert!(
         !delegate_audio_playback || !retain_history_checkpoints,
@@ -1043,6 +1060,36 @@ pub fn run_scene_probe_with_lazy_frames(
             }
         }
     }
+    struct LayerDrawInstruction {
+        issue: AdditiveDrawIssue,
+        script: String,
+        pc: usize,
+        opcode: u8,
+        operands: Vec<u8>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AdditiveDrawIssue {
+        Mask,
+        Postprocessing,
+    }
+
+    impl AdditiveDrawIssue {
+        const ALL: [Self; 2] = [Self::Mask, Self::Postprocessing];
+
+        fn applies(self, graphic: &StandardGraphic<ImagePayload>) -> bool {
+            graphic.kind == GraphicKind::Standard
+                && graphic.option == 6
+                && match self {
+                    Self::Mask => graphic.secondary_mask.is_some(),
+                    Self::Postprocessing => graphic
+                        .effects
+                        .iter()
+                        .any(|effect| *effect != LayerEffect::Monochrome),
+                }
+        }
+    }
+
     fn render_scene(
         scene: &SceneState<StandardGraphic<ImagePayload>, ()>,
         noise_effects: &noise::NamedEffects,
@@ -1117,6 +1164,20 @@ pub fn run_scene_probe_with_lazy_frames(
                 scale: [g.vectors[2][0] * camera_x, g.vectors[2][1] * camera_y],
                 z_degrees: g.vectors[1][2],
             };
+            if !transform.scale.contains(&0.0)
+                && AdditiveDrawIssue::ALL.iter().any(|issue| issue.applies(g))
+            {
+                let source = host.unverified_layer_draws[name]
+                    .iter()
+                    .find(|source| source.issue.applies(g))
+                    .unwrap();
+                let layer = String::from_utf16_lossy(name);
+                panic!(
+                    "additive draw with a mask or postprocessing is unverified: script={} PC=0x{:X} opcode=0x{:02X} operands={:02X?} layer={layer:?} option={} effects={:?} mask={}",
+                    source.script, source.pc, source.opcode, source.operands, g.option,
+                    g.effects, mask.is_some(),
+                );
+            }
             let paint = crate::frame::LayerPaint {
                 color: g.color,
                 source_rect: g.source_rect,
@@ -1188,8 +1249,49 @@ pub fn run_scene_probe_with_lazy_frames(
         face: Option<Rc<advhd_image::DecodedImage>>,
         filter_cache: std::cell::RefCell<crate::frame::LayerFilterCache>,
         mask: Option<Rc<advhd_image::DecodedImage>>,
+        unverified_layer_draws: BTreeMap<Vec<u16>, Vec<LayerDrawInstruction>>,
     }
     impl Host<'_> {
+        fn record_layer_draws(
+            &mut self,
+            scene: &SceneState<StandardGraphic<ImagePayload>, ()>,
+            script: &str,
+            instruction: advhd_script::Instruction<'_>,
+            replaced_mask: Option<&[u16]>,
+        ) {
+            self.unverified_layer_draws
+                .retain(|name, _| scene.layer(name).is_some());
+            for name in scene.layer_order() {
+                let graphic = &scene.layer(name).unwrap().payload;
+                if !AdditiveDrawIssue::ALL
+                    .iter()
+                    .any(|issue| issue.applies(graphic))
+                {
+                    self.unverified_layer_draws.remove(name);
+                    continue;
+                }
+                let issues = self.unverified_layer_draws.entry(name.clone()).or_default();
+                issues.retain(|source| {
+                    source.issue.applies(graphic)
+                        && !(source.issue == AdditiveDrawIssue::Mask
+                            && replaced_mask == Some(name.as_slice()))
+                });
+                // Preserve the earliest still-active cause of an unverified draw.
+                for issue in AdditiveDrawIssue::ALL {
+                    if issue.applies(graphic) && !issues.iter().any(|source| source.issue == issue)
+                    {
+                        issues.push(LayerDrawInstruction {
+                            issue,
+                            script: script.to_owned(),
+                            pc: instruction.pc,
+                            opcode: instruction.opcode,
+                            operands: instruction.operands.to_vec(),
+                        });
+                    }
+                }
+            }
+        }
+
         fn external_archive(&self, id: &GraphicIdentity) -> Result<&Path, String> {
             for path in [
                 Some(&self.background_archive),
@@ -1921,6 +2023,7 @@ pub fn run_scene_probe_with_lazy_frames(
         background_archive: graphics_path.with_file_name("Chip3.arc"),
         character_archive: graphics_path.with_file_name("Chip4.arc"),
         mask: None,
+        unverified_layer_draws: BTreeMap::new(),
     };
     let mut scene: SceneState<StandardGraphic<ImagePayload>, ()> = Default::default();
     // Explicit initial-state fixture, not a save-state importer. The observed
@@ -2049,6 +2152,7 @@ pub fn run_scene_probe_with_lazy_frames(
         special_resets: usize,
     }
     struct MessageHost<'a> {
+        program: &'a NativeProgram<'a>,
         encoding: SampleTextEncoding,
         retain_history_checkpoints: bool,
         script: &'a str,
@@ -2067,7 +2171,7 @@ pub fn run_scene_probe_with_lazy_frames(
             current: TextSubmission,
             message: MessageComponent,
         ) -> Result<Option<Rc<OpeningCheckpoint<'p, 'b>>>, &'static str> {
-            if vm.location().origin != Some(self.script) {
+            if !std::ptr::eq(vm.active_program(), self.program) {
                 return Err("script identity mismatch");
             }
             if !self.retain_history_checkpoints {
@@ -2126,7 +2230,7 @@ pub fn run_scene_probe_with_lazy_frames(
             vm: &NativeScriptVm<'p, 'b>,
             text: &TextState<Self::Checkpoint>,
         ) -> Result<Self::Checkpoint, Self::Error> {
-            if vm.location().origin != Some(self.script) {
+            if !std::ptr::eq(vm.active_program(), self.program) {
                 return Err("script identity mismatch");
             }
             let current = text.current.clone().unwrap();
@@ -2151,7 +2255,7 @@ pub fn run_scene_probe_with_lazy_frames(
             text: &TextState<Self::Checkpoint>,
             submission: &TextSubmission,
         ) -> Result<Option<Self::Checkpoint>, Self::Error> {
-            if vm.location().origin != Some(self.script) {
+            if !std::ptr::eq(vm.active_program(), self.program) {
                 return Err("script identity mismatch");
             }
             let current = text.current.clone().ok_or("missing previous dialogue")?;
@@ -2179,9 +2283,10 @@ pub fn run_scene_probe_with_lazy_frames(
     let mut text_state = TextState::default();
     let mut script_units: Vec<u16> = script_identity.encode_utf16().collect();
     // Derive addressable IDs from the actual decoded script, not a story constant.
-    let text_line_count = |instructions: &BTreeMap<_, advhd_script::Instruction<'_>>| {
-        instructions
-            .values()
+    fn text_line_count(program: &NativeProgram<'_>) -> u32 {
+        program
+            .instructions()
+            .iter()
             .filter(|i| i.opcode == 0x14)
             .map(|i| {
                 advhd_script::native_text::TextParameters::parse(i.operands)
@@ -2190,10 +2295,10 @@ pub fn run_scene_probe_with_lazy_frames(
             })
             .max()
             .map_or(0, |line| line.checked_add(1).unwrap())
-    };
+    }
     text_state.read_lines.insert(
         script_units.clone(),
-        ReadLines::new(text_line_count(&opening_instructions)),
+        ReadLines::new(text_line_count(&program)),
     );
     let mut message = MessageComponent {
         text: vec![],
@@ -2255,8 +2360,8 @@ pub fn run_scene_probe_with_lazy_frames(
         last_shake: None,
         capture_verified: true,
     };
-    // Includes host scheduling passes as well as WS2 dispatches, excluding idle
-    // frames. Bounded probes keep a whole-run budget; an unbounded transferred
+    // Counts WS2 dispatch attempts, excluding host scheduling and idle frames.
+    // Bounded probes keep a whole-run budget; an unbounded transferred
     // story resets it only when the VM consumes an actual text page. Script
     // transfers alone cannot keep a no-input loop alive indefinitely.
     let execution_budget = 4000
@@ -2468,11 +2573,11 @@ pub fn run_scene_probe_with_lazy_frames(
             {
                 continue;
             }
+            if !update(SceneUpdate::PollCancellation) {
+                return false;
+            }
             timer_wait_ticks += 1;
-            assert!(
-                timer_wait_ticks <= 1000 || vm.has_pending_animation_wait(),
-                "timed wait exceeded frame budget"
-            );
+
             let effect_only_wait = !vm.timer_wait_blocks_dispatch()
                 && (vm.pna_wait_blocks_dispatch() || vm.animation_wait_blocks_dispatch());
             let wait_pc = if !effect_only_wait {
@@ -2794,10 +2899,10 @@ pub fn run_scene_probe_with_lazy_frames(
         {
             parallel_boundary = true;
         }
-        // Host idle frames must not exhaust the bounded script dispatch budget.
-        execution_passes += 1;
-
         if parallel_boundary {
+            if !update(SceneUpdate::PollCancellation) {
+                return false;
+            }
             vm.observe_parallel_batch().unwrap();
             if parallel_ticks != 0 {
                 if (pacing_scene
@@ -2868,9 +2973,26 @@ pub fn run_scene_probe_with_lazy_frames(
                 }
             }
             parallel_ticks += 1;
-            if !vm
-                .dispatch_parallel_batch(&mut host)
-                .unwrap_or_else(|error| panic!("parallel at {:?}: {error:?}", vm.location()))
+            let mut skip_active = false;
+            if parallel_skip_enabled
+                && vm.parallel_needs_skip_decision()
+                && !update(SceneUpdate::ParallelSkip(&mut skip_active))
+            {
+                return false;
+            }
+            let transition_was_active = vm.transition_active();
+            let dispatch_ready = vm
+                .dispatch_parallel_batch_with_skip(&mut host, skip_active)
+                .unwrap_or_else(|error| panic!("parallel at {:?}: {error:?}", vm.location()));
+            if transition_was_active && !vm.transition_active() {
+                async_scene_transition = None;
+                if !update(SceneUpdate::TransitionCanceled {
+                    pc: vm.location().pc,
+                }) {
+                    return false;
+                }
+            }
+            if !dispatch_ready
                 || (vm.parallel_wait_pending() && vm.pending_pna_callback().is_none())
             {
                 continue;
@@ -2945,6 +3067,8 @@ pub fn run_scene_probe_with_lazy_frames(
                 continue;
             }
         }
+        // No E6 or window idle tick above dispatched a WS2 instruction.
+        execution_passes += 1;
         if unsealed_animation_batch {
             // Verified mode-3 intervals may also yield at an empty-callback PNA input wait.
             assert!(
@@ -3070,7 +3194,7 @@ pub fn run_scene_probe_with_lazy_frames(
             while let Some(i) = target.next_instruction().unwrap() {
                 opening_instructions.insert(i.pc, i);
             }
-            let lines = text_line_count(&opening_instructions);
+            let lines = text_line_count(vm.active_program());
             text_state
                 .read_lines
                 .entry(script_units.clone())
@@ -3167,7 +3291,10 @@ pub fn run_scene_probe_with_lazy_frames(
             // Legacy journals finished the transition before publishing T.
             // J8 keeps verified mode-0 controllers alive: native 471900/457860
             // dispatch text without draining their clocks (round112 oracle).
-            for _ in 0..1000 {
+            loop {
+                if !update(SceneUpdate::PollCancellation) {
+                    return false;
+                }
                 if async_scene_transition.is_some() && !update(SceneUpdate::EffectTick(16)) {
                     return false;
                 }
@@ -3192,23 +3319,21 @@ pub fn run_scene_probe_with_lazy_frames(
             );
         }
         if matches!(location.opcode, Some(0x14 | 0x17)) {
-            let active_script = location.origin.unwrap_or(&script_identity);
+            let active_script = location
+                .origin
+                .or_else(|| call_scripts.identity(vm.active_program()))
+                .expect("active text program has a source identity");
             let active_units: Vec<u16> = active_script.encode_utf16().collect();
             if !text_state.read_lines.contains_key(&active_units) {
-                let bytes = callback_scripts
-                    .body(active_script.as_bytes())
-                    .expect("callback text source");
-                let mut decoder = Decoder::new(bytes, Profile::AdvHd19910Candidate);
-                let mut instructions = BTreeMap::new();
-                while let Some(instruction) = decoder.next_instruction().unwrap() {
-                    instructions.insert(instruction.pc, instruction);
-                }
+                // Read bits retain the existing script-name identity. The initial
+                // bounds must come from the exact body dispatching this text.
                 text_state.read_lines.insert(
                     active_units.clone(),
-                    ReadLines::new(text_line_count(&instructions)),
+                    ReadLines::new(text_line_count(vm.active_program())),
                 );
             }
             let mut text_host = MessageHost {
+                program: vm.active_program(),
                 encoding: text_encoding_for(vm.active_program()),
                 retain_history_checkpoints,
                 script: active_script,
@@ -3369,6 +3494,8 @@ pub fn run_scene_probe_with_lazy_frames(
             continue;
         }
         if location.opcode == Some(0x40) {
+            let instruction = vm.active_instruction().unwrap().unwrap();
+            let mut replaced_mask = None;
             vm.step_layer_mask(
                 &mut scene,
                 |bytes| {
@@ -3377,7 +3504,7 @@ pub fn run_scene_probe_with_lazy_frames(
                     }
                     Ok(bytes.iter().map(|&byte| u16::from(byte)).collect())
                 },
-                |_, resource| {
+                |layer, resource| {
                     let name = String::from_utf16(resource).map_err(|e| e.to_string())?;
                     // The sample's original Lua sends LAYERMASK_* to Chip1.
                     if !name.to_ascii_lowercase().starts_with("layermask_") {
@@ -3387,6 +3514,7 @@ pub fn run_scene_probe_with_lazy_frames(
                         .map_err(|error| error.to_string())?;
                     let decoded = advhd_image::decode_png_rgba8(&data, Default::default())
                         .map_err(|error| error.to_string())?;
+                    replaced_mask = Some(layer.to_vec());
                     Ok(ImagePayload::Standard(Rc::new(decoded)))
                 },
                 StringLimits {
@@ -3395,6 +3523,11 @@ pub fn run_scene_probe_with_lazy_frames(
                 },
             )
             .unwrap_or_else(|error| panic!("layer mask at {location:?}: {error:?}"));
+            let script = location
+                .origin
+                .or_else(|| call_scripts.identity(vm.active_program()))
+                .expect("layer mask script identity");
+            host.record_layer_draws(&scene, script, instruction, replaced_mask.as_deref());
             executed.push(0x40);
             continue;
         }
@@ -3462,7 +3595,10 @@ pub fn run_scene_probe_with_lazy_frames(
                 );
                 assert!(!vm.consume_scene_shake_completion());
                 let mut completed = false;
-                for tick in 0..1000 {
+                for tick in 0u64.. {
+                    if !update(SceneUpdate::PollCancellation) {
+                        return false;
+                    }
                     if pacing_scene && !update(SceneUpdate::EffectTick(16)) {
                         return false;
                     }
@@ -3562,7 +3698,8 @@ pub fn run_scene_probe_with_lazy_frames(
             continue;
         }
         if location.opcode == Some(0x35) {
-            vm.step_movie_load(
+            let mut canceled = false;
+            let preparation = vm.step_movie_load(
                 &mut scene,
                 |name| Ok::<_, String>(name.iter().map(|&byte| u16::from(byte)).collect()),
                 |resource, _| {
@@ -3574,12 +3711,16 @@ pub fn run_scene_probe_with_lazy_frames(
                     if !update(SceneUpdate::MoviePrepare {
                         resource: &resource,
                     }) {
-                        return Err("movie preparation failed or canceled".into());
+                        canceled = true;
+                        return Err("movie preparation canceled".into());
                     }
                     Ok(ImagePayload::Movie { rgba: None })
                 },
-            )
-            .unwrap_or_else(|error| {
+            );
+            if canceled {
+                return false;
+            }
+            preparation.unwrap_or_else(|error| {
                 panic!(
                     "movie at {location:?} operands={:02x?}: {error:?}",
                     vm.active_instruction().unwrap().unwrap().operands
@@ -3715,13 +3856,17 @@ pub fn run_scene_probe_with_lazy_frames(
             );
             assert_eq!(vm.consume_pna_events(), 0);
             let mut selected = Vec::new();
-            let mut completed = false;
-            for _ in 0..1000 {
+            loop {
+                if !update(SceneUpdate::PollCancellation) {
+                    return false;
+                }
                 let count = vm.advance_pna_animations(&mut scene, 16);
                 let graphic = &scene.layer(&layer).unwrap().payload;
                 let track = graphic.pna.as_ref().unwrap().track(&animation).unwrap();
-                let frame = track.current_frame().unwrap();
-                if selected.last() != Some(&frame) {
+                if let Some(frame) = track
+                    .current_frame()
+                    .filter(|frame| selected.last() != Some(frame))
+                {
                     let ImagePayload::Pna { images, .. } = &graphic.payload else {
                         unreachable!("PNA playback requires frame records")
                     };
@@ -3748,15 +3893,11 @@ pub fn run_scene_probe_with_lazy_frames(
                     vm.step(|_| None).unwrap(),
                     ScriptStepOutcome::WaitingForPnaAnimation
                 );
-                if count != 0 {
-                    assert_eq!(count, 1);
-                    assert_eq!(vm.consume_pna_events(), 1);
-                    completed = true;
+                assert_eq!(vm.consume_pna_events(), count);
+                if !vm.pna_wait_blocks_dispatch() {
                     break;
                 }
-                assert_eq!(vm.consume_pna_events(), 0);
             }
-            assert!(completed, "PNA clock exceeded frame budget");
             if is_opening && !transferred && location.pc < 3301 {
                 assert_eq!(selected, [0, 1, 2, 3]);
             }
@@ -3943,6 +4084,9 @@ pub fn run_scene_probe_with_lazy_frames(
                 // A native whole-sequence repeat may be infinite. Host cancellation
                 // still exits through update; animation frames are not a script budget.
                 for tick in 0u64.. {
+                    if !update(SceneUpdate::PollCancellation) {
+                        return false;
+                    }
                     let input_script = vm
                         .location()
                         .origin
@@ -4226,7 +4370,10 @@ pub fn run_scene_probe_with_lazy_frames(
                         vm.step(|_| None).unwrap(),
                         ScriptStepOutcome::WaitingForTransition
                     );
-                    for _ in 0..1000 {
+                    loop {
+                        if !update(SceneUpdate::PollCancellation) {
+                            return false;
+                        }
                         if pacing_scene && !update(SceneUpdate::EffectTick(16)) {
                             return false;
                         }
@@ -4271,7 +4418,23 @@ pub fn run_scene_probe_with_lazy_frames(
             } else {
                 None
             };
-            if pacing_scene {
+            if pacing_scene
+                && captured_effect.is_some()
+                && matches!(
+                    result,
+                    ScriptStepOutcome::TransitionDispatched { started: false, .. }
+                )
+                && !update(SceneUpdate::UnstartedCapturedTransition { pc: location.pc })
+            {
+                return false;
+            }
+            if pacing_scene
+                && (captured_effect.is_none()
+                    || matches!(
+                        result,
+                        ScriptStepOutcome::TransitionDispatched { started: true, .. }
+                    ))
+            {
                 let render = || {
                     let frame = render_scene(&scene, &noise_effects, &host, location.pc);
                     if zoom {
@@ -4326,16 +4489,14 @@ pub fn run_scene_probe_with_lazy_frames(
                 }
             }
 
-            if !is_opening
-                && matches!(
-                    result,
-                    ScriptStepOutcome::TransitionDispatched {
-                        started: false,
-                        batch_end: false,
-                        ..
-                    }
-                )
-            {
+            if matches!(
+                result,
+                ScriptStepOutcome::TransitionDispatched {
+                    started: false,
+                    batch_end: false,
+                    ..
+                }
+            ) {
                 // Original 65 dispatch with no capture advances without starting
                 // a controller or registering a wait (MAINMENU FD clears it).
                 assert!(!host.capture_present());
@@ -4424,7 +4585,10 @@ pub fn run_scene_probe_with_lazy_frames(
             );
             assert!(!vm.consume_transition_completion(&mut host, true));
             let mut completed = false;
-            for tick_index in 0..1000 {
+            for tick_index in 0u64.. {
+                if !update(SceneUpdate::PollCancellation) {
+                    return false;
+                }
                 if pacing_scene && !update(SceneUpdate::EffectTick(16)) {
                     return false;
                 }
@@ -4561,6 +4725,9 @@ pub fn run_scene_probe_with_lazy_frames(
             continue;
         }
         let callback_context = vm.callback_active_context();
+        let layer_draw_instruction =
+            matches!(location.opcode, Some(0x33 | 0x37 | 0x42 | 0x43 | 0x46))
+                .then(|| vm.active_instruction().unwrap().unwrap());
         let outcome = vm.step_with_graphics(
             &mut scene,
             &mut host,
@@ -4582,6 +4749,15 @@ pub fn run_scene_probe_with_lazy_frames(
                 }
             },
         );
+        if let (Some(instruction), Ok(ScriptStepOutcome::Control(StepOutcome::Advanced { .. }))) =
+            (layer_draw_instruction, &outcome)
+        {
+            let script = location
+                .origin
+                .or_else(|| call_scripts.identity(vm.active_program()))
+                .expect("drawing script identity");
+            host.record_layer_draws(&scene, script, instruction, None);
+        }
         match outcome {
             Ok(ScriptStepOutcome::NativeSnapshotResetRequested) => {
                 // Original MAINMENU FD clears state17 and its snapshot name. This

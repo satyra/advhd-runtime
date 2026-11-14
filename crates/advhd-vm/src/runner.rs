@@ -26,6 +26,7 @@ pub enum RunStop {
     WaitingForText(crate::TextWait),
     WaitingForAnimation,
     WaitingForPnaAnimation,
+    WaitingForSceneShake,
     WaitingForTimer,
     WaitingForTransition,
     WaitingForSceneCapture(crate::SceneCaptureRequest),
@@ -125,6 +126,12 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                     return RunOutcome {
                         steps,
                         stop: RunStop::WaitingForAnimation,
+                    };
+                }
+                Ok(ScriptStepOutcome::WaitingForSceneShake) => {
+                    return RunOutcome {
+                        steps,
+                        stop: RunStop::WaitingForSceneShake,
                     };
                 }
                 Ok(ScriptStepOutcome::WaitingForTimer) => {

@@ -53,7 +53,7 @@ final class OriginalTransitionTimerScenario {
                 long observed=SystemClock.uptimeMillis();
                 Thread.sleep(208);
                 String[] published={null};t.runOnMainSync(()->published[0]=journal(a));
-                String before=published[0];require(before.startsWith("J10;"),"New original opening did not select J10");
+                String before=published[0];require(before.startsWith("J11;"),"New original opening did not select J11");
                 int beforePictures=CheckpointJournalAssertions.trueFamilyCount(before,"ap");
                 t.runOnMainSync(()->{
                     require(atTimer(a),"Original timer ended before the intended gesture");
@@ -98,7 +98,7 @@ final class OriginalTransitionTimerScenario {
                 require(expected.getString("subtitle").equals(next.row.getString("subtitle"))&&expected.getString("speaker").equals(next.row.getString("speaker")),"Cold continuation T10181 content differs");
                 require(saves.getAll().equals(oldSaves),"Original cold continuation rewrote records");
             }
-            result.putString("stream","ORIGINAL_TRANSITION_TIMER "+stage+" original entry B10057 tagged timer gesture -> T10116, slot"+slot+" J10 exact cold checkpoint and T10181 continuation passed.\n");
+            result.putString("stream","ORIGINAL_TRANSITION_TIMER "+stage+" original entry B10057 tagged timer gesture -> T10116, slot"+slot+" exact cold checkpoint and T10181 continuation passed.\n");
             success=true;
         } catch(Throwable error) {
             result.putString("error",error.toString());result.putString("stream","FAILED: "+android.util.Log.getStackTraceString(error));
@@ -156,7 +156,7 @@ final class OriginalTransitionTimerScenario {
             return "CO_01".equals(get(a,"currentScript"))&&Integer.valueOf(pc).equals(get(a,"currentPc"))
                     &&ready(a)&&get(a,"restorePc")==null&&get(a,"textReveal")==null&&!Boolean.TRUE.equals(get(a,"animationWait"));
         },180000);
-        require(journal(a).startsWith("J10;"),"Original checkpoint did not use J10");
+        require(journal(a).startsWith("J10;")||journal(a).startsWith("J11;"),"Original checkpoint did not use J10 or J11");
     }
     private static Frozen saveFrozen(Instrumentation t,Activity a,SharedPreferences saves,int slot)throws Exception {
         Frozen[] saved={null};String key="slot_"+slot+"_journal";

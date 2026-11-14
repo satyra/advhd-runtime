@@ -198,15 +198,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         resolve: impl FnMut(&[u8]) -> Option<&'program crate::NativeProgram<'bytes>>,
     ) -> Result<ScriptStepOutcome, SessionError> {
         self.validate_callback_instruction()?;
-        if self.pending_text.is_some()
-            || self.pending_window.is_some()
-            || self.pending_capture.is_some()
-            || self.transition_wait_blocks_dispatch()
-            || self.timer_wait_blocks_dispatch()
-            || self.animation_wait_blocks_dispatch()
-            || self.pna_wait_blocks_dispatch()
-        {
-            return self.step(resolve);
+        if let Some(wait) = self.pending_dispatch_wait() {
+            return Ok(wait);
         }
         let pc = self.control.pc;
         let index = self

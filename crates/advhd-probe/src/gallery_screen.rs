@@ -199,30 +199,39 @@ impl GalleryScreen {
     }
 
     pub fn presentation(&mut self) -> Result<GalleryPresentation, String> {
+        self.tab_presentation(self.tab, self.page, self.playing)
+    }
+
+    pub(crate) fn tab_presentation(
+        &mut self,
+        tab: u8,
+        page: u8,
+        playing: Option<u8>,
+    ) -> Result<GalleryPresentation, String> {
         let mut frame = Frame::black(1280, 720);
         let base = vec![
             self.sprite("GalleryBase", 45)?,
             self.sprite("GalleryBase", 44)?,
         ];
-        let logo = vec![self.sprite("GalleryBase", i32::from(self.tab))?];
+        let logo = vec![self.sprite("GalleryBase", i32::from(tab))?];
         let mut content = Vec::new();
         let mut content_actions = Vec::new();
-        for index in [45, 44, i32::from(self.tab)] {
+        for index in [45, 44, i32::from(tab)] {
             self.draw_part(&mut frame, "GalleryBase", index)?;
         }
         let mut buttons = Vec::new();
         let mut enabled = Vec::new();
         for def in self.metadata.base_buttons.clone() {
-            buttons.push(self.button(&def, def.action == i32::from(self.tab))?);
+            buttons.push(self.button(&def, def.action == i32::from(tab))?);
             // The scene-replay tab is deliberately not connected in this task.
             if def.action != 2 {
                 enabled.push(def.action);
             }
         }
-        if self.tab == 1 {
+        if tab == 1 {
             for def in self.metadata.cg_page_buttons.clone() {
                 content_actions.push(def.action);
-                buttons.push(self.button(&def, def.action == 100 + i32::from(self.page))?);
+                buttons.push(self.button(&def, def.action == 100 + i32::from(page))?);
                 enabled.push(def.action);
             }
             for def in self.metadata.cg_slot_buttons.clone() {
@@ -232,7 +241,7 @@ impl GalleryScreen {
                     .metadata
                     .cg_groups
                     .iter()
-                    .find(|g| g.page == self.page && g.slot == slot)
+                    .find(|g| g.page == page && g.slot == slot)
                     .cloned();
                 let unlocked = group.as_ref().is_some_and(|g| self.flags.contains(&g.flag));
                 if group.is_some() {
@@ -256,25 +265,25 @@ impl GalleryScreen {
                     buttons.push(self.button(&def, false)?);
                 }
             }
-        } else if self.tab == 3 {
+        } else if tab == 3 {
             for def in self.metadata.bgm_buttons.clone() {
                 content_actions.push(def.action);
                 let index = (def.action - 300) as u8;
                 let unlocked = if def.action == 10 {
-                    self.playing.is_some()
+                    playing.is_some()
                 } else {
                     self.metadata
                         .bgm_tracks
                         .iter()
                         .any(|track| track.index == index && self.flags.contains(&track.flag))
                 };
-                buttons.push(self.button(&def, self.playing == Some(index) && def.action != 10)?);
+                buttons.push(self.button(&def, playing == Some(index) && def.action != 10)?);
                 if unlocked {
                     enabled.push(def.action);
                 }
             }
         } else {
-            return Err(format!("Unverified gallery tab {}", self.tab));
+            return Err(format!("Unverified gallery tab {tab}"));
         }
         Ok(GalleryPresentation {
             frame,
@@ -316,6 +325,22 @@ impl GalleryScreen {
     }
 
     pub fn action(&mut self, action: i32) -> Result<GalleryAction, String> {
+        let result = self.resolve_action(action)?;
+        (self.tab, self.page, self.playing) = self.state_after(&result);
+        Ok(result)
+    }
+
+    pub(crate) fn state_after(&self, action: &GalleryAction) -> (u8, u8, Option<u8>) {
+        match *action {
+            GalleryAction::Tab(tab) => (tab, self.page, self.playing),
+            GalleryAction::CgPage(page) => (self.tab, page, self.playing),
+            GalleryAction::PlayBgm(index) => (self.tab, self.page, Some(index)),
+            GalleryAction::StopBgm => (self.tab, self.page, None),
+            _ => (self.tab, self.page, self.playing),
+        }
+    }
+
+    pub(crate) fn resolve_action(&self, action: i32) -> Result<GalleryAction, String> {
         let available = self
             .metadata
             .base_buttons
@@ -341,15 +366,7 @@ impl GalleryScreen {
         if !available {
             return Err(format!("Gallery action {action} is locked or unavailable"));
         }
-        let result = gallery::gallery_action(&self.root, self.tab, self.page, action)?;
-        match result {
-            GalleryAction::Tab(tab) => self.tab = tab,
-            GalleryAction::CgPage(page) => self.page = page,
-            GalleryAction::PlayBgm(index) => self.playing = Some(index),
-            GalleryAction::StopBgm => self.playing = None,
-            _ => {}
-        }
-        Ok(result)
+        gallery::gallery_action(&self.root, self.tab, self.page, action)
     }
 }
 
