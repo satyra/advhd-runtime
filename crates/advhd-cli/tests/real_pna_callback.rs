@@ -113,6 +113,9 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_file(self.0.join("AdvHD.cmv")).unwrap();
         fs::remove_file(self.0.join("Rio.arc")).unwrap();
+        if self.0.join("Script.arc").is_file() {
+            fs::remove_file(self.0.join("Script.arc")).unwrap();
+        }
         fs::remove_dir(&self.0).unwrap();
     }
 }
@@ -146,12 +149,24 @@ enum FixtureKind {
     CrossOldShakeTimer,
     CrossOldTransition,
     CrossNewShake,
+    ScenePhaseShake,
+    ScenePhaseTransitionAsync,
     CrossNewTransition,
     CrossWindow,
     CrossWindowNoYield,
 }
 
 fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixture, usize) {
+    let scene_shake = timer == FixtureKind::ScenePhaseShake;
+    let scene_async = timer == FixtureKind::ScenePhaseTransitionAsync;
+    let scene_static = scene_shake || scene_async;
+    let timer = if scene_shake {
+        FixtureKind::CrossNewShake
+    } else if scene_async {
+        FixtureKind::CrossNewTransition
+    } else {
+        timer
+    };
     let cross = matches!(
         timer,
         FixtureKind::CrossOldShake
@@ -220,6 +235,16 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         .iter()
         .map(|b| b.rotate_right(2))
         .collect();
+    let scene_patch_end = if scene_async {
+        let mut decoder =
+            advhd_script::Decoder::new(&body, advhd_script::Profile::AdvHd19910Candidate);
+        std::iter::from_fn(|| decoder.next_instruction().unwrap())
+            .find(|i| i.pc >= 10269 + 80)
+            .unwrap()
+            .pc
+    } else {
+        0
+    };
     // This assertion belongs to the licensed unmodified sample, before any
     // fixture additions. Constructed programs may legitimately add 47/48.
     let mut original_decoder =
@@ -404,6 +429,25 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         assert!(playback.len() < 0x547 - 0x4e8);
         println!("round109 {timer:?} E6 pc={} child={} split={split} proof_flag=950 false_target={} end={} tail_capture={}",0x4e8,0x4e8+9,0x547,0x8ac,split+16);
     }
+    if scene_async {
+        playback = cross_transition(6.0);
+        playback[3..5].copy_from_slice(&36i16.to_le_bytes());
+        let mut position = b"\x46st03\0\x00\x00\x00".to_vec();
+        for value in [80.0f32, 0.0, 0.0, 0.0] {
+            position.extend(value.to_le_bytes());
+        }
+        playback.splice(2..2, position);
+        let mode = playback.len() - 2;
+        playback[mode] = 0;
+        playback.push(0x06);
+        playback.extend(0x8acu32.to_le_bytes());
+        let scene_pc = 10269;
+        body[scene_pc..scene_patch_end].fill(0);
+        body[scene_pc..scene_pc + playback.len()].copy_from_slice(&playback);
+        playback = vec![0x06];
+        playback.extend((scene_pc as u32).to_le_bytes());
+        println!("round112 independent async capture10269 position10271 effect10296 rootT2278 duration6s effect36 mode0 no_callback_registration");
+    }
     assert!(playback.len() <= 0x548 - 0x4e8);
     body[0x4e8..0x548].fill(0);
     body[0x4e8..0x4e8 + playback.len()].copy_from_slice(&playback);
@@ -576,7 +620,7 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         .iter()
         .map(|e| (e.name().to_owned(), e.raw_payload().to_vec()))
         .collect();
-    if before_pna || before_animation {
+    if before_pna || before_animation || scene_static {
         let entry = entries
             .iter_mut()
             .find(|(name, _)| name.eq_ignore_ascii_case("ANA039A.ws2"))
@@ -615,7 +659,7 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
         );
         assert_eq!(&original[0xb1..], &[5, 0xff]);
         let mut patched = original[..0xb1].to_vec();
-        if before_animation {
+        if before_animation || scene_static {
             // Select a real, retained ANA039A frame without a PNA wait.
             // A loaded PNA has no visible frame until a track is played.
             extra = b"\x34st03\0ANA039A.PNA\0\x01\x01".to_vec();
@@ -663,16 +707,18 @@ fn fixture_variant(autoremove: bool, timer: FixtureKind) -> (OpeningFiles, Fixtu
                 }
             );
             extra.extend(select);
-            extra.extend(position_animation(
-                b"st03",
-                b"OLD",
-                40.0,
-                if timer == FixtureKind::AnimationBeforeTextEarly {
-                    8.0
-                } else {
-                    3.0
-                },
-            ));
+            if !scene_static {
+                extra.extend(position_animation(
+                    b"st03",
+                    b"OLD",
+                    40.0,
+                    if timer == FixtureKind::AnimationBeforeTextEarly {
+                        8.0
+                    } else {
+                        3.0
+                    },
+                ));
+            }
         }
         if timer == FixtureKind::PnaInputBeforeText {
             // The old full-canvas opaque PNA must expose the new PNA to visual QA.
@@ -2229,6 +2275,7 @@ fn parallel_phase_fixture_preserves_animation_and_old_timer_timeline() {
                     id,
                     can_checkpoint,
                     render,
+                    ..
                 } => {
                     assert_eq!(pages.get(), 1, "old root phase must stop before T2323");
                     assert_eq!(Some(id), root_id.get());
@@ -2282,4 +2329,353 @@ fn parallel_phase_fixture_preserves_animation_and_old_timer_timeline() {
         "PNA phases must change actual rendered pixels"
     );
     println!("round111 phase PNA samples differ across512/1200ms; nested completion threshold313 is inferred from operands and16ms ticks, no direct timer completion event is exposed; tail500 and user input625 are observed");
+}
+
+#[test]
+#[ignore = "licensed active shake, transition and text-free scene phase fixtures"]
+fn scene_phase_fixtures_preserve_active_effects_and_text_free_waits() {
+    for (kind, prefix) in [
+        (FixtureKind::ScenePhaseShake, "round112-scene-shake"),
+        (FixtureKind::PnaInputBeforeText, "round112-scene-pure"),
+    ] {
+        let (files, fixture, callback_pc) = fixture_variant(false, kind);
+        if let Some(output) = std::env::var_os("ADVHD_CALLBACK_FIXTURE_DIR") {
+            let output = PathBuf::from(output);
+            fs::copy(
+                fixture.0.join("AdvHD.cmv"),
+                output.join(format!("{prefix}-opening.arc")),
+            )
+            .unwrap();
+            fs::copy(
+                fixture.0.join("Rio.arc"),
+                output.join(format!("{prefix}-calls.arc")),
+            )
+            .unwrap();
+        }
+        let pure = kind == FixtureKind::PnaInputBeforeText;
+        let ticks = Cell::new(0u32);
+        let pages = Cell::new(0usize);
+        let root_id = Cell::new(None);
+        let animation_id = Cell::new(None);
+        let samples = RefCell::new(Vec::<(u32, Frame)>::new());
+        let phase_count = Cell::new(0u32);
+        println!("round112 {prefix} callback_text_pc={callback_pc}");
+        assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+            &files,
+            ProbeScope {
+                delegate_audio_playback: true,
+                retain_history_checkpoints: false,
+                phase_checkpoint_enabled: true,
+                scene_phase_checkpoint_enabled: true,
+                ..ProbeScope::through_composited_transitions()
+            },
+            |text, wait, can_continue, _| {
+                let script = String::from_utf16(&text.script).unwrap();
+                println!(
+                    "round112 {prefix} tick{} T {script}:{}",
+                    ticks.get(),
+                    wait.next_pc
+                );
+                let page = pages.get();
+                pages.set(page + 1);
+                if !pure && page == 0 {
+                    assert_eq!((script.as_str(), wait.next_pc), ("CO_01", 2278));
+                    root_id.set(Some(wait.id));
+                } else if page == usize::from(!pure) {
+                    assert_eq!(
+                        (script.as_str(), wait.next_pc),
+                        ("CALLBACK_TEST", callback_pc)
+                    );
+                    assert_eq!(ticks.get(), 875);
+                    assert_eq!(samples.borrow().len(), 2);
+                } else {
+                    assert_eq!(
+                        (script.as_str(), wait.next_pc),
+                        ("CO_01", if pure { 2278 } else { 2323 })
+                    );
+                    return false;
+                }
+                can_continue
+            },
+            |_| {},
+            |event| {
+                match event {
+                    SceneUpdate::Tick(_) | SceneUpdate::EffectTick(_) => {
+                        ticks.set(ticks.get() + 1);
+                        assert!(ticks.get() < 1500);
+                    }
+                    SceneUpdate::PollParallelText { advance, .. } => *advance = ticks.get() >= 350,
+                    SceneUpdate::PollAnimationWait { advance, .. } => *advance = false,
+                    SceneUpdate::AnimationWait { script, pc, id, .. }
+                        if pure && script == "CALLBACK_TEST" =>
+                    {
+                        assert_eq!(pc, 29);
+                        assert_eq!(ticks.get(), 125);
+                        animation_id.set(Some(id));
+                        assert_eq!(pages.get(), 0);
+                        println!(
+                            "round112 {prefix} B {script}:{pc} id{id} tick{}",
+                            ticks.get()
+                        );
+                    }
+                    SceneUpdate::AnimationWait { script, pc, id, .. } => {
+                        println!(
+                            "round112 {prefix} B {script}:{pc} id{id} tick{} root_pages{}",
+                            ticks.get(),
+                            pages.get()
+                        );
+                    }
+                    SceneUpdate::ParallelPhase {
+                        id,
+                        can_checkpoint,
+                        transition,
+                        render,
+                    } if !pure && pages.get() == 1 && (125..350).contains(&ticks.get()) => {
+                        assert_eq!(Some(id), root_id.get());
+                        assert!(can_checkpoint);
+                        phase_count.set(phase_count.get() + 1);
+                        if [200, 250].contains(&ticks.get())
+                            && samples.borrow().iter().all(|(t, _)| *t != ticks.get())
+                        {
+                            let target = render();
+                            assert_eq!(
+                                target.argb,
+                                render().argb,
+                                "checkpoint rendering must retain shake RNG position"
+                            );
+                            assert!(transition.is_none());
+                            let frame = target;
+                            samples.borrow_mut().push((ticks.get(), frame));
+                        }
+                    }
+                    SceneUpdate::AnimationPhase {
+                        id,
+                        can_checkpoint,
+                        transition,
+                        render,
+                    } if pure && Some(id) == animation_id.get() => {
+                        assert_eq!(Some(id), animation_id.get());
+                        assert!(can_checkpoint);
+                        assert!(transition.is_none());
+                        assert_eq!(pages.get(), 0);
+                        phase_count.set(phase_count.get() + 1);
+                        if [200, 650].contains(&ticks.get())
+                            && samples.borrow().iter().all(|(t, _)| *t != ticks.get())
+                        {
+                            let frame = render();
+                            assert!(frame.argb == render().argb);
+                            samples.borrow_mut().push((ticks.get(), frame));
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
+        ));
+        assert_eq!(pages.get(), if pure { 2 } else { 3 });
+        assert!(phase_count.get() > 2);
+        let samples = samples.borrow();
+        assert_eq!(samples.len(), 2);
+        for (tick, frame) in samples.iter() {
+            assert_eq!((frame.width, frame.height), (1280, 720));
+            assert!(frame.argb.iter().any(|pixel| *pixel != -16777216));
+            let hash = frame
+                .argb
+                .iter()
+                .flat_map(|p| p.to_le_bytes())
+                .fold(0xcbf29ce484222325u64, |h, b| {
+                    (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                });
+            println!("round112 {prefix} tick{tick} visible1280x720 fnv1a64={hash:016x}");
+        }
+        assert!(samples[0].1.argb != samples[1].1.argb);
+        println!("round112 {prefix} phase_observations={} two visible phase samples differ; callback T tick875; no PNA input consumed", phase_count.get());
+    }
+}
+
+#[test]
+#[ignore = "licensed independent mode0 asynchronous transition and root text phase"]
+fn scene_phase_independent_async_transition_advances_without_other_waits() {
+    let (files, fixture, _) = fixture_variant(false, FixtureKind::ScenePhaseTransitionAsync);
+    let window_enabled = std::env::var_os("ADVHD_SCENE_WINDOW_EFFECTS").is_some();
+    if window_enabled {
+        let original = OpeningFiles::from_env();
+        fs::copy(
+            original.calls.parent().unwrap().join("Script.arc"),
+            fixture.0.join("Script.arc"),
+        )
+        .unwrap();
+    }
+    if let Some(output) = std::env::var_os("ADVHD_CALLBACK_FIXTURE_DIR") {
+        let output = PathBuf::from(output);
+        fs::copy(
+            fixture.0.join("AdvHD.cmv"),
+            output.join("round112-scene-transition-opening.arc"),
+        )
+        .unwrap();
+        fs::copy(
+            fixture.0.join("Rio.arc"),
+            output.join("round112-scene-transition-calls.arc"),
+        )
+        .unwrap();
+    }
+    let ticks = Cell::new(0u32);
+    let pages = Cell::new(0usize);
+    let root = Cell::new(None);
+    let root_tick = Cell::new(0u32);
+    let capture = RefCell::new(None::<Frame>);
+    let samples = RefCell::new(Vec::<(u32, f32, Frame)>::new());
+    assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+        &files,
+        ProbeScope {
+            delegate_audio_playback: true,
+            retain_history_checkpoints: false,
+            phase_checkpoint_enabled: true,
+            scene_phase_checkpoint_enabled: true,
+            window_effects_enabled: window_enabled,
+            ..ProbeScope::through_composited_transitions()
+        },
+        |text, wait, can_continue, render| {
+            let script = String::from_utf16(&text.script).unwrap();
+            println!(
+                "round112 independent async tick{} T {script}:{}",
+                ticks.get(),
+                wait.next_pc
+            );
+            assert_eq!(script, "CO_01");
+            let page = pages.get();
+            pages.set(page + 1);
+            assert_eq!(wait.next_pc, [2278, 2323][page]);
+            if page == 0 {
+                if !window_enabled {
+                    assert_eq!(ticks.get(), 0);
+                }
+                root_tick.set(ticks.get());
+                let frame = render();
+                println!(
+                    "round112 async initial window={window_enabled} nonblack_pixels={}",
+                    frame.argb.iter().filter(|p| **p != -16777216).count()
+                );
+
+                root.set(Some(wait.id));
+                can_continue
+            } else {
+                assert!(ticks.get() >= 400);
+                false
+            }
+        },
+        |_| {},
+        |event| {
+            match event {
+                SceneUpdate::Tick(_) | SceneUpdate::EffectTick(_) => {
+                    ticks.set(ticks.get() + 1);
+                    assert!(ticks.get() < 600);
+                }
+                SceneUpdate::Capture { render } => {
+                    let frame = render();
+                    let count = frame.argb.iter().filter(|p| **p != -16777216).count();
+                    println!("round112 capture raw nonblack_pixels={count}");
+                    assert_eq!(count, 0, "STILL has not received its first tick at capture");
+                    *capture.borrow_mut() = Some(frame);
+                }
+                SceneUpdate::PollParallelText { advance, .. } => {
+                    *advance = ticks.get() >= root_tick.get() + 400
+                }
+                SceneUpdate::ParallelPhase {
+                    id,
+                    can_checkpoint,
+                    transition,
+                    render,
+                } if [200, 250].contains(&(ticks.get() - root_tick.get()))
+                    && samples
+                        .borrow()
+                        .iter()
+                        .all(|(tick, _, _)| *tick != ticks.get()) =>
+                {
+                    assert_eq!(Some(id), root.get());
+                    assert!(can_checkpoint);
+                    let Some(advhd_probe::ScenePhaseTransition::Captured { progress }) = transition
+                    else {
+                        panic!("mode0 async transition metadata required");
+                    };
+                    assert!((0.0..1.0).contains(&progress));
+                    let target = render();
+                    assert!(target.argb == render().argb);
+                    let source = capture.borrow();
+                    let source = source.as_ref().unwrap();
+                    assert!(source.argb != target.argb);
+                    let bbox = |frame: &Frame| {
+                        let points: Vec<_> = frame
+                            .argb
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| **p != -16777216)
+                            .map(|(i, _)| (i % frame.width as usize, i / frame.width as usize))
+                            .collect();
+                        (!points.is_empty()).then(|| {
+                            (
+                                points.iter().map(|p| p.0).min().unwrap(),
+                                points.iter().map(|p| p.1).min().unwrap(),
+                                points.iter().map(|p| p.0).max().unwrap(),
+                                points.iter().map(|p| p.1).max().unwrap(),
+                                points.len(),
+                            )
+                        })
+                    };
+                    println!(
+                        "round112 phase source_bbox={:?} target_bbox={:?}",
+                        bbox(source),
+                        bbox(&target)
+                    );
+                    // Exact progress bits recorded in the failed device sample.
+                    let black_sample_end = f32::from_bits(0x3f03126f);
+                    for observed in [
+                        0.0,
+                        0.4,
+                        0.43733335,
+                        black_sample_end,
+                        0.53333336,
+                        0.6666667,
+                    ] {
+                        let observed_frame = source.compose_transition(
+                            &target,
+                            advhd_probe::CapturedTransition::VerticalCrop,
+                            observed,
+                        );
+                        let hash = observed_frame
+                            .argb
+                            .iter()
+                            .flat_map(|p| p.to_le_bytes())
+                            .fold(0xcbf29ce484222325u64, |h, b| {
+                                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                            });
+                        println!("round112 recomposed progress={observed:.8} nonblack_bbox={:?} fnv1a64={hash:016x}", bbox(&observed_frame));
+                        assert_eq!(
+                            bbox(&observed_frame).is_none(),
+                            observed <= black_sample_end
+                        );
+                    }
+                    let frame = source.compose_transition(
+                        &target,
+                        advhd_probe::CapturedTransition::VerticalCrop,
+                        progress,
+                    );
+
+                    assert!(frame.argb.iter().any(|p| *p != -16777216));
+                    println!(
+                        "round112 independent async tick{} progress{progress} visible1280x720",
+                        ticks.get()
+                    );
+                    samples.borrow_mut().push((ticks.get(), progress, frame));
+                }
+                _ => {}
+            }
+            true
+        }
+    ));
+    assert_eq!(pages.get(), 2);
+    let samples = samples.borrow();
+    assert_eq!(samples.len(), 2);
+    assert!(samples[0].1 < samples[1].1);
+    assert!(samples[0].2.argb != samples[1].2.argb);
 }

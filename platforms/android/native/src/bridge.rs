@@ -11,7 +11,7 @@ use std::{
     cell::{Cell, RefCell},
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
         Mutex, OnceLock,
     },
@@ -20,7 +20,7 @@ use std::{
 
 enum Input {
     Advance(u64),
-    SavePhase { id: u64, slot: i32 },
+    SavePhase { id: u64, slot: i32, epoch: u64 },
     AnimationAdvance(u64),
     Choice(usize, u16),
     Foreground(bool),
@@ -32,6 +32,7 @@ struct Session {
     events: Receiver<(String, Option<advhd_probe::Frame>)>,
     frame: Option<advhd_probe::Frame>,
 }
+static NEXT_PHASE_EPOCH: AtomicU64 = AtomicU64::new(1);
 static EFFECT_SPEED: AtomicU8 = AtomicU8::new(0);
 static CLICK_VOICE: AtomicBool = AtomicBool::new(false);
 static SESSION: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
@@ -57,7 +58,7 @@ fn start(
         return Err("Negative checkpoint PC or marker ordinal".into());
     }
     let replay_choices = parse_replay_choices(&choices)?;
-    let journal = Journal::new(&journal)?;
+    let journal = Journal::new_session(&journal, restore_to > 0)?;
     entry.validate()?;
     let entry_token = entry.encode();
     let after = entry != advhd_probe::StoryEntry::Opening;
@@ -97,6 +98,7 @@ fn start(
             window_effects_enabled: journal.window_effects_enabled(),
             parallel_callbacks_enabled: journal.window_effects_enabled(),
             phase_checkpoint_enabled: journal.phase_checkpoint_enabled(),
+            scene_phase_checkpoint_enabled: journal.scene_phase_checkpoint_enabled(),
             transferred_text_limit: has_movie.then_some(8344),
             extended_stop: if has_movie { 0x35b36 } else { 0x359d1 },
             ..advhd_probe::ProbeScope::through_composited_transitions()
@@ -121,8 +123,12 @@ fn start(
         let parallel_checkpoint_id = Cell::new(None);
         let phase_checkpoint_id = Cell::new(None);
         let phase_root = RefCell::new(None::<(String, usize, u64)>);
+        let animation_phase_root = RefCell::new(None::<(String, usize, u64)>);
+        let last_animation = RefCell::new(None::<String>);
+        let text_phase_frame = RefCell::new(None::<advhd_probe::Frame>);
         let phase_ordinal = Cell::new(0u64);
-        let phase_requests = RefCell::new(Vec::<(u64, i32)>::new());
+        let phase_epoch = Cell::new(0u64);
+        let phase_requests = RefCell::new(Vec::<(u64, i32, u64)>::new());
         let idle_text_id = Cell::new(None);
         let pacing = FramePacing::default();
         let send_motion = |pc, frame, started: Instant, logical_ms: Option<u64>| {
@@ -177,8 +183,17 @@ fn start(
             }
         };
         let mut captured = None;
-        let mut masked_transition = None;
-        let mut captured_transition = None;
+        let mut masked_transition: Option<(
+            advhd_probe::MaskedTransition,
+            advhd_probe::Frame,
+            advhd_probe::Frame,
+            Vec<u8>,
+        )> = None;
+        let mut captured_transition: Option<(
+            advhd_probe::CapturedTransition,
+            advhd_probe::Frame,
+            advhd_probe::Frame,
+        )> = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if after {
                 journal
@@ -195,8 +210,11 @@ fn start(
                 scope,
                 &entry,
                 |text, wait, can_continue, render| {
-                    for (_, slot) in phase_requests.borrow_mut().drain(..) {
-                        let _ = events.send((format!("PX\t{slot}"), None));
+                    phase_epoch.set(NEXT_PHASE_EPOCH.fetch_add(1, Ordering::Relaxed));
+                    let phase_frame = text_phase_frame.borrow_mut().take();
+                    *animation_phase_root.borrow_mut() = None;
+                    for (_, slot, epoch) in phase_requests.borrow_mut().drain(..) {
+                        let _ = events.send((format!("PX\t{slot}\t{epoch}"), None));
                     }
                     let script =
                         String::from_utf16(&text.script).expect("validated script identity");
@@ -267,7 +285,10 @@ fn start(
                     }
                     *last_text.borrow_mut() = Some(text_event.clone());
                     if events
-                        .send((text_event, (!replaying.get()).then(render)))
+                        .send((
+                            text_event,
+                            (!replaying.get()).then(|| phase_frame.unwrap_or_else(render)),
+                        ))
                         .is_err()
                     {
                         return false;
@@ -281,10 +302,10 @@ fn start(
                             && journal.borrow().available()
                         {
                             let _ = events.send((
-                                format!(
-                                    "PS\t{}\t{}",
+                                phase_capability_event(
                                     wait.id,
-                                    journal.borrow().phase_checkpoint_enabled()
+                                    journal.borrow().phase_checkpoint_enabled(),
+                                    phase_epoch.get(),
                                 ),
                                 None,
                             ));
@@ -325,8 +346,8 @@ fn start(
                                 | Input::Choice(..)
                                 | Input::Movie(_),
                             ) => continue,
-                            Ok(Input::SavePhase { slot, .. }) => {
-                                let _ = events.send((format!("PX\t{slot}"), None));
+                            Ok(Input::SavePhase { slot, epoch, .. }) => {
+                                let _ = events.send((format!("PX\t{slot}\t{epoch}"), None));
                             }
                             Ok(Input::Foreground(value)) => foreground.set(value),
                             Ok(Input::Cancel) | Err(_) => return false,
@@ -373,23 +394,73 @@ fn start(
                                 .join("\t")
                         ));
                     }
-                    if let advhd_probe::SceneUpdate::ParallelPhase {
-                        id,
-                        can_checkpoint,
-                        render,
-                    } = &update
+                    if let advhd_probe::SceneUpdate::TextPhaseTransition { transition, render } =
+                        &update
                     {
+                        *text_phase_frame.borrow_mut() = match transition {
+                            None => None,
+                            Some(advhd_probe::ScenePhaseTransition::Captured { progress }) => {
+                                let (effect, previous, _) = captured_transition
+                                    .as_ref()
+                                    .expect("text phase requires captured transition");
+                                Some(previous.compose_transition(&render(), *effect, *progress))
+                            }
+                            Some(advhd_probe::ScenePhaseTransition::Masked { progress }) => {
+                                let (effect, previous, _, mask) = masked_transition
+                                    .as_ref()
+                                    .expect("text phase requires masked transition");
+                                Some(previous.compose_masked_transition(
+                                    &render(),
+                                    mask,
+                                    *effect,
+                                    *progress,
+                                ))
+                            }
+                        };
+                        return true;
+                    }
+                    if let advhd_probe::SceneUpdate::PhaseCheckpointEnd { id } = &update {
+                        return end_text_phase_checkpoint(
+                            *id,
+                            &phase_root,
+                            &phase_checkpoint_id,
+                            &parallel_checkpoint_id,
+                            &phase_requests,
+                            &events,
+                        );
+                    }
+                    let phase = match &update {
+                        advhd_probe::SceneUpdate::ParallelPhase {
+                            id,
+                            can_checkpoint,
+                            transition,
+                            render,
+                        } => Some((*id, *can_checkpoint, *transition, *render, false)),
+                        advhd_probe::SceneUpdate::AnimationPhase {
+                            id,
+                            can_checkpoint,
+                            transition,
+                            render,
+                        } => Some((*id, *can_checkpoint, *transition, *render, true)),
+                        _ => None,
+                    };
+                    if let Some((id, can_checkpoint, transition, render, animation)) = phase {
+                        let epoch = phase_epoch.get();
                         let ordinal = phase_ordinal.get() + 1;
                         phase_ordinal.set(ordinal);
-                        let root = phase_root.borrow();
+                        let root = if animation {
+                            animation_phase_root.borrow()
+                        } else {
+                            phase_root.borrow()
+                        };
                         let (script, pc, root_id) =
-                            root.as_ref().expect("phase requires published root T");
-                        assert_eq!(id, root_id);
+                            root.as_ref().expect("phase requires a published root wait");
+                        assert_eq!(id, *root_id);
                         if !journal_restore.get() && !replaying.get() {
                             loop {
                                 match input.try_recv() {
-                                    Ok(Input::SavePhase { id, slot }) => {
-                                        phase_requests.borrow_mut().push((id, slot))
+                                    Ok(Input::SavePhase { id, slot, epoch }) => {
+                                        phase_requests.borrow_mut().push((id, slot, epoch))
                                     }
                                     Ok(Input::Advance(id)) => deferred_advance.set(Some(id)),
                                     Ok(Input::AnimationAdvance(id)) => {
@@ -410,39 +481,52 @@ fn start(
                             }
                         }
                         let mut slots = Vec::new();
-                        for (request_id, slot) in phase_requests.borrow_mut().drain(..) {
-                            if request_id == *id
-                                && *can_checkpoint
-                                && parallel_checkpoint_id.get() == Some(*id)
+                        for (request_id, slot, request_epoch) in
+                            phase_requests.borrow_mut().drain(..)
+                        {
+                            if request_id == id
+                                && request_epoch == epoch
+                                && can_checkpoint
+                                && phase_checkpoint_id.get() == Some(id)
                                 && journal.borrow().available()
                             {
                                 slots.push(slot);
                             } else {
                                 if !can_checkpoint {
                                     native_progress(&format!(
-                                        "phase save rejected script={script} pc={pc} wait_id={id} ordinal={ordinal} reason=active scene shake or asynchronous scene transition"
+                                        "phase save rejected script={script} pc={pc} wait_id={id} ordinal={ordinal} reason=unsupported scene-shake/transition combination for this journal version"
                                     ));
                                 }
-                                let _ = events.send((format!("PX\t{slot}"), None));
+                                let _ = events.send((format!("PX\t{slot}\t{request_epoch}"), None));
                             }
                         }
-                        let save = journal.borrow_mut().exchange_phase_save(
-                            script,
-                            *pc,
-                            *id,
-                            ordinal,
-                            !slots.is_empty(),
-                        );
+                        let save = if animation {
+                            journal.borrow_mut().exchange_animation_phase_save(
+                                script,
+                                *pc,
+                                id,
+                                ordinal,
+                                !slots.is_empty(),
+                            )
+                        } else {
+                            journal.borrow_mut().exchange_phase_save(
+                                script,
+                                *pc,
+                                id,
+                                ordinal,
+                                !slots.is_empty(),
+                            )
+                        };
                         if !save {
                             return true;
                         }
                         assert!(
-                            *can_checkpoint,
+                            can_checkpoint,
                             "checkpoint phase presentation is unsupported"
                         );
                         let Some(snapshot) = journal.borrow().snapshot() else {
                             for slot in slots {
-                                let _ = events.send((format!("PX\t{slot}"), None));
+                                let _ = events.send((format!("PX\t{slot}\t{epoch}"), None));
                             }
                             let _ =
                                 events.send((journal.borrow().unavailable_snapshot_event(), None));
@@ -458,10 +542,37 @@ fn start(
                                 let _ = events.send((command.clone(), None));
                             }
                         }
-                        let frame = render();
+                        let target_frame = render();
+                        let frame = match transition {
+                            None => target_frame,
+                            Some(advhd_probe::ScenePhaseTransition::Captured { progress }) => {
+                                let (effect, previous, _) = captured_transition
+                                    .as_ref()
+                                    .expect("phase requires captured transition");
+                                previous.compose_transition(&target_frame, *effect, progress)
+                            }
+                            Some(advhd_probe::ScenePhaseTransition::Masked { progress }) => {
+                                let (effect, previous, _, mask) = masked_transition
+                                    .as_ref()
+                                    .expect("phase requires masked transition");
+                                previous.compose_masked_transition(
+                                    &target_frame,
+                                    mask,
+                                    *effect,
+                                    progress,
+                                )
+                            }
+                        };
                         if target {
                             let _ = events.send((
-                                last_text.borrow().clone().expect("phase requires cached T"),
+                                if animation {
+                                    last_animation
+                                        .borrow()
+                                        .clone()
+                                        .expect("phase requires cached Z")
+                                } else {
+                                    last_text.borrow().clone().expect("phase requires cached T")
+                                },
                                 Some(frame.clone()),
                             ));
                             slots.push(-1);
@@ -469,7 +580,7 @@ fn start(
                         for slot in slots {
                             if events
                                 .send((
-                                    format!("PF\t{id}\t{slot}\t{snapshot}"),
+                                    format!("PF\t{id}\t{slot}\t{epoch}\t{snapshot}"),
                                     Some(frame.clone()),
                                 ))
                                 .is_err()
@@ -497,8 +608,8 @@ fn start(
                         parallel_checkpoint_id.set(None);
                         phase_checkpoint_id.set(None);
                         *phase_root.borrow_mut() = None;
-                        for (_, slot) in phase_requests.borrow_mut().drain(..) {
-                            let _ = events.send((format!("PX\t{slot}"), None));
+                        for (_, slot, epoch) in phase_requests.borrow_mut().drain(..) {
+                            let _ = events.send((format!("PX\t{slot}\t{epoch}"), None));
                         }
                         // This deterministic text effect has no journal identity.
                         return events.send(("VC".into(), None)).is_ok();
@@ -575,7 +686,10 @@ fn start(
                         return true;
                     }
                     match update {
-                        advhd_probe::SceneUpdate::ParallelPhase { .. } => {
+                        advhd_probe::SceneUpdate::ParallelPhase { .. }
+                        | advhd_probe::SceneUpdate::AnimationPhase { .. }
+                        | advhd_probe::SceneUpdate::PhaseCheckpointEnd { .. }
+                        | advhd_probe::SceneUpdate::TextPhaseTransition { .. } => {
                             unreachable!("phase handled before journal event")
                         }
                         advhd_probe::SceneUpdate::WindowOpacity { .. } => events
@@ -727,6 +841,10 @@ fn start(
                             // A later page's scene can depend on this page's idle
                             // ticks without any animation-interrupting input.
                             journal.borrow_mut().mark_timed_text();
+                            if root_checkpoint && journal.borrow().scene_phase_checkpoint_enabled()
+                            {
+                                ensure_fingerprint();
+                            }
                             idle_text_id.set(Some(id));
                             parallel_text_id.set(parallel.then_some(id));
                             parallel_checkpoint_id.set(root_checkpoint.then_some(id));
@@ -748,6 +866,17 @@ fn start(
                                     .borrow_mut()
                                     .observe_animation_boundary(script, pc, id);
                             }
+                            if journal.borrow().scene_phase_checkpoint_enabled() {
+                                phase_epoch.set(NEXT_PHASE_EPOCH.fetch_add(1, Ordering::Relaxed));
+                                *phase_root.borrow_mut() = None;
+                                *animation_phase_root.borrow_mut() =
+                                    Some((script.to_owned(), pc, id));
+                                phase_checkpoint_id.set(Some(id));
+                                phase_ordinal.set(0);
+                            }
+                            let animation_event =
+                                format!("Z\t{id}\t{pc}\t{script}\t{}", !legacy_animation);
+                            *last_animation.borrow_mut() = Some(animation_event.clone());
                             let target = journal.borrow().at_target();
                             if target {
                                 events.quiet.set(false);
@@ -755,16 +884,19 @@ fn start(
                                     let _ = events.send((command.clone(), None));
                                 }
                             }
-                            let sent = events
-                                .send((
-                                    format!("Z\t{id}\t{pc}\t{script}\t{}", !legacy_animation),
-                                    Some(render()),
-                                ))
-                                .is_ok();
+                            let sent = events.send((animation_event, Some(render()))).is_ok();
                             if legacy_animation {
                                 let _ = events.send(("S\t-\tfalse\t".into(), None));
                             } else if (!journal_restore.get() && !replaying.get()) || target {
                                 send_snapshot(&events, &journal.borrow(), "B");
+                                if journal.borrow().scene_phase_checkpoint_enabled()
+                                    && journal.borrow().available()
+                                {
+                                    let _ = events.send((
+                                        phase_capability_event(id, true, phase_epoch.get()),
+                                        None,
+                                    ));
+                                }
                             }
                             if target {
                                 journal.borrow_mut().finish_restore();
@@ -775,6 +907,17 @@ fn start(
                             sent
                         }
                         advhd_probe::SceneUpdate::AnimationWaitEnd { id } => {
+                            if animation_phase_root
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|root| root.2 == id)
+                            {
+                                *animation_phase_root.borrow_mut() = None;
+                                phase_checkpoint_id.set(None);
+                                for (_, slot, epoch) in phase_requests.borrow_mut().drain(..) {
+                                    let _ = events.send((format!("PX\t{slot}\t{epoch}"), None));
+                                }
+                            }
                             deferred_animation_advance.set(None);
                             let sent = events.send((format!("Z-\t{id}"), None)).is_ok();
                             let _ =
@@ -792,11 +935,14 @@ fn start(
                                         Ok(Input::AnimationAdvance(value)) => {
                                             deferred_animation_advance.set(Some(value))
                                         }
-                                        Ok(Input::SavePhase { id, slot }) => {
-                                            if phase_checkpoint_id.get() == Some(id) {
-                                                phase_requests.borrow_mut().push((id, slot));
+                                        Ok(Input::SavePhase { id, slot, epoch }) => {
+                                            if phase_checkpoint_id.get() == Some(id)
+                                                && phase_epoch.get() == epoch
+                                            {
+                                                phase_requests.borrow_mut().push((id, slot, epoch));
                                             } else {
-                                                let _ = events.send((format!("PX\t{slot}"), None));
+                                                let _ = events
+                                                    .send((format!("PX\t{slot}\t{epoch}"), None));
                                             }
                                         }
                                         Ok(Input::Foreground(value)) => {
@@ -915,11 +1061,14 @@ fn start(
                             loop {
                                 match input.try_recv() {
                                     Ok(Input::Advance(value)) => deferred_advance.set(Some(value)),
-                                    Ok(Input::SavePhase { id, slot }) => {
-                                        if phase_checkpoint_id.get() == Some(id) {
-                                            phase_requests.borrow_mut().push((id, slot));
+                                    Ok(Input::SavePhase { id, slot, epoch }) => {
+                                        if phase_checkpoint_id.get() == Some(id)
+                                            && phase_epoch.get() == epoch
+                                        {
+                                            phase_requests.borrow_mut().push((id, slot, epoch));
                                         } else {
-                                            let _ = events.send((format!("PX\t{slot}"), None));
+                                            let _ =
+                                                events.send((format!("PX\t{slot}\t{epoch}"), None));
                                         }
                                     }
                                     Ok(Input::Foreground(value)) => {
@@ -1094,8 +1243,8 @@ fn start(
                                         );
                                         return true;
                                     }
-                                    Ok(Input::SavePhase { slot, .. }) => {
-                                        let _ = events.send((format!("PX\t{slot}"), None));
+                                    Ok(Input::SavePhase { slot, epoch, .. }) => {
+                                        let _ = events.send((format!("PX\t{slot}\t{epoch}"), None));
                                     }
                                     Ok(Input::Foreground(value)) => foreground.set(value),
                                     Ok(
@@ -1208,6 +1357,7 @@ fn start(
                                 &pacing,
                                 &events,
                                 &phase_checkpoint_id,
+                                &phase_epoch,
                                 &phase_requests,
                                 pacing.tick_delay(interval),
                             )
@@ -1369,7 +1519,12 @@ fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
             complete,
             ..
         } => format!("transition:{pc}:{}:{complete}", progress.to_bits()),
-        ParallelPhase { .. } => unreachable!("phase has its own journal decisions"),
+        ParallelPhase { .. }
+        | AnimationPhase { .. }
+        | PhaseCheckpointEnd { .. }
+        | TextPhaseTransition { .. } => {
+            unreachable!("phase has its own journal decisions")
+        }
         ParallelTextVisible { id, parallel, .. } => format!("visible:{id}:{parallel}"),
         PollParallelText { id, .. } => format!("poll:{id}"),
         TextWaitRemaining { id, clear_page, .. } => format!("remaining:{id}:{clear_page}"),
@@ -1413,6 +1568,48 @@ fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
     }
 }
 
+fn phase_capability_event(id: u64, enabled: bool, epoch: u64) -> String {
+    if enabled {
+        format!("PS\t{id}\ttrue\t{epoch}")
+    } else {
+        format!("PS\t{id}\tfalse")
+    }
+}
+
+fn end_text_phase_checkpoint(
+    id: u64,
+    phase_root: &RefCell<Option<(String, usize, u64)>>,
+    phase_checkpoint_id: &Cell<Option<u64>>,
+    parallel_checkpoint_id: &Cell<Option<u64>>,
+    phase_requests: &RefCell<Vec<(u64, i32, u64)>>,
+    events: &QuietEvents,
+) -> bool {
+    // Text and animation waits can have the same numeric ID. A new B clears
+    // phase_root, so an older T's end must not invalidate that B's capability.
+    if phase_root
+        .borrow()
+        .as_ref()
+        .is_some_and(|root| root.2 == id)
+    {
+        *phase_root.borrow_mut() = None;
+        if phase_checkpoint_id.get() == Some(id) {
+            phase_checkpoint_id.set(None);
+        }
+        if parallel_checkpoint_id.get() == Some(id) {
+            parallel_checkpoint_id.set(None);
+        }
+        let mut requests = phase_requests.borrow_mut();
+        for &(_, slot, epoch) in requests
+            .iter()
+            .filter(|(request_id, _, _)| *request_id == id)
+        {
+            let _ = events.send((format!("PX\t{slot}\t{epoch}"), None));
+        }
+        requests.retain(|(request_id, _, _)| *request_id != id);
+    }
+    events.send((format!("PE\t{id}"), None)).is_ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wait_scene_tick(
     input: &Receiver<Input>,
@@ -1422,9 +1619,15 @@ fn wait_scene_tick(
     pacing: &FramePacing,
     events: &QuietEvents,
     checkpoint_id: &Cell<Option<u64>>,
-    phase_requests: &RefCell<Vec<(u64, i32)>>,
+    checkpoint_epoch: &Cell<u64>,
+    phase_requests: &RefCell<Vec<(u64, i32, u64)>>,
     mut remaining: Duration,
 ) -> bool {
+    // A phase request may already have been collected by the input poll just
+    // before this tick. Complete this tick even while the menu pauses playback.
+    if !phase_requests.borrow().is_empty() {
+        return true;
+    }
     loop {
         let message = if foreground.get() {
             let started = Instant::now();
@@ -1442,12 +1645,12 @@ fn wait_scene_tick(
             }
         };
         match message {
-            Input::SavePhase { id, slot } => {
-                if checkpoint_id.get() == Some(id) {
-                    phase_requests.borrow_mut().push((id, slot));
+            Input::SavePhase { id, slot, epoch } => {
+                if checkpoint_id.get() == Some(id) && checkpoint_epoch.get() == epoch {
+                    phase_requests.borrow_mut().push((id, slot, epoch));
                     return true;
                 }
-                let _ = events.send((format!("PX\t{slot}"), None));
+                let _ = events.send((format!("PX\t{slot}\t{epoch}"), None));
             }
             Input::Cancel => return false,
             Input::Foreground(value) => {
@@ -1470,8 +1673,8 @@ fn wait_movie(
 ) -> Option<Result<Option<advhd_probe::Frame>, String>> {
     loop {
         match input.recv().ok()? {
-            Input::SavePhase { slot, .. } => {
-                let _ = events.send((format!("PX\t{slot}"), None));
+            Input::SavePhase { slot, epoch, .. } => {
+                let _ = events.send((format!("PX\t{slot}\t{epoch}"), None));
             }
             Input::Movie(result) => return Some(result),
             Input::Foreground(value) => foreground.set(value),
@@ -1974,15 +2177,17 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeSavePhase(
     _: JObject,
     id: jlong,
     slot: jint,
+    epoch: jlong,
 ) {
     let result = (|| -> Result<(), String> {
         let id = u64::try_from(id).map_err(|e| e.to_string())?;
+        let epoch = u64::try_from(epoch).map_err(|e| e.to_string())?;
         let current = session().lock().map_err(|e| e.to_string())?;
         current
             .as_ref()
             .ok_or("No session")?
             .input
-            .send(Input::SavePhase { id, slot })
+            .send(Input::SavePhase { id, slot, epoch })
             .map_err(|e| e.to_string())
     })();
     if let Err(error) = result {
@@ -2508,5 +2713,225 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeVolumeAction(
             throw(&mut env, error);
             -1
         }
+    }
+}
+
+#[cfg(test)]
+mod phase_tick_tests {
+    use super::*;
+
+    #[test]
+    fn late_old_b_request_cannot_save_new_t_with_the_same_id() {
+        let (tx, input) = mpsc::channel();
+        tx.send(Input::SavePhase {
+            id: 0,
+            slot: 5,
+            epoch: 10,
+        })
+        .unwrap();
+        tx.send(Input::Cancel).unwrap();
+        let (events_tx, events_rx) = mpsc::sync_channel(4);
+        let events = QuietEvents {
+            inner: events_tx,
+            quiet: Cell::new(false),
+        };
+        let requests = RefCell::new(Vec::new());
+        assert!(!wait_scene_tick(
+            &input,
+            &Cell::new(false),
+            &Cell::new(None),
+            &Cell::new(None),
+            &FramePacing::default(),
+            &events,
+            &Cell::new(Some(0)),
+            &Cell::new(11),
+            &requests,
+            Duration::from_millis(16)
+        ));
+        assert!(requests.borrow().is_empty());
+        assert_eq!(events_rx.try_recv().unwrap().0, "PX\t5\t10");
+    }
+
+    #[test]
+    fn current_epoch_can_save_the_same_numeric_wait_id() {
+        let (tx, input) = mpsc::channel();
+        tx.send(Input::SavePhase {
+            id: 0,
+            slot: 5,
+            epoch: 11,
+        })
+        .unwrap();
+        let (events_tx, events_rx) = mpsc::sync_channel(4);
+        let events = QuietEvents {
+            inner: events_tx,
+            quiet: Cell::new(false),
+        };
+        let requests = RefCell::new(Vec::new());
+        assert!(wait_scene_tick(
+            &input,
+            &Cell::new(false),
+            &Cell::new(None),
+            &Cell::new(None),
+            &FramePacing::default(),
+            &events,
+            &Cell::new(Some(0)),
+            &Cell::new(11),
+            &requests,
+            Duration::from_millis(16)
+        ));
+        assert_eq!(&*requests.borrow(), &[(0, 5, 11)]);
+        assert!(matches!(events_rx.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(phase_capability_event(0, true, 11), "PS\t0\ttrue\t11");
+        assert_eq!(phase_capability_event(0, false, 11), "PS\t0\tfalse");
+    }
+
+    #[test]
+    fn old_text_phase_end_preserves_same_id_new_animation_checkpoint() {
+        let (events_tx, events_rx) = mpsc::sync_channel(3);
+        let events = QuietEvents {
+            inner: events_tx,
+            quiet: Cell::new(false),
+        };
+        let root = RefCell::new(None);
+        let phase_id = Cell::new(Some(0));
+        let parallel_id = Cell::new(None);
+        let requests = RefCell::new(vec![(0, 3, 11)]);
+        assert!(end_text_phase_checkpoint(
+            0,
+            &root,
+            &phase_id,
+            &parallel_id,
+            &requests,
+            &events
+        ));
+        assert_eq!(phase_id.get(), Some(0));
+        assert_eq!(&*requests.borrow(), &[(0, 3, 11)]);
+        assert_eq!(events_rx.try_recv().unwrap().0, "PE\t0");
+        assert!(matches!(events_rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn matching_text_phase_end_rejects_only_its_own_pending_saves() {
+        let (events_tx, events_rx) = mpsc::sync_channel(3);
+        let events = QuietEvents {
+            inner: events_tx,
+            quiet: Cell::new(false),
+        };
+        let root = RefCell::new(Some(("ROOT".into(), 42, 0)));
+        let phase_id = Cell::new(Some(0));
+        let parallel_id = Cell::new(Some(0));
+        let requests = RefCell::new(vec![(0, 3, 11), (1, 4, 11)]);
+        assert!(end_text_phase_checkpoint(
+            0,
+            &root,
+            &phase_id,
+            &parallel_id,
+            &requests,
+            &events
+        ));
+        assert!(root.borrow().is_none());
+        assert_eq!(phase_id.get(), None);
+        assert_eq!(parallel_id.get(), None);
+        assert_eq!(&*requests.borrow(), &[(1, 4, 11)]);
+        assert_eq!(events_rx.try_recv().unwrap().0, "PX\t3\t11");
+        assert_eq!(events_rx.try_recv().unwrap().0, "PE\t0");
+    }
+
+    #[test]
+    fn queued_phase_save_releases_paused_tick_without_consuming_inputs() {
+        let (tx, input) = mpsc::channel();
+        tx.send(Input::Advance(7)).unwrap();
+        tx.send(Input::Cancel).unwrap();
+        let (events_tx, _events_rx) = mpsc::sync_channel(4);
+        let events = QuietEvents {
+            inner: events_tx,
+            quiet: Cell::new(false),
+        };
+        let foreground = Cell::new(false);
+        let advance = Cell::new(None);
+        let animation_advance = Cell::new(None);
+        let requests = RefCell::new(vec![(7, 3, 11)]);
+        assert!(wait_scene_tick(
+            &input,
+            &foreground,
+            &advance,
+            &animation_advance,
+            &FramePacing::default(),
+            &events,
+            &Cell::new(Some(7)),
+            &Cell::new(11),
+            &requests,
+            Duration::from_millis(16)
+        ));
+        assert!(!foreground.get());
+        assert_eq!(&*requests.borrow(), &[(7, 3, 11)]);
+        assert_eq!(advance.get(), None);
+        assert!(matches!(input.try_recv(), Ok(Input::Advance(7))));
+    }
+
+    #[test]
+    fn save_received_during_paused_tick_preserves_following_animation_input() {
+        let (tx, input) = mpsc::channel();
+        tx.send(Input::SavePhase {
+            id: 9,
+            slot: 4,
+            epoch: 11,
+        })
+        .unwrap();
+        tx.send(Input::AnimationAdvance(9)).unwrap();
+        let (events_tx, _events_rx) = mpsc::sync_channel(4);
+        let events = QuietEvents {
+            inner: events_tx,
+            quiet: Cell::new(false),
+        };
+        let foreground = Cell::new(false);
+        let requests = RefCell::new(Vec::new());
+        assert!(wait_scene_tick(
+            &input,
+            &foreground,
+            &Cell::new(None),
+            &Cell::new(None),
+            &FramePacing::default(),
+            &events,
+            &Cell::new(Some(9)),
+            &Cell::new(11),
+            &requests,
+            Duration::from_millis(16)
+        ));
+        assert!(!foreground.get());
+        assert_eq!(&*requests.borrow(), &[(9, 4, 11)]);
+        assert!(matches!(input.try_recv(), Ok(Input::AnimationAdvance(9))));
+    }
+
+    #[test]
+    fn stale_phase_save_during_paused_tick_is_rejected_without_queueing() {
+        let (tx, input) = mpsc::channel();
+        tx.send(Input::SavePhase {
+            id: 8,
+            slot: 5,
+            epoch: 11,
+        })
+        .unwrap();
+        tx.send(Input::Cancel).unwrap();
+        let (events_tx, events_rx) = mpsc::sync_channel(4);
+        let events = QuietEvents {
+            inner: events_tx,
+            quiet: Cell::new(false),
+        };
+        let requests = RefCell::new(Vec::new());
+        assert!(!wait_scene_tick(
+            &input,
+            &Cell::new(false),
+            &Cell::new(None),
+            &Cell::new(None),
+            &FramePacing::default(),
+            &events,
+            &Cell::new(Some(9)),
+            &Cell::new(11),
+            &requests,
+            Duration::from_millis(16)
+        ));
+        assert!(requests.borrow().is_empty());
+        assert_eq!(events_rx.try_recv().unwrap().0, "PX\t5\t11");
     }
 }

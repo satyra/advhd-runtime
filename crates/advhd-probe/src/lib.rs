@@ -116,6 +116,8 @@ pub struct ProbeScope {
     pub parallel_callbacks_enabled: bool,
     /// Opt in to J7 stable scheduler phase checkpoints.
     pub phase_checkpoint_enabled: bool,
+    /// J8 extends phase checkpoints to scene effects and pure animation input.
+    pub scene_phase_checkpoint_enabled: bool,
 }
 impl ProbeScope {
     pub fn through_composited_transitions() -> Self {
@@ -333,6 +335,7 @@ impl ProbeScope {
             window_effects_enabled: false,
             parallel_callbacks_enabled: true,
             phase_checkpoint_enabled: false,
+            scene_phase_checkpoint_enabled: false,
         }
     }
 }
@@ -540,10 +543,18 @@ pub enum SceneUpdate<'a> {
         /// A published root T can replay the active E6 from this exact boundary.
         root_checkpoint: bool,
     },
+    PhaseCheckpointEnd {
+        id: u64,
+    },
+    TextPhaseTransition {
+        transition: Option<ScenePhaseTransition>,
+        render: &'a dyn Fn() -> Frame,
+    },
     ParallelPhase {
         id: u64,
-        /// Host-side transition composition and shake transforms are not captured.
+        /// False for unverified combinations; the host must reject saving.
         can_checkpoint: bool,
+        transition: Option<ScenePhaseTransition>,
         render: &'a dyn Fn() -> Frame,
     },
     PollParallelText {
@@ -563,6 +574,12 @@ pub enum SceneUpdate<'a> {
         script: &'a str,
         pc: usize,
         id: u64,
+        render: &'a dyn Fn() -> Frame,
+    },
+    AnimationPhase {
+        id: u64,
+        can_checkpoint: bool,
+        transition: Option<ScenePhaseTransition>,
         render: &'a dyn Fn() -> Frame,
     },
     PollAnimationWait {
@@ -702,13 +719,25 @@ mod gallery_flag_tests {
     }
 }
 
+/// Composition required for an already interpreted asynchronous scene transition.
+#[derive(Debug, Clone, Copy)]
+pub enum ScenePhaseTransition {
+    Captured { progress: f32 },
+    Masked { progress: f32 },
+}
+
+struct AnimationInputContext<'a> {
+    script: &'a str,
+    phase: Option<(bool, Option<ScenePhaseTransition>)>,
+}
+
 /// Publish a stable, replayable wait boundary before polling its input. The
 /// controller and native wait remain alive after input until their frame update.
 fn poll_animation_input<P, S>(
     vm: &mut advhd_vm::NativeScriptVm<'_, '_>,
     scene: &mut advhd_vm::SceneState<advhd_vm::StandardGraphic<P>, S>,
     published: &mut Option<u64>,
-    script: &str,
+    context: AnimationInputContext<'_>,
     render: impl Fn(&advhd_vm::SceneState<advhd_vm::StandardGraphic<P>, S>) -> Frame,
     update: &mut impl FnMut(SceneUpdate<'_>) -> bool,
 ) -> bool {
@@ -722,7 +751,7 @@ fn poll_animation_input<P, S>(
         if let Some(id) = token {
             let location = vm.location();
             if !update(SceneUpdate::AnimationWait {
-                script,
+                script: context.script,
                 pc: location.pc,
                 id,
                 render: &|| render(scene),
@@ -733,6 +762,16 @@ fn poll_animation_input<P, S>(
         }
     }
     if let Some(id) = token {
+        if let Some((can_checkpoint, transition)) = context.phase {
+            if !update(SceneUpdate::AnimationPhase {
+                id,
+                can_checkpoint,
+                transition,
+                render: &|| render(scene),
+            }) {
+                return false;
+            }
+        }
         let mut advance = false;
         if !update(SceneUpdate::PollAnimationWait {
             id,
@@ -836,6 +875,7 @@ pub fn run_scene_probe_with_lazy_frames(
         window_effects_enabled,
         parallel_callbacks_enabled,
         phase_checkpoint_enabled,
+        scene_phase_checkpoint_enabled,
     } = scope;
     assert!(
         !delegate_audio_playback || !retain_history_checkpoints,
@@ -2111,8 +2151,11 @@ pub fn run_scene_probe_with_lazy_frames(
     let mut transferred = !is_opening;
     let mut after_prelude_reset = false;
     let mut transferred_texts = 0;
-    let mut async_scene_transition = None;
+    let mut async_scene_transition: Option<AsyncSceneTransition> = None;
     let mut shake_random_state = 1u32;
+    // Native random offsets are per draw, not per clock value. A save samples
+    // the latest draw transform without consuming another random number.
+    let mut last_shake_frame = None;
     fn next_shake_random(state: &mut u32) -> u32 {
         *state = state.wrapping_mul(214013).wrapping_add(2531011);
         (*state >> 16) & 0x7fff
@@ -2146,19 +2189,45 @@ pub fn run_scene_probe_with_lazy_frames(
         return false;
     }
     while execution_passes < execution_budget {
+        let phase_transition = async_scene_transition.as_ref().map(|transition| {
+            let progress = vm
+                .transition_progress()
+                .expect("active scene transition clock");
+            match transition.kind {
+                AsyncTransitionKind::Captured => ScenePhaseTransition::Captured { progress },
+                AsyncTransitionKind::Masked => ScenePhaseTransition::Masked { progress },
+            }
+        });
+        let phase_shake_active = vm.scene_shake().is_some_and(|shake| shake.active());
+        let phase_shake = (scene_phase_checkpoint_enabled && phase_shake_active)
+            .then_some(last_shake_frame)
+            .flatten();
+        let phase_supported = if scene_phase_checkpoint_enabled {
+            !(phase_transition.is_some() && phase_shake_active)
+        } else {
+            phase_transition.is_none() && !phase_shake_active
+        };
         if phase_checkpoint_enabled {
             if let Some(wait) = published_phase_root {
                 if parallel_text_wait.is_some_and(|current| current.id == wait.id) {
                     if !update(SceneUpdate::ParallelPhase {
                         id: wait.id,
-                        can_checkpoint: async_scene_transition.is_none()
-                            && !vm.scene_shake().is_some_and(|shake| shake.active()),
-                        render: &|| render_scene(&scene, &noise_effects, &host, wait.from),
+                        can_checkpoint: phase_supported,
+                        transition: phase_transition,
+                        render: &|| {
+                            render_scene(&scene, &noise_effects, &host, wait.from)
+                                .shake(phase_shake)
+                        },
                     }) {
                         return false;
                     }
                 } else {
                     published_phase_root = None;
+                    if scene_phase_checkpoint_enabled
+                        && !update(SceneUpdate::PhaseCheckpointEnd { id: wait.id })
+                    {
+                        return false;
+                    }
                 }
             }
         }
@@ -2236,8 +2305,14 @@ pub fn run_scene_probe_with_lazy_frames(
                 &mut vm,
                 &mut scene,
                 &mut published_animation_input,
-                input_script,
-                |scene| render_scene(scene, &noise_effects, &host, animation_wait_pc),
+                AnimationInputContext {
+                    script: input_script,
+                    phase: scene_phase_checkpoint_enabled
+                        .then_some((phase_supported, phase_transition)),
+                },
+                |scene| {
+                    render_scene(scene, &noise_effects, &host, animation_wait_pc).shake(phase_shake)
+                },
                 &mut update,
             ) {
                 return false;
@@ -2337,6 +2412,7 @@ pub fn run_scene_probe_with_lazy_frames(
                         next_shake_random(&mut shake_random_state)
                     })
                 });
+                last_shake_frame = transform;
                 let render =
                     || render_scene(&scene, &noise_effects, &host, wait_pc).shake(transform);
                 if !update(SceneUpdate::Motion {
@@ -2420,7 +2496,8 @@ pub fn run_scene_probe_with_lazy_frames(
                             if !update(SceneUpdate::ParallelTextVisible {
                                 id: wait.id,
                                 parallel: false,
-                                root_checkpoint: false,
+                                root_checkpoint: scene_phase_checkpoint_enabled
+                                    && published_phase_root.is_some_and(|root| root.id == wait.id),
                             }) || !update(SceneUpdate::TextWaitRemaining {
                                 id: wait.id,
                                 clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
@@ -2436,7 +2513,8 @@ pub fn run_scene_probe_with_lazy_frames(
                             if !update(SceneUpdate::ParallelTextVisible {
                                 id: wait.id,
                                 parallel: false,
-                                root_checkpoint: false,
+                                root_checkpoint: scene_phase_checkpoint_enabled
+                                    && published_phase_root.is_some_and(|root| root.id == wait.id),
                             }) || !update(SceneUpdate::TextWaitRemaining {
                                 id: wait.id,
                                 clear_page: false,
@@ -2477,19 +2555,19 @@ pub fn run_scene_probe_with_lazy_frames(
                     ) {
                         return false;
                     }
-                    if vm
-                        .scene_shake()
-                        .is_some_and(|s| !s.uses_frame_effect() && s.active())
-                        && vm.advance_scene_shake(16)
+                    if vm.scene_shake().is_some_and(|s| {
+                        !scene_phase_checkpoint_enabled && !s.uses_frame_effect() && s.active()
+                    }) && vm.advance_scene_shake(16)
                     {
                         shake_completions += 1;
                         vm.consume_scene_shake_completion();
                     }
                     idle_effect_ticks = idle_effect_ticks.wrapping_add(1);
                     if (animation_moved || (rain_moved && idle_effect_ticks.is_multiple_of(4)))
-                        && !vm
-                            .scene_shake()
-                            .is_some_and(|s| s.uses_frame_effect() && s.active())
+                        && (!scene_phase_checkpoint_enabled || async_scene_transition.is_none())
+                        && !vm.scene_shake().is_some_and(|s| {
+                            (scene_phase_checkpoint_enabled || s.uses_frame_effect()) && s.active()
+                        })
                     {
                         let render = || render_scene(&scene, &noise_effects, &host, wait.from);
                         if !update(SceneUpdate::IdleMotion {
@@ -2501,10 +2579,9 @@ pub fn run_scene_probe_with_lazy_frames(
                             return false;
                         }
                     }
-                    if vm
-                        .scene_shake()
-                        .is_some_and(|s| s.uses_frame_effect() && s.active())
-                    {
+                    if vm.scene_shake().is_some_and(|s| {
+                        (scene_phase_checkpoint_enabled || s.uses_frame_effect()) && s.active()
+                    }) {
                         let finished = vm.advance_scene_shake(16);
                         if finished {
                             vm.consume_scene_shake_completion();
@@ -2514,6 +2591,7 @@ pub fn run_scene_probe_with_lazy_frames(
                             let transform = shake.draw_frame(2, [1280, 720], || {
                                 next_shake_random(&mut shake_random_state)
                             });
+                            last_shake_frame = transform;
                             let render = || {
                                 let frame = render_scene(&scene, &noise_effects, &host, wait.from);
                                 frame.shake(transform)
@@ -2856,7 +2934,8 @@ pub fn run_scene_probe_with_lazy_frames(
                 if !update(SceneUpdate::ParallelTextVisible {
                     id: wait.id,
                     parallel: false,
-                    root_checkpoint: false,
+                    root_checkpoint: scene_phase_checkpoint_enabled
+                        && published_phase_root.is_some_and(|root| root.id == wait.id),
                 }) || !update(SceneUpdate::TextWaitRemaining {
                     id: wait.id,
                     clear_page: matches!(result, TextAdvance::StillWaiting { .. })
@@ -2870,8 +2949,13 @@ pub fn run_scene_probe_with_lazy_frames(
             }
             continue;
         }
-        if location.opcode == Some(0x14) && vm.transition_active() {
-            // Finish the transition before presenting the still dialogue frame.
+        if location.opcode == Some(0x14)
+            && vm.transition_active()
+            && !(scene_phase_checkpoint_enabled && async_scene_transition.is_some())
+        {
+            // Legacy journals finished the transition before publishing T.
+            // J8 keeps verified mode-0 controllers alive: native 471900/457860
+            // dispatch text without draining their clocks (round112 oracle).
             for _ in 0..1000 {
                 if async_scene_transition.is_some() && !update(SceneUpdate::EffectTick(16)) {
                     return false;
@@ -2977,9 +3061,12 @@ pub fn run_scene_probe_with_lazy_frames(
             let shake = pacing_scene
                 .then(|| vm.scene_shake())
                 .flatten()
-                .filter(|s| s.uses_frame_effect() && s.active());
+                .filter(|s| {
+                    (scene_phase_checkpoint_enabled || s.uses_frame_effect()) && s.active()
+                });
             let parallel_wait = can_continue
                 && (vm.parallel_active()
+                    || (scene_phase_checkpoint_enabled && async_scene_transition.is_some())
                     || shake.is_some()
                     || (pacing_scene && noise_effects.has_rain())
                     || scene.animation_running()
@@ -2992,7 +3079,8 @@ pub fn run_scene_probe_with_lazy_frames(
                 && !update(SceneUpdate::ParallelTextVisible {
                     id: wait.id,
                     parallel: vm.parallel_active(),
-                    root_checkpoint: vm.parallel_active() && !vm.parallel_child_dispatch_active(),
+                    root_checkpoint: (vm.parallel_active() || scene_phase_checkpoint_enabled)
+                        && !vm.parallel_child_dispatch_active(),
                 })
             {
                 return false;
@@ -3002,12 +3090,35 @@ pub fn run_scene_probe_with_lazy_frames(
                     next_shake_random(&mut shake_random_state)
                 })
             });
+            last_shake_frame = transform;
             let render = || {
                 let frame = render_scene(&scene, &noise_effects, &host, wait.from);
                 frame.shake(transform)
             };
+            if scene_phase_checkpoint_enabled {
+                let transition = async_scene_transition.as_ref().and_then(|transition| {
+                    if vm.scene_shake().is_some_and(|shake| shake.active()) {
+                        eprintln!(
+                            "TEXT_PHASE_COMPOSITION_UNVERIFIED location={location:?} wait={wait:?} reason=simultaneous scene shake and transition; retaining prior T presentation, phase save unavailable"
+                        );
+                        return None;
+                    }
+                    let progress = vm.transition_progress().expect("active scene transition clock");
+                    Some(match transition.kind {
+                        AsyncTransitionKind::Captured => ScenePhaseTransition::Captured { progress },
+                        AsyncTransitionKind::Masked => ScenePhaseTransition::Masked { progress },
+                    })
+                });
+                if !update(SceneUpdate::TextPhaseTransition {
+                    transition,
+                    render: &render,
+                }) {
+                    return false;
+                }
+            }
             published_phase_root = None;
-            let phase_root = vm.parallel_active() && !vm.parallel_child_dispatch_active();
+            let phase_root = (vm.parallel_active() || scene_phase_checkpoint_enabled)
+                && !vm.parallel_child_dispatch_active();
             let advance = present(
                 text_state.current.as_ref().unwrap(),
                 wait,
@@ -3112,7 +3223,8 @@ pub fn run_scene_probe_with_lazy_frames(
                     if !update(SceneUpdate::ParallelTextVisible {
                         id: wait.id,
                         parallel: false,
-                        root_checkpoint: false,
+                        root_checkpoint: scene_phase_checkpoint_enabled
+                            && published_phase_root.is_some_and(|root| root.id == wait.id),
                     }) {
                         return false;
                     }
@@ -3153,6 +3265,7 @@ pub fn run_scene_probe_with_lazy_frames(
                             vm.scene_shake().unwrap().draw_frame(2, [1280, 720], || {
                                 next_shake_random(&mut shake_random_state)
                             });
+                        last_shake_frame = transform;
                         let render = || {
                             let frame = render_scene(&scene, &noise_effects, &host, location.pc);
                             frame.shake(transform)
@@ -3350,7 +3463,8 @@ pub fn run_scene_probe_with_lazy_frames(
                     if !update(SceneUpdate::ParallelTextVisible {
                         id: wait.id,
                         parallel: false,
-                        root_checkpoint: false,
+                        root_checkpoint: scene_phase_checkpoint_enabled
+                            && published_phase_root.is_some_and(|root| root.id == wait.id),
                     }) {
                         return false;
                     }
@@ -3571,7 +3685,8 @@ pub fn run_scene_probe_with_lazy_frames(
                         if !update(SceneUpdate::ParallelTextVisible {
                             id: wait.id,
                             parallel: false,
-                            root_checkpoint: false,
+                            root_checkpoint: scene_phase_checkpoint_enabled
+                                && published_phase_root.is_some_and(|root| root.id == wait.id),
                         }) {
                             return false;
                         }
@@ -3595,11 +3710,35 @@ pub fn run_scene_probe_with_lazy_frames(
                         .origin
                         .or_else(|| call_scripts.identity(vm.active_program()))
                         .expect("animation input source is in the loaded script map");
+                    let phase = scene_phase_checkpoint_enabled.then(|| {
+                        let transition = async_scene_transition.as_ref().map(|transition| {
+                            let progress = vm
+                                .transition_progress()
+                                .expect("active scene transition clock");
+                            match transition.kind {
+                                AsyncTransitionKind::Captured => {
+                                    ScenePhaseTransition::Captured { progress }
+                                }
+                                AsyncTransitionKind::Masked => {
+                                    ScenePhaseTransition::Masked { progress }
+                                }
+                            }
+                        });
+                        (
+                            // This inner animation batch does not tick the shake
+                            // controller. Do not offer a snapshot that loses it.
+                            !vm.scene_shake().is_some_and(|s| s.active()),
+                            transition,
+                        )
+                    });
                     if !poll_animation_input(
                         &mut vm,
                         &mut scene,
                         &mut published_animation_input,
-                        input_script,
+                        AnimationInputContext {
+                            script: input_script,
+                            phase,
+                        },
                         |scene| render_scene(scene, &noise_effects, &host, location.pc),
                         &mut update,
                     ) {
@@ -3981,7 +4120,8 @@ pub fn run_scene_probe_with_lazy_frames(
                     if !update(SceneUpdate::ParallelTextVisible {
                         id: wait.id,
                         parallel: false,
-                        root_checkpoint: false,
+                        root_checkpoint: scene_phase_checkpoint_enabled
+                            && published_phase_root.is_some_and(|root| root.id == wait.id),
                     }) {
                         return false;
                     }
@@ -4084,7 +4224,8 @@ pub fn run_scene_probe_with_lazy_frames(
                     if !update(SceneUpdate::ParallelTextVisible {
                         id: wait.id,
                         parallel: false,
-                        root_checkpoint: false,
+                        root_checkpoint: scene_phase_checkpoint_enabled
+                            && published_phase_root.is_some_and(|root| root.id == wait.id),
                     }) {
                         return false;
                     }
@@ -4237,7 +4378,8 @@ pub fn run_scene_probe_with_lazy_frames(
                     if !update(SceneUpdate::ParallelTextVisible {
                         id: wait.id,
                         parallel: false,
-                        root_checkpoint: false,
+                        root_checkpoint: scene_phase_checkpoint_enabled
+                            && published_phase_root.is_some_and(|root| root.id == wait.id),
                     }) {
                         return false;
                     }
@@ -4269,7 +4411,8 @@ pub fn run_scene_probe_with_lazy_frames(
                     if !update(SceneUpdate::ParallelTextVisible {
                         id: wait.id,
                         parallel: false,
-                        root_checkpoint: false,
+                        root_checkpoint: scene_phase_checkpoint_enabled
+                            && published_phase_root.is_some_and(|root| root.id == wait.id),
                     }) {
                         return false;
                     }
