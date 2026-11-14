@@ -298,8 +298,9 @@ final class CallbackInputScenario {
         if(text!=null)requireText(target,text);
     }
     private static boolean journalReady(Activity target){return !(boolean)get(target,"callbackCheckpointBlocked")&&!((String)get(target,"checkpointJournal")).isEmpty();}
-    private static void save(Instrumentation test,Activity target,SharedPreferences saves,int slot) {
+    private static void save(Instrumentation test,Activity target,SharedPreferences saves,int slot)throws Exception {
         test.runOnMainSync(()->invoke(target,"saveCheckpoint",new Class<?>[]{int.class},slot));
+        await(test,target,()->saves.contains("slot_"+slot+"_pc")&&get(target,"pendingPhaseSave")==null,30000);
         require(saves.getInt("slot_"+slot+"_pc",-1)==(int)(Integer)get(target,"currentPc"),"Callback save PC differs");
         require(saves.getString("slot_"+slot+"_journal","").equals(get(target,"checkpointJournal")),"Callback journal was not persisted");
         requireThumbnail(target,saves,slot);
@@ -311,7 +312,7 @@ final class CallbackInputScenario {
     }
     private static void rejectCorruption(Instrumentation test,Activity target,SharedPreferences saves,File fixture)throws Exception {
         String journal=saves.getString("slot_90_journal",null);
-        require(saves.edit().putString("slot_90_journal","J9"+journal.substring(2)).commit(),"Cannot prepare invalid journal version");
+        require(saves.edit().putString("slot_90_journal","J11"+journal.substring(journal.indexOf(';'))).commit(),"Cannot prepare invalid journal version");
         try {
             load(test,target,90);
             await(test,target,()->((TextView)get(target,"status")).getText().toString().contains("Unsupported checkpoint journal version"),10000);
