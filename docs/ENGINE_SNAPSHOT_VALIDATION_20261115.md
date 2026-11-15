@@ -120,3 +120,25 @@ PC原版现有Save001已实际确认加载目标页，确认输入开始至首�
 
 
 验收清理已完成：原偏好、原私有文件及资源逐项核验`differences=[]`，无遗失原tmp或剩余本轮tmp；测试APK已卸载，保留上述最终生产APK。用户原9份快照内容未改写。独立证据清单`round124/evidence-manifest.json`共425项，SHA256为`365513d0c7891b9dfd3ffc18b4716364fdb97cfeb11a5f6b9b17f8d3d1bc5150`；失败探索、原码边界、最终逐像素比较和清理结果均保留，不以成功结果覆盖失败记录。
+
+
+## round125：完整宿主状态直接装载（2026-11-16）
+
+先核对既有原版处理器/codec与Runtime恢复契约，再实现[完整宿主状态](HOST_STATE_RESTORE.md)。没有猜测原GUI全局合并规则、音频采样游标或引入新的历史裁剪规则。Rust同时恢复自己的保存基态与Android宿主状态，当前正文仍由目标T正常追加一次。
+
+本轮同一专用实例index10/emulator-5574/serial005e2fff，独立备份run ID `4247e9e65a32459681ed432e2f6660d9`。旧生产APK aa6d49d所对应的688ec7a7…作为逐字段基线；最终生产APK SHA256 `508eeb9e50a6545986c296ce2b64ddd66fe666fec05c597c4d2bbd616c151675`，测试APK `f19bc888436b570555345d944e3c3bd014a4b19f801f03dc2761a85a846f2f84`。
+
+旧槽6、0、7、3分别具有9238、70、101、149条回看。新旧路径逐项比较currentSpeaker、姓名alpha、script/PC、正文、回看数量与全部内容SHA、loop/voice ordinals、注册音源身份、保留声音、声像/关联标志、显式音量、重听事件、G/L限制、资源身份、已读及鉴赏，全部相同。原旧槽6读入后真实保存至隔离槽94，产生FORMAT4完整宿主状态；冷读后同组字段仍与旧路径一致。另用隔离UUID实测真正旧FORMAT3+ADVHJC01 wrapper，仍命中并与旧槽6全部宿主字段一致，不替换用户原文件。
+
+最深目标ANNA_1_11:16036按新94/旧6交替4次进程冷启动，未清OS页缓存。Android loadCheckpoint→complete：新FORMAT4为958.839、985.519ms，中位972.179ms；原v3 raw兼容路径1260.369、1107.421ms，中位1183.895ms。四次冻结T首帧SHA均为`68ed1ab41e7c24e46d346b9e6f8ee7754efcbb5629ee1928ee1e2738c94277d2`。新快照的宿主前缀仅一条HOST_STATE，包含9237条既有历史、1个保留音源、3个循环槽计数、9个语音槽计数与235个鉴赏发现；随后仍正常发送SNAPSHOT_HIT、L、WF和目标T，T后历史9238条。Rust状态编码/发送3.412、4.270ms；不是把51425条旧事件藏在Android循环里继续执行。
+
+这些是恢复完成边界，不是GPU实际呈现计时；也不是与原PC相同深档的精确计时对照。受测新快照已达到约一秒，不能扩展为所有旧v3容器或所有设备都低于一秒。旧v3读取不原地改写，仍承担旧容器读取/校验及一次Rust归约；重新保存使用FORMAT4。无任何快照的旧PC-only档仍需一次经验证的剧情重建，不凭空补造缺失状态。
+
+针对性Android回归HOST_STATE 54项通过：独立手写wire及真实Rust生成的40-event合成fixture，分别以原poll handler和新installHostState执行，覆盖enable_pan两种设置及已读存在/不存在；验证有序音源、覆盖/停止/ordinal/AV/P、特殊字符姓名/历史、I不清GAL、G/L/RESOURCE。未知版本、截断、尾随及合法完整包中的非法A数值均在改状态前拒绝。音频校验失败与取消不提交GAL/已读；无音源成功恢复保留并合并原全局进度，正确设置displayedWasSeen并清pending。fixture不实际播放虚构音源；真实资源音频状态由前述旧/新档比较及finishRestore的既有音源身份校验覆盖，不声称量测了音频输出采样。
+
+最终9个旧槽冻结首帧与round122基线逐字节一致；槽7读档后点击PNA演出并继续六页通过；旧深档继续至TITLE通过；新J11保存/冷读六页通过，观察首检查点597ms。恢复后继续一页再覆盖保存、再次读取、轮转及共享引用prune的完整lifecycle通过，证明Rust恢复基态没有丢失旧历史/序号。无缓存旧副本重建后冷读观察597ms，九页PC/文本/状态一致，4个活动页按既有规则不比较跨物理时刻像素。
+
+工作区release库308项通过，2项既有渲染benchmark保持忽略；native87项含旧3→4、raw/wrapper、4优先、不改旧文件、两代清理、恢复基态加后缀继续保存、wire与归约状态测试。全工作区all-targets严格clippy、rustfmt、ARM编译及最终APK构建通过。专用实例一次LDconsole身份读取短暂为空，驱动在写入前拒绝该次动作；重新核实双身份相同后继续，没有绕过设备保护或操作其他实例。
+
+
+最终清理核验`differences=[]`，原存档、设置、9份原快照及游戏资源保持原样，无遗失原tmp或残留本轮tmp；测试APK已卸载，保留508eeb9e…生产包。`round125/evidence-manifest.json`共366项，SHA256 `557ca7ed085c02d8fab2c8f7a52622bb8129862beb8ad4956f1ff1a717aafb04`。完整旧/新字段比较、真实资源首帧、性能原始日志、原版证据边界和清理结果均保留本机。

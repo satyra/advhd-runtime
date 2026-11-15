@@ -133,7 +133,7 @@ fn write_snapshot_request(
         core: (pending.encode)()?,
         host: pending.host.clone(),
         journal: prefix,
-        events: source_events.state_prefix(pending.events_len),
+        presentation: source_events.state_prefix(pending.events_len)?,
     };
     snapshot_cache::store(root, &snapshot)
 }
@@ -330,6 +330,7 @@ fn start(
         let events = QuietEvents {
             inner: events,
             quiet: Cell::new(journal_restore.get()),
+            base_host_state: RefCell::new(crate::host_state::HostState::default()),
             state_events: RefCell::new(Vec::new()),
             history_speaker: RefCell::new(String::new()),
         };
@@ -619,7 +620,7 @@ fn start(
                     }
                 }
             }
-            if let Some(snapshot) = &resumed {
+            if let Some(snapshot) = &mut resumed {
                 let host_started = Instant::now();
                 let host = &snapshot.host;
                 *window_command.borrow_mut() = host.window.clone();
@@ -651,39 +652,33 @@ fn start(
                     "host_restore",
                     &format!("duration_us={}", host_started.elapsed().as_micros()),
                 );
-                let count_started = Instant::now();
-                let mut counts = std::collections::BTreeMap::<&str, usize>::new();
-                let mut event_bytes = 0usize;
-                for event in &snapshot.events {
-                    *counts.entry(event.split('\t').next().unwrap()).or_default() += 1;
-                    event_bytes += event.len();
-                }
-                let counts = counts
-                    .iter()
-                    .map(|(kind, count)| format!("{kind}:{count}"))
-                    .collect::<Vec<_>>()
-                    .join(",");
+                let state = std::mem::take(&mut snapshot.presentation);
+                let history_count = state.history.len();
+                let sound_count = state.sounds.len();
                 restore_profile(
                     restore_started,
-                    "host_prefix_begin",
+                    "host_state_begin",
                     &format!(
-                        "count={} bytes={event_bytes} kinds={counts} count_us={} quiet={}",
-                        snapshot.events.len(),
-                        count_started.elapsed().as_micros(),
-                        events.quiet.get()
+                        "history={} sounds={} loops={} voices={} gallery={}",
+                        history_count,
+                        sound_count,
+                        state.loop_ordinals.len(),
+                        state.voice_ordinals.len(),
+                        state.gallery.len()
                     ),
                 );
-                let prefix_started = Instant::now();
-                if events.send_prefix(&snapshot.events).is_err() {
+                let install_started = Instant::now();
+                if events.restore_host_state(state).is_err() {
                     return false;
                 }
                 restore_profile(
                     restore_started,
-                    "host_prefix_end",
+                    "host_state_sent",
                     &format!(
-                        "duration_us={} count={}",
-                        prefix_started.elapsed().as_micros(),
-                        snapshot.events.len()
+                        "duration_us={} history={} sounds={}",
+                        install_started.elapsed().as_micros(),
+                        history_count,
+                        sound_count
                     ),
                 );
                 let hit = format!(
@@ -4013,6 +4008,7 @@ mod phase_tick_tests {
         let events = QuietEvents {
             inner: events_tx,
             quiet: Cell::new(false),
+            base_host_state: RefCell::new(crate::host_state::HostState::default()),
             state_events: RefCell::new(Vec::new()),
             history_speaker: RefCell::new(String::new()),
         };
@@ -4046,6 +4042,7 @@ mod phase_tick_tests {
         let events = QuietEvents {
             inner: events_tx,
             quiet: Cell::new(false),
+            base_host_state: RefCell::new(crate::host_state::HostState::default()),
             state_events: RefCell::new(Vec::new()),
             history_speaker: RefCell::new(String::new()),
         };
@@ -4074,6 +4071,7 @@ mod phase_tick_tests {
         let events = QuietEvents {
             inner: events_tx,
             quiet: Cell::new(false),
+            base_host_state: RefCell::new(crate::host_state::HostState::default()),
             state_events: RefCell::new(Vec::new()),
             history_speaker: RefCell::new(String::new()),
         };
@@ -4101,6 +4099,7 @@ mod phase_tick_tests {
         let events = QuietEvents {
             inner: events_tx,
             quiet: Cell::new(false),
+            base_host_state: RefCell::new(crate::host_state::HostState::default()),
             state_events: RefCell::new(Vec::new()),
             history_speaker: RefCell::new(String::new()),
         };
@@ -4133,6 +4132,7 @@ mod phase_tick_tests {
         let events = QuietEvents {
             inner: events_tx,
             quiet: Cell::new(false),
+            base_host_state: RefCell::new(crate::host_state::HostState::default()),
             state_events: RefCell::new(Vec::new()),
             history_speaker: RefCell::new(String::new()),
         };
@@ -4172,6 +4172,7 @@ mod phase_tick_tests {
         let events = QuietEvents {
             inner: events_tx,
             quiet: Cell::new(false),
+            base_host_state: RefCell::new(crate::host_state::HostState::default()),
             state_events: RefCell::new(Vec::new()),
             history_speaker: RefCell::new(String::new()),
         };
@@ -4208,6 +4209,7 @@ mod phase_tick_tests {
         let events = QuietEvents {
             inner: events_tx,
             quiet: Cell::new(false),
+            base_host_state: RefCell::new(crate::host_state::HostState::default()),
             state_events: RefCell::new(Vec::new()),
             history_speaker: RefCell::new(String::new()),
         };

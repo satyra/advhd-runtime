@@ -24,3 +24,6 @@ mod gallery_bridge;
 
 #[cfg(any(target_os = "android", test))]
 mod snapshot_cache;
+
+#[cfg(any(target_os = "android", test))]
+mod host_state;

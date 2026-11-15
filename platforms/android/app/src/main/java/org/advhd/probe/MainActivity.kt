@@ -1210,6 +1210,41 @@ class MainActivity : Activity() {
         android.util.Log.d("AdvHDGallery", "Progress persisted flags=${updated.size}")
     }
 
+    private fun installHostState(event: String) {
+        check(restorePc != null) { "Host state outside restore session" }
+        val state = RestoreHostState.decode(event)
+        val sounds = state.soundsFor(settings.getBoolean("enable_pan", true))
+        // No playback or persistent progress commit until the existing target boundary.
+        currentSpeaker = state.speaker
+        if (state.speakerAlphaTouched) speaker.alpha = 1f
+        dialogueHistory.clear()
+        dialogueHistory.addAll(state.history)
+        state.gestures?.let { (gestures, data) ->
+            gesturesDisabled = gestures
+            dataActionsDisabled = data
+        }
+        state.callbackAllowed?.let { callbackRequiresJournal = !it }
+        state.resources?.let { storyResources = it }
+        pendingRestoreGalleryFlags.addAll(state.gallery)
+        loopOrdinals.clear()
+        loopOrdinals.putAll(state.loopOrdinals)
+        voiceOrdinals.clear()
+        voiceOrdinals.putAll(state.voiceOrdinals)
+        replayedGainBases.clear()
+        replayedGainBases.putAll(state.gainBases)
+        restoredSounds.clear()
+        restoredSounds.putAll(sounds)
+        if (state.callbackAllowed != null) {
+            callbackCheckpointBlocked = checkpointRequiresJournal && checkpointJournal.isEmpty()
+        }
+        if (state.gestures != null || state.callbackAllowed != null) {
+            saveButton.isEnabled = !dataActionsDisabled && waitId != null && !parallelCheckpointBlocked && !callbackCheckpointBlocked
+            messageMenu.invalidate()
+        }
+        if (state.gestures != null) loadButton.isEnabled = !dataActionsDisabled
+        profileRestoreStage("host_state_installed", "history=${state.history.size} sounds=${sounds.size}")
+    }
+
     private fun finishRestore() {
         profileRestoreStage("finish_restore_begin")
         // The replay endpoint can arrive before the saved audio identities are validated.
@@ -2186,6 +2221,7 @@ class MainActivity : Activity() {
                                 if (values[3].toBooleanStrict()) speaker.visibility = android.view.View.INVISIBLE
                                 android.util.Log.d("AdvHDWindow", event)
                             }
+                            "HOST_STATE" -> installHostState(event)
                             "A" -> playScriptAudio(event)
                             "AV" -> updateAudioGain(event)
                             "P" -> updateAudioPan(event)

@@ -1,4 +1,5 @@
 //! Private, disposable acceleration state. Original save records remain authoritative.
+use crate::host_state::HostState;
 use bincode::Options;
 use flate2::{write::ZlibEncoder, Compression, Decompress, FlushDecompress, Status};
 use serde::{Deserialize, Serialize};
@@ -101,11 +102,13 @@ pub(crate) fn prune_generation(root: &Path, generation: u64) -> Result<usize, St
     }
 }
 const MAGIC: &[u8; 8] = b"ADVHSN03";
-// A disk container only: its reconstructed bincode payload and target stay v3.
+// Disk containers retain their framing; the reconstructed payload starts with
+// its explicit FORMAT3/FORMAT4 marker and uses the corresponding cache key.
 const JOURNAL_MAGIC: &[u8; 8] = b"ADVHJC01";
 const JOURNAL_METADATA: usize = 32;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
-pub(crate) const FORMAT: u32 = 3;
+const LEGACY_FORMAT: u32 = 3;
+pub(crate) const FORMAT: u32 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Target {
@@ -159,8 +162,22 @@ pub(crate) struct Snapshot {
     pub core: Vec<u8>,
     pub host: HostAnchor,
     pub journal: crate::replay_journal::JournalPrefix,
-    pub events: Vec<String>,
+    pub presentation: HostState,
 }
+#[derive(Serialize, Deserialize)]
+struct LegacySnapshot {
+    format: u32,
+    target: Target,
+    anchor_script: String,
+    anchor_pc: usize,
+    anchor_next_pc: usize,
+    #[serde(deserialize_with = "deserialize_core_bytes")]
+    core: Vec<u8>,
+    host: HostAnchor,
+    journal: crate::replay_journal::JournalPrefix,
+    events: Vec<String>,
+}
+
 fn deserialize_core_bytes<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<u8>, D::Error> {
@@ -209,8 +226,11 @@ fn codec() -> impl Options {
         .reject_trailing_bytes()
 }
 fn cache_path(root: &Path, target: &Target) -> Result<PathBuf, String> {
+    cache_path_format(root, target, FORMAT)
+}
+fn cache_path_format(root: &Path, target: &Target, format: u32) -> Result<PathBuf, String> {
     let encoded = codec()
-        .serialize(&(FORMAT, target))
+        .serialize(&(format, target))
         .map_err(|e| e.to_string())?;
     Ok(root.join(format!(
         "{:x}-{:x}.snapshot",
@@ -231,7 +251,14 @@ pub(crate) fn load_profiled(
     let path = cache_path(root, target)?;
     let mut file = match File::open(&path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let legacy_path = cache_path_format(root, target, LEGACY_FORMAT)?;
+            match File::open(&legacy_path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(format!("{}: {error}", legacy_path.display())),
+            }
+        }
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let size = file.metadata().map_err(|e| e.to_string())?.len();
@@ -277,9 +304,7 @@ pub(crate) fn load_profiled(
         );
     }
     let decode_started = Instant::now();
-    let snapshot: Snapshot = codec()
-        .deserialize(&bytes)
-        .map_err(|e| format!("snapshot decode: {e}"))?;
+    let snapshot = decode_payload(&bytes)?;
     profile(
         "snapshot_decode",
         decode_started.elapsed().as_micros(),
@@ -289,6 +314,31 @@ pub(crate) fn load_profiled(
         return Err("snapshot identity mismatch".into());
     }
     Ok(Some(snapshot))
+}
+fn decode_payload(bytes: &[u8]) -> Result<Snapshot, String> {
+    let format = bytes.get(..4).ok_or("snapshot decode: truncated format")?;
+    match u32::from_le_bytes(format.try_into().unwrap()) {
+        FORMAT => codec()
+            .deserialize(bytes)
+            .map_err(|error| format!("snapshot decode: {error}")),
+        LEGACY_FORMAT => {
+            let old: LegacySnapshot = codec()
+                .deserialize(bytes)
+                .map_err(|error| format!("snapshot decode: {error}"))?;
+            Ok(Snapshot {
+                format: FORMAT,
+                target: old.target,
+                anchor_script: old.anchor_script,
+                anchor_pc: old.anchor_pc,
+                anchor_next_pc: old.anchor_next_pc,
+                core: old.core,
+                host: old.host,
+                journal: old.journal,
+                presentation: HostState::from_events(&old.events)?,
+            })
+        }
+        _ => Err("snapshot identity/version mismatch".into()),
+    }
 }
 /// Expand only the journal in place. The compressed journal is copied aside;
 /// prefix/core and suffix/events never need another full payload allocation.
@@ -431,18 +481,6 @@ pub(crate) fn store(root: &Path, snapshot: &Snapshot) -> Result<String, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[derive(Serialize, Deserialize)]
-    struct LegacySnapshot {
-        format: u32,
-        target: Target,
-        anchor_script: String,
-        anchor_pc: usize,
-        anchor_next_pc: usize,
-        core: Vec<u8>,
-        host: HostAnchor,
-        journal: crate::replay_journal::JournalPrefix,
-        events: Vec<String>,
-    }
 
     fn test_root(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -455,12 +493,13 @@ mod tests {
     fn compressed_example() -> Snapshot {
         let mut snapshot = example();
         snapshot.core = (0..128 * 1024).map(|index| (index % 251) as u8).collect();
-        snapshot.events = vec![
+        snapshot.presentation = HostState::from_events(&[
             "N\t名前😀".into(),
             "H\t冒号:制表\t换行\n空字符\0尾".into(),
             "I".into(),
             "GAL\t1,2".into(),
-        ];
+        ])
+        .unwrap();
         snapshot.host.text_phase_frame = Some(advhd_probe::Frame {
             width: 2,
             height: 1,
@@ -500,7 +539,7 @@ mod tests {
         let raw = codec().serialize(&snapshot).unwrap();
         let journal = codec().serialize(&snapshot.journal).unwrap();
         assert!(journal.len() < JOURNAL_METADATA);
-        let suffix_length = codec().serialized_size(&snapshot.events).unwrap() as usize;
+        let suffix_length = codec().serialized_size(&snapshot.presentation).unwrap() as usize;
         let prefix_length = raw.len() - suffix_length - journal.len();
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
         encoder.write_all(&journal).unwrap();
@@ -702,22 +741,120 @@ mod tests {
     }
 
     #[test]
-    fn core_bytes_keep_the_complete_v3_legacy_layout() {
-        let mut snapshot = example();
-        snapshot.core = (0..28 * 1024 * 1024)
-            .map(|index| (index % 251) as u8)
-            .collect();
-        let bytes = codec().serialize(&snapshot).unwrap();
-        let legacy: LegacySnapshot = codec().deserialize(&bytes).unwrap();
-        assert_eq!(legacy.core, snapshot.core);
-        assert_eq!(codec().serialize(&legacy).unwrap(), bytes);
-        let restored: Snapshot = codec()
-            .deserialize(&codec().serialize(&legacy).unwrap())
-            .unwrap();
-        assert_eq!(restored.core, snapshot.core);
-        assert_eq!(restored.target, snapshot.target);
-        assert_eq!(restored.events, snapshot.events);
-        assert_eq!(codec().serialize(&restored).unwrap(), bytes);
+    fn legacy_v3_layout_converts_to_v4_presentation_without_losing_other_fields() {
+        let snapshot = example();
+        let legacy = LegacySnapshot {
+            format: LEGACY_FORMAT,
+            target: snapshot.target.clone(),
+            anchor_script: snapshot.anchor_script.clone(),
+            anchor_pc: snapshot.anchor_pc,
+            anchor_next_pc: snapshot.anchor_next_pc,
+            core: vec![7; 1024 * 1024],
+            host: snapshot.host.clone(),
+            journal: snapshot.journal.clone(),
+            events: vec!["N\tname".into(), "H\tname\nprior".into()],
+        };
+        let bytes = codec().serialize(&legacy).unwrap();
+        let restored = decode_payload(&bytes).unwrap();
+        assert_eq!(restored.format, FORMAT);
+        assert_eq!(restored.core, legacy.core);
+        assert_eq!(restored.target, legacy.target);
+        assert_eq!(
+            restored.presentation,
+            HostState::from_events(&legacy.events).unwrap()
+        );
+        let new_bytes = codec().serialize(&restored).unwrap();
+        assert_eq!(
+            decode_payload(&new_bytes).unwrap().presentation,
+            restored.presentation
+        );
+    }
+
+    #[test]
+    fn old_v3_keys_raw_and_wrapped_load_without_rewriting_and_new_v4_takes_precedence() {
+        for wrapped in [false, true] {
+            let root = test_root("v3-key-migration");
+            fs::create_dir_all(&root).unwrap();
+            let new = compressed_example();
+            let old = LegacySnapshot {
+                format: LEGACY_FORMAT,
+                target: new.target.clone(),
+                anchor_script: new.anchor_script.clone(),
+                anchor_pc: new.anchor_pc,
+                anchor_next_pc: new.anchor_next_pc,
+                core: new.core.clone(),
+                host: new.host.clone(),
+                journal: new.journal.clone(),
+                events: vec![
+                    "N\told name".into(),
+                    "H\told history".into(),
+                    "GAL\t7,8".into(),
+                ],
+            };
+            let raw = codec().serialize(&old).unwrap();
+            let payload = if wrapped {
+                let journal = codec().serialize(&old.journal).unwrap();
+                let suffix_length = codec().serialized_size(&old.events).unwrap() as usize;
+                let prefix_length = raw.len() - journal.len() - suffix_length;
+                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+                encoder.write_all(&journal).unwrap();
+                let compressed = encoder.finish().unwrap();
+                let mut payload = Vec::new();
+                for length in [raw.len(), prefix_length, journal.len(), compressed.len()] {
+                    payload.extend_from_slice(&(length as u64).to_le_bytes());
+                }
+                payload.extend_from_slice(&raw[..prefix_length]);
+                payload.extend_from_slice(&compressed);
+                payload.extend_from_slice(&raw[prefix_length + journal.len()..]);
+                payload
+            } else {
+                raw
+            };
+            let mut header = [0u8; 48];
+            header[..8].copy_from_slice(if wrapped { JOURNAL_MAGIC } else { MAGIC });
+            header[8..16].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+            let mut hash = Sha256::new();
+            if wrapped {
+                hash.update(&header[..16]);
+            }
+            hash.update(&payload);
+            header[16..].copy_from_slice(&hash.finalize());
+            let old_file = [header.as_slice(), payload.as_slice()].concat();
+            let old_path = cache_path_format(&root, &new.target, LEGACY_FORMAT).unwrap();
+            let new_path = cache_path(&root, &new.target).unwrap();
+            assert_ne!(old_path, new_path);
+            fs::write(&old_path, &old_file).unwrap();
+            let migrated = load(&root, &new.target).unwrap().unwrap();
+            assert_eq!(migrated.format, FORMAT);
+            assert_eq!(
+                migrated.presentation,
+                HostState::from_events(&old.events).unwrap()
+            );
+            assert_eq!(migrated.core, old.core);
+            assert_eq!(
+                codec().serialize(&migrated.host).unwrap(),
+                codec().serialize(&old.host).unwrap()
+            );
+            assert_eq!(
+                codec().serialize(&migrated.journal).unwrap(),
+                codec().serialize(&old.journal).unwrap()
+            );
+            assert_eq!(fs::read(&old_path).unwrap(), old_file);
+            assert!(!new_path.exists());
+            store(&root, &new).unwrap();
+            assert_eq!(
+                load(&root, &new.target).unwrap().unwrap().presentation,
+                new.presentation
+            );
+            assert_eq!(fs::read(&old_path).unwrap(), old_file);
+            // Both generations participate in the same live-record lifecycle.
+            let live =
+                set_live_records(&root, std::slice::from_ref(&new.target.record_id)).unwrap();
+            assert_eq!(prune_generation(&root, live).unwrap(), 0);
+            let removed = set_live_records(&root, &[]).unwrap();
+            assert_eq!(prune_generation(&root, removed).unwrap(), 2);
+            fs::remove_dir(&root).unwrap();
+        }
     }
 
     #[test]
@@ -783,7 +920,7 @@ mod tests {
             journal: crate::replay_journal::Journal::new_session("", true)
                 .unwrap()
                 .prefix(),
-            events: vec!["H\tprior page".into()],
+            presentation: HostState::from_events(&["H\tprior page".into()]).unwrap(),
             host: HostAnchor {
                 window: None,
                 last_text: None,
@@ -892,7 +1029,7 @@ mod tests {
         assert_eq!(stages[2].1, stages[1].1);
         assert_eq!(restored.target, snapshot.target);
         assert_eq!(restored.core, snapshot.core);
-        assert_eq!(restored.events, snapshot.events);
+        assert_eq!(restored.presentation, snapshot.presentation);
         let mut bytes = fs::read(&path).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 1;

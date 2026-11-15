@@ -1,13 +1,16 @@
+use crate::host_state::HostState;
 use std::{
     cell::{Cell, RefCell},
     sync::mpsc,
 };
 
+#[cfg(test)]
 const PREFIX_MAX_EVENTS: usize = 1024;
 
 pub(crate) struct QuietEvents {
     pub(crate) inner: mpsc::SyncSender<(String, Option<advhd_probe::Frame>)>,
     pub(crate) quiet: Cell<bool>,
+    pub(crate) base_host_state: RefCell<HostState>,
     pub(crate) state_events: RefCell<Vec<String>>,
     pub(crate) history_speaker: RefCell<String>,
 }
@@ -34,8 +37,24 @@ impl QuietEvents {
     pub(crate) fn state_cursor(&self) -> usize {
         self.state_events.borrow().len()
     }
-    pub(crate) fn state_prefix(&self, cursor: usize) -> Vec<String> {
-        self.state_events.borrow()[..cursor].to_vec()
+    pub(crate) fn state_prefix(&self, cursor: usize) -> Result<HostState, String> {
+        let mut state = self.base_host_state.borrow().clone();
+        for event in &self.state_events.borrow()[..cursor] {
+            state.apply(event)?;
+        }
+        Ok(state)
+    }
+    /// Install both the host projection and the baseline for later snapshots.
+    /// This transport has no frame and leaves the normal restore target pending.
+    pub(crate) fn restore_host_state(
+        &self,
+        state: HostState,
+    ) -> Result<(), mpsc::SendError<(String, Option<advhd_probe::Frame>)>> {
+        let wire = state.encode_wire();
+        *self.history_speaker.borrow_mut() = state.speaker.clone();
+        *self.base_host_state.borrow_mut() = state;
+        self.state_events.borrow_mut().clear();
+        self.inner.send((wire, None))
     }
     /// Only for optional presentation frames; capture and transition state must
     /// always call the full renderer. The preparation result never enters a queue.
@@ -74,6 +93,7 @@ impl QuietEvents {
 
     /// Restore transport only: preserve each event and its order, bounding both
     /// the queue memory and the amount of work exposed to one Android poll.
+    #[cfg(test)]
     pub(crate) fn send_prefix(
         &self,
         prefix: &[String],
@@ -209,6 +229,7 @@ mod tests {
             QuietEvents {
                 inner,
                 quiet: Cell::new(quiet),
+                base_host_state: RefCell::new(HostState::default()),
                 state_events: RefCell::new(Vec::new()),
                 history_speaker: RefCell::new(String::new()),
             },
@@ -337,45 +358,42 @@ mod tests {
     }
 
     #[test]
-    fn live_text_history_replays_as_h_then_next_text_once_without_exposing_prior_t() {
-        let (tx, rx) = mpsc::sync_channel(8);
-        let source = QuietEvents {
-            inner: tx,
-            quiet: Cell::new(false),
-            state_events: RefCell::new(Vec::new()),
-            history_speaker: RefCell::new(String::new()),
-        };
-        let first = "T\t0\t7\ttrue\tS\tfalse\t\tfirst\tpart\nline";
-        let next = "T\t1\t9\ttrue\tS\tfalse\t\tsecond";
+    fn restored_base_retains_history_speaker_and_followup_snapshot_once() {
+        let (source, rx) = make_events(8, false);
         source.send(("N\tname".into(), None)).unwrap();
-        source.send((first.into(), None)).unwrap();
+        source
+            .send(("T\t0\t7\ttrue\tS\tfalse\t\tfirst\tpart\nline".into(), None))
+            .unwrap();
         let cursor = source.state_cursor();
-        // The next pretext anchor excludes next T; encode freezes this cursor.
-        let prefix = source.state_prefix(cursor);
-        assert_eq!(prefix, ["N\tname", "H\tname\nfirst\tpart\nline"]);
-        assert_eq!(
-            rx.try_iter().map(|event| event.0).collect::<Vec<_>>(),
-            ["N\tname", first]
-        );
-        let (tx, rx) = mpsc::sync_channel(8);
-        let restored = QuietEvents {
-            inner: tx,
-            quiet: Cell::new(false),
-            state_events: RefCell::new(Vec::new()),
-            history_speaker: RefCell::new(String::new()),
-        };
-        for event in prefix {
-            restored.send((event, None)).unwrap();
-        }
+        let base = source.state_prefix(cursor).unwrap();
+        assert_eq!(base.history, ["name\nfirst\tpart\nline"]);
+        assert_eq!(rx.try_iter().count(), 2);
+        let (restored, rx) = make_events(8, true);
+        restored.restore_host_state(base.clone()).unwrap();
+        let (wire, frame) = rx.try_recv().unwrap();
+        assert_eq!(wire, base.encode_wire());
+        assert!(frame.is_none());
+        assert_eq!(restored.state_cursor(), 0);
+        assert_eq!(restored.state_prefix(0).unwrap(), base);
+        restored.quiet.set(false);
+        let next = "T\t1\t9\ttrue\tS\tfalse\t\tsecond";
         restored.send((next.into(), None)).unwrap();
+        assert_eq!(rx.try_recv().unwrap().0, next);
+        let frozen = restored.state_cursor();
+        restored.send(("I".into(), None)).unwrap();
+        let next_state = restored.state_prefix(frozen).unwrap();
         assert_eq!(
-            rx.try_iter().map(|event| event.0).collect::<Vec<_>>(),
-            ["N\tname", "H\tname\nfirst\tpart\nline", next]
+            next_state.history,
+            ["name\nfirst\tpart\nline", "name\nsecond"]
         );
-        assert_eq!(
-            restored.state_prefix(restored.state_cursor()),
-            ["N\tname", "H\tname\nfirst\tpart\nline", "H\tname\nsecond"]
-        );
+        assert!(restored
+            .state_prefix(restored.state_cursor())
+            .unwrap()
+            .history
+            .is_empty());
+        let (again, _again_rx) = make_events(1, false);
+        again.restore_host_state(next_state.clone()).unwrap();
+        assert_eq!(again.state_prefix(0).unwrap(), next_state);
     }
     #[test]
     fn quiet_text_does_not_duplicate_journal_h_and_history_clear_resets_name() {
@@ -383,6 +401,7 @@ mod tests {
         let events = QuietEvents {
             inner: tx,
             quiet: Cell::new(true),
+            base_host_state: RefCell::new(HostState::default()),
             state_events: RefCell::new(Vec::new()),
             history_speaker: RefCell::new(String::new()),
         };
@@ -396,8 +415,14 @@ mod tests {
         let visible = "T\t1\t9\ttrue\tS\tfalse\t\tvisible";
         events.send((visible.into(), None)).unwrap();
         assert_eq!(
-            events.state_prefix(events.state_cursor()),
-            ["N\told", "H\told\nquiet", "I", "H\tvisible"]
+            events.state_prefix(events.state_cursor()).unwrap(),
+            HostState::from_events(&[
+                "N\told".into(),
+                "H\told\nquiet".into(),
+                "I".into(),
+                "H\tvisible".into()
+            ])
+            .unwrap()
         );
         assert_eq!(
             rx.try_iter().map(|event| event.0).collect::<Vec<_>>(),
@@ -412,6 +437,7 @@ mod tests {
             let events = QuietEvents {
                 inner: tx,
                 quiet: Cell::new(initially_quiet),
+                base_host_state: RefCell::new(HostState::default()),
                 state_events: RefCell::new(Vec::new()),
                 history_speaker: RefCell::new(String::new()),
             };
@@ -427,6 +453,7 @@ mod tests {
         let events = QuietEvents {
             inner: tx,
             quiet: Cell::new(false),
+            base_host_state: RefCell::new(HostState::default()),
             state_events: RefCell::new(Vec::new()),
             history_speaker: RefCell::new(String::new()),
         };
@@ -448,12 +475,13 @@ mod tests {
         let events = QuietEvents {
             inner: tx,
             quiet: Cell::new(true),
+            base_host_state: RefCell::new(HostState::default()),
             state_events: RefCell::new(Vec::new()),
             history_speaker: RefCell::new(String::new()),
         };
         for event in [
             "H\tprevious",
-            "A\tslot\tarchive\ttrack",
+            "A\tslot\tBgm.arc\t0\t10\t-1\t1000\t0\t0\t0\t2\t0",
             "AV\tslot\t700\t30",
             "I",
         ] {
@@ -463,13 +491,14 @@ mod tests {
         events.send(("F\tslot\t20".into(), None)).unwrap();
         events.send(("H\tlater".into(), None)).unwrap();
         assert_eq!(
-            events.state_prefix(cursor),
-            [
-                "H\tprevious",
-                "A\tslot\tarchive\ttrack",
-                "AV\tslot\t700\t30",
-                "I"
-            ]
+            events.state_prefix(cursor).unwrap(),
+            HostState::from_events(&[
+                "H\tprevious".into(),
+                "A\tslot\tBgm.arc\t0\t10\t-1\t1000\t0\t0\t0\t2\t0".into(),
+                "AV\tslot\t700\t30".into(),
+                "I".into()
+            ])
+            .unwrap()
         );
         assert_eq!(events.state_cursor(), 6);
     }
@@ -479,6 +508,7 @@ mod tests {
         let events = QuietEvents {
             inner: tx,
             quiet: Cell::new(true),
+            base_host_state: RefCell::new(HostState::default()),
             state_events: RefCell::new(Vec::new()),
             history_speaker: RefCell::new(String::new()),
         };
@@ -501,6 +531,7 @@ mod tests {
         let events = QuietEvents {
             inner: tx,
             quiet: Cell::new(true),
+            base_host_state: RefCell::new(HostState::default()),
             state_events: RefCell::new(Vec::new()),
             history_speaker: RefCell::new(String::new()),
         };
@@ -517,6 +548,7 @@ mod tests {
         let events = QuietEvents {
             inner: tx,
             quiet: Cell::new(true),
+            base_host_state: RefCell::new(HostState::default()),
             state_events: RefCell::new(Vec::new()),
             history_speaker: RefCell::new(String::new()),
         };
