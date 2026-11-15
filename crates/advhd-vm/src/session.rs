@@ -105,6 +105,12 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         )
     }
 
+    /// Gallery closeGallery(2) enters replay with DISABLEDATA already set.
+    /// This is independent of DisableSC's gesture flag and backup toggle.
+    pub fn set_data_disabled(&mut self, disabled: bool) {
+        self.shortcuts.data_disabled = disabled;
+    }
+
     pub fn depth(&self) -> usize {
         self.frames.len()
     }
@@ -160,7 +166,11 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             return Ok(ScriptStepOutcome::Control(StepOutcome::AtEndOfBody));
         };
         match instruction.opcode {
-            0xfd if self.control.program.origin.as_deref() == Some("MAINMENU") => {
+            0xfd if matches!(
+                self.control.program.origin.as_deref(),
+                Some("MAINMENU" | "REPLAY_EXE")
+            ) =>
+            {
                 self.control.pc = instruction.next_pc;
                 Ok(ScriptStepOutcome::NativeSnapshotResetRequested)
             }
@@ -482,6 +492,31 @@ mod lua_callback_tests {
             ));
             assert_eq!(vm.location().pc, 0);
         }
+    }
+
+    #[test]
+    fn replay_reset_preserves_data_restriction_and_variable_snapshot() {
+        let program = NativeProgram::decode(&[0xfd, 0x19], 2)
+            .unwrap()
+            .with_origin("REPLAY_EXE".into());
+        let mut vm = NativeScriptVm::new(
+            NativeControlVm::with_numbers(&program, vec![true; 128], vec![18.0; 111], 0).unwrap(),
+            2,
+        );
+        vm.set_data_disabled(true);
+        let before = vm.clone();
+        assert_eq!(vm.shortcut_restrictions(), (false, true));
+        assert_eq!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::NativeSnapshotResetRequested
+        );
+        assert_eq!(vm.control().numbers(), before.control().numbers());
+        assert_eq!(vm.control().flags(), before.control().flags());
+        assert_eq!(before.location().pc, 0);
+        assert!(matches!(
+            vm.step(|_| None).unwrap(),
+            ScriptStepOutcome::AutoSaveRequested { enabled: false, .. }
+        ));
     }
 
     #[test]

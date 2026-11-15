@@ -89,6 +89,7 @@ class MainActivity : Activity() {
     private external fun nativeSystemArtwork(root: String, title: Boolean): IntArray
     private external fun nativeMenu(root: String, title: Boolean): IntArray
     private external fun nativeGalleryOpen(root: String, flags: String): String
+    private external fun nativeGalleryResumeScene(root: String, flags: String): String
     private external fun nativeGalleryAction(action: Int): String
     private external fun nativeGalleryPointer(kind: Int, x: Float, y: Float): String
     private external fun nativeGalleryFrame(): IntArray
@@ -98,6 +99,7 @@ class MainActivity : Activity() {
     private external fun nativeGalleryFadeSample(duration: Int, elapsed: Int): IntArray
     private external fun nativeGalleryHitMasks(): IntArray
     private external fun nativeGalleryLegacyFlags(flags: String, completed: Boolean): String
+    private external fun nativeStoryReturnKind(entry: String): Int
     private external fun nativeGalleryClose()
 
     private val handler = Handler(Looper.getMainLooper())
@@ -540,11 +542,7 @@ class MainActivity : Activity() {
                                     movie?.volume = movieVolume()
                                     showPage()
                                 }.setNegativeButton("取消") { _, _ -> playSystemCue("cancel") }.showWithMouse(true)
-                            12 -> confirmAction(1, "返回标题？", "返回") {
-                                dialog.dismiss()
-                                clearOpening()
-                                showTitle()
-                            }
+                            12 -> confirmStoryReturn { dialog.dismiss() }
                             13 -> confirmAction(0, "退出游戏？", "退出", ::finish)
                         }
                         return@OriginalMenu
@@ -880,14 +878,31 @@ class MainActivity : Activity() {
             .showWithMouse(true)
     }
 
-    private fun showGallery() {
+    private fun confirmStoryReturn() = confirmStoryReturn {}
+
+    private fun confirmStoryReturn(beforeReturn: () -> Unit) {
+        val kind = nativeStoryReturnKind(if (running) storyEntry else "S1:opening")
+        confirmAction(kind, if (kind == 2) "返回场景回想？" else "返回标题？", "返回") {
+            beforeReturn()
+            clearOpening()
+            if (kind == 2) {
+                showTitleWithMusic(false)
+                showGallery(true)
+                status.text = "AdvHD · 场景回想"
+            } else showTitle()
+        }
+    }
+
+    private fun showGallery() = showGallery(false)
+
+    private fun showGallery(resumeScene: Boolean) {
         if (settingsOpen) return
         nativeEffectSpeed(settings.getInt("effect_speed", 0))
         val root = gameRoot.absolutePath
         val storedFlags = settings.getStringSet("gallery_flags_v1", emptySet()).orEmpty().sorted().joinToString(",")
         val flags = nativeGalleryLegacyFlags(storedFlags, saves.getBoolean(annaCompletionKey(), false))
         if (flags != storedFlags) check(settings.edit().putStringSet("gallery_flags_v1", flags.split(',').filter { it.isNotEmpty() }.toSet()).commit()) { "鉴赏记录保存失败" }
-        val initial = try { nativeGalleryOpen(root, flags) } catch (e: IllegalStateException) {
+        val initial = try { if (resumeScene) nativeGalleryResumeScene(root, flags) else nativeGalleryOpen(root, flags) } catch (e: IllegalStateException) {
             status.text = "鉴赏加载失败：${e.message}"
             return
         }
@@ -952,7 +967,7 @@ class MainActivity : Activity() {
             val entry = launchEntry
             if (entry != null) {
                 try { startStory(null, "", "", 0, "", entry, "", fadingMusic) }
-                catch (e: IllegalStateException) { showTitle(); status.text = "后日谈启动失败：${e.message}" }
+                catch (e: IllegalStateException) { showTitle(); status.text = "鉴赏剧情启动失败：${e.message}" }
             } else {
                 if (restartTitleMusic) audioSlots["systembgm"]?.let(::releaseVoice)
                 showTitleWithMusic(restartTitleMusic)
@@ -1183,7 +1198,7 @@ class MainActivity : Activity() {
         }
         try {
             val choices = saves.getString(checkpointKey(slot, "choices"), "").orEmpty()
-            if (entry != "S1:opening" && savedSample.isNullOrEmpty()) throw IllegalStateException("后日谈存档缺少资源指纹")
+            if (entry != "S1:opening" && savedSample.isNullOrEmpty()) throw IllegalStateException("鉴赏剧情存档缺少资源指纹")
             val gain = AudioSceneCheckpoint.decode(saves.getString(checkpointKey(slot, "gain_state"), null))
             startStory(pc, script, choices, saves.getInt(checkpointKey(slot, "marker"), 0), journal, entry,
                 if (entry == "S1:opening") "" else savedSample!!, null, gain)
@@ -1288,6 +1303,7 @@ class MainActivity : Activity() {
         messageMenu.alpha = 1f
         messageMenu.isEnabled = true
         dataActionsDisabled = false
+        loadButton.isEnabled = checkpointPc(1) != null
         parallelTextDisplayed = false
         parallelCheckpointPublished = false
         parallelPhaseAvailable = false
@@ -2233,6 +2249,16 @@ class MainActivity : Activity() {
                                 }
                             )
                         }
+                        "RG" -> {
+                            check(restorePc == null) { "读档未到达存档位置即返回场景回想" }
+                            val returnedTitle = nativeBitmap(nativeTakeFrame())
+                            clearOpening()
+                            titleBackground = returnedTitle
+                            showTitleWithMusic(false)
+                            showGallery(true)
+                            status.text = "AdvHD · 场景回想"
+                            return
+                        }
                         "R" -> {
                             check(restorePc == null) { "读档未到达存档位置即返回标题" }
                             val returnedTitle = nativeBitmap(nativeTakeFrame())
@@ -2242,7 +2268,6 @@ class MainActivity : Activity() {
                             titleBackground = returnedTitle
                             showTitle()
                             status.text = "AdvHD · 标题"
-                            loadButton.isEnabled = true
                             return
                         }
                         "D", "E" -> {
@@ -2672,7 +2697,7 @@ class MainActivity : Activity() {
             6 -> if (checkpointPc(0) != null) messageAction(8)
             7 -> messageAction(9)
             8 -> messageAction(10)
-            9 -> confirmAction(1, "返回标题？", "返回") { clearOpening(); showTitle() }
+            9 -> confirmStoryReturn()
             10 -> moveTaskToBack(true)
             12 -> if (dialogueHidden) {
                 dialogueHidden = false

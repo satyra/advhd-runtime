@@ -104,17 +104,21 @@ impl NativeScriptVm<'_, '_> {
         } else {
             AudioStop::Immediate
         };
-        // 4EBC10 has a separate match-all path for exactly "*". Both
-        // 1F and 29 use it for immediate stops. Other regexes stay explicit.
+        // 4EBC10 and 4EC040 both special-case exactly "*" as all names.
+        // A positive-time 1F instead uses 4EB570: "*" stays an exact slot.
+        // Other regexes remain outside the verified matching subset.
         let pattern = if matches!(i.opcode, 0x1f | 0x29)
-            && request == AudioStop::Immediate
+            && (i.opcode == 0x29 || request == AudioStop::Immediate)
             && pattern == [u16::from(b'*')]
         {
             &[]
         } else {
-            if pattern
-                .iter()
-                .any(|&c| c > 127 || b".\\^$*+?()[]{}|".contains(&(c as u8)))
+            if !(i.opcode == 0x1f
+                && matches!(request, AudioStop::Fade { .. })
+                && pattern == [u16::from(b'*')])
+                && pattern
+                    .iter()
+                    .any(|&c| c > 127 || b".\\^$*+?()[]{}|".contains(&(c as u8)))
             {
                 return Err(AudioStopError::UnsupportedPattern { pc });
             }

@@ -131,3 +131,42 @@ fn bgm_stop_uses_pattern_at_zero_and_exact_slot_for_fade() {
         }
     }
 }
+
+#[test]
+fn replay_star_fades_all_sounds_but_bgm_fade_keeps_exact_star_name() {
+    // Original REPLAY_EXE 0x3A and 0x41, including their 0.5-second operand.
+    let code = [0x29, b'*', 0, 0, 0, 0, 0x3f, 0x1f, b'*', 0, 0, 0, 0, 0x3f];
+    let program = NativeProgram::decode(&code, 2).unwrap();
+    let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+    let limits = StringLimits {
+        max_expansions: 1,
+        max_units: 32,
+    };
+    let mut host = Host {
+        fail: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        vm.step_audio_stop(&mut host, limits),
+        Err(AudioStopError::Host(()))
+    ));
+    assert_eq!(vm.control().pc(), 0);
+    assert!(host.calls.is_empty() && host.exact.is_empty());
+    host.fail = false;
+    vm.step_audio_stop(&mut host, limits).unwrap();
+    assert_eq!(host.calls, [(vec![], AudioStop::Fade { ticks: 500 })]);
+    assert!(host.exact.is_empty());
+    assert_eq!(vm.control().pc(), 7);
+    host.fail = true;
+    assert!(matches!(
+        vm.step_audio_stop(&mut host, limits),
+        Err(AudioStopError::Host(()))
+    ));
+    assert_eq!(vm.control().pc(), 7);
+    assert!(host.exact.is_empty());
+    host.fail = false;
+    vm.step_audio_stop(&mut host, limits).unwrap();
+    assert_eq!(host.exact, [(vec![u16::from(b'*')], 500)]);
+    assert_eq!(host.calls.len(), 1);
+    assert_eq!(vm.control().pc(), code.len());
+}

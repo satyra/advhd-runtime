@@ -18,6 +18,7 @@ pub struct GalleryScreen {
     pub title: gallery::GalleryTitleMetadata,
     pub tab: u8,
     pub page: u8,
+    pub scene_page: u8,
     pub playing: Option<u8>,
     pub flags: BTreeSet<u16>,
     layers: BTreeMap<String, MenuLayer>,
@@ -44,6 +45,7 @@ impl GalleryScreen {
             title: gallery::gallery_title_metadata(root, &flags)?,
             tab: 1,
             page: 1,
+            scene_page: 1,
             playing: None,
             flags,
             layers: BTreeMap::new(),
@@ -58,6 +60,8 @@ impl GalleryScreen {
                 "CharSel01" => "Sys_AfterSelect.pna",
                 "GalleryCg" => "SYS_GalleryCg.pna",
                 "GalleryBgm" => "SYS_GalleryBGM.pna",
+                "GalleryScene" => "SYS_GalleryReplay.pna",
+                "SYS_SceneThumbnail" => "SYS_GalleryReplay_th.pna",
                 "CgBrowser01" => "SYS_GalleryBrowser.pna",
                 "SYS_CgThumbnail" => "SYS_GalleryCg_th.pna",
                 _ => return Err(format!("Unverified gallery layer {key}")),
@@ -145,13 +149,13 @@ impl GalleryScreen {
         for def in self.title.buttons.clone() {
             buttons.push(self.button(&def, false)?);
         }
-        // Scene replay is excluded; AFTER keeps its original permanent-flag gate.
+        // Preserve the original entry gates, including the independent AFTER flags.
         let enabled = self
             .title
             .enabled
             .iter()
             .copied()
-            .filter(|id| matches!(id, -1 | 1 | 3 | 4))
+            .filter(|id| matches!(id, -1 | 1..=4))
             .collect();
         Ok(GalleryPresentation {
             frame,
@@ -199,7 +203,7 @@ impl GalleryScreen {
     }
 
     pub fn presentation(&mut self) -> Result<GalleryPresentation, String> {
-        self.tab_presentation(self.tab, self.page, self.playing)
+        self.tab_presentation(self.tab, self.page_for(self.tab), self.playing)
     }
 
     pub(crate) fn tab_presentation(
@@ -223,10 +227,7 @@ impl GalleryScreen {
         let mut enabled = Vec::new();
         for def in self.metadata.base_buttons.clone() {
             buttons.push(self.button(&def, def.action == i32::from(tab))?);
-            // The scene-replay tab is deliberately not connected in this task.
-            if def.action != 2 {
-                enabled.push(def.action);
-            }
+            enabled.push(def.action);
         }
         if tab == 1 {
             for def in self.metadata.cg_page_buttons.clone() {
@@ -263,6 +264,41 @@ impl GalleryScreen {
                     enabled.push(def.action);
                 } else {
                     buttons.push(self.button(&def, false)?);
+                }
+            }
+        } else if tab == 2 {
+            for def in self.metadata.scene_page_buttons.clone() {
+                content_actions.push(def.action);
+                buttons.push(self.button(&def, def.action == 100 + i32::from(page))?);
+                enabled.push(def.action);
+            }
+            for def in self.metadata.scene_slot_buttons.clone() {
+                content_actions.push(def.action);
+                let slot = (def.action - 200) as u8;
+                let item = self
+                    .metadata
+                    .scene_items
+                    .iter()
+                    .find(|item| item.page == page && item.slot == slot)
+                    .cloned();
+                if let Some(item) = item {
+                    self.draw_part(&mut frame, "GalleryScene", item.decoration)?;
+                    content.push(self.sprite("GalleryScene", item.decoration)?);
+                    if self.flags.contains(&item.flag) {
+                        let layer = self.layer(&def.layer)?;
+                        layer.initialize(def.hit as usize, false)?;
+                        let bounds = layer.part(def.hit as usize)?.rect;
+                        buttons.push(MenuButton {
+                            action: def.action,
+                            bounds,
+                            normal: self.sprite("SYS_SceneThumbnail", item.thumbnail_off)?,
+                            focused: self.sprite("SYS_SceneThumbnail", item.thumbnail_on)?,
+                            disabled: None,
+                        });
+                        enabled.push(def.action);
+                    } else {
+                        buttons.push(self.button(&def, false)?);
+                    }
                 }
             }
         } else if tab == 3 {
@@ -326,17 +362,39 @@ impl GalleryScreen {
 
     pub fn action(&mut self, action: i32) -> Result<GalleryAction, String> {
         let result = self.resolve_action(action)?;
-        (self.tab, self.page, self.playing) = self.state_after(&result);
+        let (tab, page, playing) = self.state_after(&result);
+        self.apply_state(tab, page, playing);
         Ok(result)
     }
 
+    pub(crate) fn page_for(&self, tab: u8) -> u8 {
+        if tab == 2 {
+            self.scene_page
+        } else {
+            self.page
+        }
+    }
+
+    pub(crate) fn apply_state(&mut self, tab: u8, page: u8, playing: Option<u8>) {
+        self.tab = tab;
+        if tab == 2 {
+            self.scene_page = page
+        } else {
+            self.page = page
+        }
+        self.playing = playing;
+    }
+
     pub(crate) fn state_after(&self, action: &GalleryAction) -> (u8, u8, Option<u8>) {
+        let current_page = self.page_for(self.tab);
         match *action {
-            GalleryAction::Tab(tab) => (tab, self.page, self.playing),
-            GalleryAction::CgPage(page) => (self.tab, page, self.playing),
-            GalleryAction::PlayBgm(index) => (self.tab, self.page, Some(index)),
-            GalleryAction::StopBgm => (self.tab, self.page, None),
-            _ => (self.tab, self.page, self.playing),
+            GalleryAction::Tab(tab) => (tab, self.page_for(tab), self.playing),
+            GalleryAction::CgPage(page) | GalleryAction::ScenePage(page) => {
+                (self.tab, page, self.playing)
+            }
+            GalleryAction::PlayBgm(index) => (self.tab, current_page, Some(index)),
+            GalleryAction::StopBgm => (self.tab, current_page, None),
+            _ => (self.tab, current_page, self.playing),
         }
     }
 
@@ -345,7 +403,7 @@ impl GalleryScreen {
             .metadata
             .base_buttons
             .iter()
-            .any(|b| b.action == action && action != 2)
+            .any(|b| b.action == action)
             || (self.tab == 1
                 && self
                     .metadata
@@ -358,6 +416,18 @@ impl GalleryScreen {
                         && action == 200 + i32::from(g.slot)
                         && self.flags.contains(&g.flag)
                 }))
+            || (self.tab == 2
+                && self
+                    .metadata
+                    .scene_page_buttons
+                    .iter()
+                    .any(|b| b.action == action))
+            || (self.tab == 2
+                && self.metadata.scene_items.iter().any(|item| {
+                    item.page == self.scene_page
+                        && action == 200 + i32::from(item.slot)
+                        && self.flags.contains(&item.flag)
+                }))
             || (self.tab == 3
                 && ((action == 10 && self.playing.is_some())
                     || self.metadata.bgm_tracks.iter().any(|t| {
@@ -366,7 +436,7 @@ impl GalleryScreen {
         if !available {
             return Err(format!("Gallery action {action} is locked or unavailable"));
         }
-        gallery::gallery_action(&self.root, self.tab, self.page, action)
+        gallery::gallery_action(&self.root, self.tab, self.page_for(self.tab), action)
     }
 }
 
@@ -382,7 +452,7 @@ mod tests {
         let mut screen = GalleryScreen::new(root, BTreeSet::new()).unwrap();
         let locked = screen.presentation().unwrap();
         assert_eq!((locked.frame.width, locked.frame.height), (1280, 720));
-        assert!(!locked.enabled.contains(&2));
+        assert!(locked.enabled.contains(&2));
         assert!(!locked.enabled.contains(&201));
         assert!(screen.action(201).is_err());
         screen.flags.extend([1500, 1632, 1030]);

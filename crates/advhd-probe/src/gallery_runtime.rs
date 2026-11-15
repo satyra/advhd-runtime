@@ -9,10 +9,16 @@ use std::{collections::BTreeSet, path::Path};
 #[derive(Clone, Copy)]
 pub struct GalleryPosition {
     pub cg_page: u8,
+    pub scene_page: u8,
+    pub playing: Option<u8>,
 }
 impl Default for GalleryPosition {
     fn default() -> Self {
-        Self { cg_page: 1 }
+        Self {
+            cg_page: 1,
+            scene_page: 1,
+            playing: Some(20),
+        }
     }
 }
 
@@ -21,6 +27,12 @@ pub enum GalleryCommand {
     /// Host stops systembgm with the original 500ms fade, then starts the
     /// original mainmenu AFTER branch with these permanent flags.
     StartAfter {
+        selection: u8,
+        permanent_flags: BTreeSet<u16>,
+        stop_fade_ms: u32,
+    },
+    /// Original Scene callback stops systembgm over 200ms and ends the menu immediately.
+    StartScene {
         selection: u8,
         permanent_flags: BTreeSet<u16>,
         stop_fade_ms: u32,
@@ -69,7 +81,11 @@ impl GalleryRuntime {
         if !(1..=screen.metadata.cg_pages).contains(&position.cg_page) {
             return Err("Invalid remembered CG page".into());
         }
+        if !(1..=screen.metadata.scene_pages).contains(&position.scene_page) {
+            return Err("Invalid remembered Scene page".into());
+        }
         screen.page = position.cg_page;
+        screen.scene_page = position.scene_page;
         // The entry screen selects the next tab; closeGallery preserves
         // variable100 (the CG page) in the running game session.
         screen.playing = Some(20);
@@ -86,9 +102,39 @@ impl GalleryRuntime {
             command,
         ))
     }
+    /// MAINMENU reopens openGallery(2) after Scene, retaining variable101 and
+    /// variable120 (GalleryBgmStop(false) deliberately leaves that variable alone).
+    pub fn resume_scene(
+        root: &Path,
+        flags: BTreeSet<u16>,
+        position: GalleryPosition,
+    ) -> Result<(Self, GalleryCommand), String> {
+        let (mut runtime, _) = Self::open(root, flags, position)?;
+        let command = if let Some(playing) = position.playing {
+            GalleryCommand::Enter {
+                music: gallery::gallery_bgm(root, playing, 500)?,
+                stop_fade_ms: 10,
+                transition_ms: 500,
+            }
+        } else {
+            GalleryCommand::Transition(500)
+        };
+        runtime.presentation =
+            runtime
+                .screen
+                .tab_presentation(2, position.scene_page, position.playing)?;
+        runtime
+            .screen
+            .apply_state(2, position.scene_page, position.playing);
+        runtime.entry = false;
+        Ok((runtime, command))
+    }
+
     pub fn position(&self) -> GalleryPosition {
         GalleryPosition {
             cg_page: self.screen.page,
+            scene_page: self.screen.scene_page,
+            playing: self.screen.playing,
         }
     }
     pub fn wheel(&mut self, amount: f32) -> Result<GalleryCommand, String> {
@@ -141,9 +187,11 @@ impl GalleryRuntime {
                         stop_fade_ms: 10,
                         transition_ms: 500,
                     };
-                    self.presentation =
-                        self.screen
-                            .tab_presentation(tab, self.screen.page, Some(playing))?;
+                    self.presentation = self.screen.tab_presentation(
+                        tab,
+                        self.screen.page_for(tab),
+                        Some(playing),
+                    )?;
                     self.entry = false;
                     self.screen.tab = tab;
                     self.screen.playing = Some(playing);
@@ -191,6 +239,19 @@ impl GalleryRuntime {
                     }
                     return Ok(result);
                 }
+                GalleryAction::OpenScene(selection) => {
+                    crate::scene_replay::scene_replay_launch_plan(&self.screen.root, selection)?;
+                    crate::read_streamed_resource(
+                        &self.screen.root.join("Graphic.arc"),
+                        "BLACK.PNG",
+                    )
+                    .map_err(|error| format!("Scene Graphic.arc/BLACK.PNG: {error}"))?;
+                    return Ok(GalleryCommand::StartScene {
+                        selection,
+                        permanent_flags: self.screen.flags.clone(),
+                        stop_fade_ms: 200,
+                    });
+                }
                 GalleryAction::PlayBgm(index) => {
                     result =
                         GalleryCommand::Play(gallery::gallery_bgm(&self.screen.root, index, 500)?)
@@ -219,13 +280,16 @@ impl GalleryRuntime {
                 GalleryAction::Tab(tab) if tab != self.screen.tab => {
                     result = GalleryCommand::TabFade(300);
                 }
-                GalleryAction::Tab(_) | GalleryAction::CgPage(_) | GalleryAction::None => {}
+                GalleryAction::Tab(_)
+                | GalleryAction::CgPage(_)
+                | GalleryAction::ScenePage(_)
+                | GalleryAction::None => {}
                 GalleryAction::After => {
                     return Err("AFTER is only available from GalleryTitle".into());
                 }
             }
             self.presentation = self.screen.tab_presentation(tab, page, playing)?;
-            (self.screen.tab, self.screen.page, self.screen.playing) = (tab, page, playing);
+            self.screen.apply_state(tab, page, playing);
         }
         Ok(result)
     }
@@ -313,7 +377,7 @@ impl GalleryRuntime {
                 format!(
                     "原版鉴赏 · tab={} · page={} · playing={}",
                     self.screen.tab,
-                    self.screen.page,
+                    self.screen.page_for(self.screen.tab),
                     self.screen.playing.unwrap_or(0)
                 ),
                 "menu",
@@ -369,7 +433,7 @@ mod tests {
             .unwrap();
         let mut runtime = GalleryRuntime::open(
             &fixture.0,
-            BTreeSet::from([track.flag]),
+            BTreeSet::from([track.flag, 1100]),
             GalleryPosition::default(),
         )
         .unwrap()
@@ -400,6 +464,24 @@ mod tests {
             GalleryCommand::ReturnToEntry { music: None, .. }
         ));
         assert_eq!(runtime.info(), title_info);
+        std::fs::hard_link(root.join("Bgm.arc"), &bgm)
+            .or_else(|_| std::fs::copy(root.join("Bgm.arc"), &bgm).map(|_| ()))
+            .unwrap();
+        runtime.action(2).unwrap();
+        let scene_info = runtime.info();
+        let scene_frame = runtime.presentation.frame.argb.clone();
+        assert!(
+            runtime.action(201).is_err(),
+            "missing Scene scripts must reject before menu closes"
+        );
+        for name in ["Rio.arc", "Rio1.arc"] {
+            std::fs::hard_link(root.join(name), fixture.0.join(name))
+                .or_else(|_| std::fs::copy(root.join(name), fixture.0.join(name)).map(|_| ()))
+                .unwrap();
+        }
+        assert!(matches!(runtime.action(201), Err(error) if error.contains("BLACK.PNG")));
+        assert_eq!(runtime.info(), scene_info);
+        assert_eq!(runtime.presentation.frame.argb, scene_frame);
     }
 
     #[test]
@@ -580,5 +662,78 @@ mod tests {
                 _ => panic!("Expected original AFTER selection"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires original licensed gallery resources"]
+    fn original_scene_dispatch_page_memory_and_resume() {
+        let archive = std::env::var_os("ADVHD_ARCHIVE_PATH").unwrap();
+        let root = Path::new(&archive).parent().unwrap();
+        let flags = BTreeSet::from([1117, 1030]);
+        let (mut runtime, _) =
+            GalleryRuntime::open(root, flags.clone(), GalleryPosition::default()).unwrap();
+        assert!(runtime.presentation.enabled.contains(&2));
+        assert!(matches!(
+            runtime.action(2).unwrap(),
+            GalleryCommand::Enter {
+                transition_ms: 500,
+                ..
+            }
+        ));
+        assert!(runtime.action(201).is_err());
+        runtime.action(102).unwrap();
+        assert!(runtime.presentation.enabled.contains(&206));
+        assert!(!runtime.presentation.enabled.contains(&207));
+        runtime.action(1).unwrap();
+        runtime.action(108).unwrap();
+        runtime.action(3).unwrap();
+        runtime.action(301).unwrap();
+        runtime.action(2).unwrap();
+        assert_eq!(runtime.position().cg_page, 8);
+        assert_eq!(runtime.position().scene_page, 2);
+        assert_eq!(runtime.position().playing, Some(1));
+        match runtime.action(206).unwrap() {
+            GalleryCommand::StartScene {
+                selection,
+                permanent_flags,
+                stop_fade_ms,
+            } => {
+                assert_eq!(selection, 18);
+                assert_eq!(permanent_flags, flags);
+                assert_eq!(stop_fade_ms, 200);
+            }
+            _ => panic!("Expected original Scene dispatch"),
+        }
+        let position = runtime.position();
+        let (mut resumed, command) =
+            GalleryRuntime::resume_scene(root, flags.clone(), position).unwrap();
+        assert!(matches!(
+            command,
+            GalleryCommand::Enter {
+                transition_ms: 500,
+                ..
+            }
+        ));
+        assert!(resumed.presentation.enabled.contains(&206));
+        assert_eq!(resumed.position().playing, Some(1));
+        assert!(matches!(
+            resumed.action(13).unwrap(),
+            GalleryCommand::ReturnToEntry { .. }
+        ));
+        assert_eq!(resumed.info().lines().nth(1), Some("title"));
+        let (_, command) = GalleryRuntime::resume_scene(
+            root,
+            flags,
+            GalleryPosition {
+                playing: None,
+                ..position
+            },
+        )
+        .unwrap();
+        assert!(matches!(command, GalleryCommand::Transition(500)));
     }
 }

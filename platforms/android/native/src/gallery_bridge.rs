@@ -27,6 +27,17 @@ fn command_event(command: GalleryCommand) -> String {
             };
             format!("START\t{}\tsystembgm\t{stop_fade_ms}", entry.encode())
         }
+        GalleryCommand::StartScene {
+            selection,
+            permanent_flags,
+            stop_fade_ms,
+        } => {
+            let entry = advhd_probe::StoryEntry::Scene {
+                selection,
+                permanent_flags: permanent_flags.into_iter().collect(),
+            };
+            format!("START\t{}\tsystembgm\t{stop_fade_ms}", entry.encode())
+        }
         GalleryCommand::ReturnToEntry {
             music,
             transition_ms,
@@ -139,6 +150,29 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGalleryOpen(
             .collect::<Result<BTreeSet<_>, _>>()?;
         let (gallery, command) =
             GalleryRuntime::open(Path::new(&root), flags, POSITION.with(|p| *p.borrow()))?;
+        CURRENT.with(|state| *state.borrow_mut() = Some(gallery));
+        let event = command_event(command);
+        Ok(event)
+    })();
+    string_result(&mut env, result)
+}
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGalleryResumeScene(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    flags: JString,
+) -> jstring {
+    let result = (|| {
+        let root: String = env.get_string(&root).map_err(|e| e.to_string())?.into();
+        let flags: String = env.get_string(&flags).map_err(|e| e.to_string())?.into();
+        let flags = flags
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<u16>().map_err(|e| e.to_string()))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let (gallery, command) =
+            GalleryRuntime::resume_scene(Path::new(&root), flags, POSITION.with(|p| *p.borrow()))?;
         CURRENT.with(|state| *state.borrow_mut() = Some(gallery));
         let event = command_event(command);
         Ok(event)
@@ -281,5 +315,40 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeGalleryFadeSample
             throw(&mut env, error);
             std::ptr::null_mut()
         }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStoryReturnKind(
+    mut env: JNIEnv,
+    _: JObject,
+    entry: JString,
+) -> jint {
+    let result = (|| {
+        let entry: String = env.get_string(&entry).map_err(|e| e.to_string())?.into();
+        Ok::<_, String>(advhd_probe::StoryEntry::parse(&entry)?.return_confirmation_kind())
+    })();
+    match result {
+        Ok(kind) => kind,
+        Err(error) => {
+            throw(&mut env, error);
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+mod scene_command_tests {
+    use super::*;
+    #[test]
+    fn scene_launch_retains_unlock_snapshot_and_original_fade() {
+        let event = command_event(GalleryCommand::StartScene {
+            selection: 18,
+            permanent_flags: BTreeSet::from([1100, 1117, 3999]),
+            stop_fade_ms: 200,
+        });
+        assert_eq!(event, "START\tS1:scene:18:1100,1117,3999\tsystembgm\t200");
+        let entry = advhd_probe::StoryEntry::parse(event.split('\t').nth(1).unwrap()).unwrap();
+        assert_eq!(entry.return_confirmation_kind(), 2);
     }
 }

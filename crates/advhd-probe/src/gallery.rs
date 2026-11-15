@@ -37,6 +37,16 @@ pub struct GalleryBgmTrack {
     pub flag: u16,
     pub resource: String,
 }
+#[derive(Debug, Clone)]
+pub struct GallerySceneItem {
+    pub index: u8,
+    pub flag: u16,
+    pub page: u8,
+    pub slot: u8,
+    pub thumbnail_on: i32,
+    pub thumbnail_off: i32,
+    pub decoration: i32,
+}
 #[derive(Debug)]
 pub struct GalleryMetadata {
     pub base_buttons: Vec<GalleryButton>,
@@ -47,12 +57,18 @@ pub struct GalleryMetadata {
     pub cg_groups: Vec<GalleryCgGroup>,
     pub bgm_tracks: Vec<GalleryBgmTrack>,
     pub cg_pages: u8,
+    pub scene_pages: u8,
+    pub scene_page_buttons: Vec<GalleryButton>,
+    pub scene_slot_buttons: Vec<GalleryButton>,
+    pub scene_items: Vec<GallerySceneItem>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum GalleryAction {
     After,
     Tab(u8),
     CgPage(u8),
+    ScenePage(u8),
+    OpenScene(u8),
     OpenCg(u16),
     PlayBgm(u8),
     StopBgm,
@@ -105,16 +121,29 @@ pub fn gallery_metadata(root: &Path) -> Result<GalleryMetadata, String> {
  cclass={lua_Layers={create=function()return {initSubLayer=empty}end}}
  cfunc={LegacyGame__lua_GetVariable=function()return 0 end}
  g_Menu={GalleryMenu={ptr=s}}
- GalleryCgMenu(s); GalleryBgmMenu(s)
+ GalleryCgMenu(s); GalleryBgmMenu(s); GallerySceneMenu(s)
  originalInitGallery(s,0);baseCount=#calls
  s:InitCgButton('GalleryCg');cgCount=#calls
  s:InitBgmButton('GalleryBgm');bgmCount=#calls
+ s:InitSceneButton('GalleryScene');sceneCount=#calls
+ sceneItems={}
+ cfunc.LegacyGame__lua_GetFlag=function(k)sceneFlag=k;return true end
+ for page=1,s.SceneMenu.PageMax do
+  for slot=1,s.SceneMenu.ThAllMax do
+   if s:GetSceneFlag(page,slot)~=-1 then
+    local on,off=s:GetReplayThumbnailOnOff(page,slot)
+    local _,deco=s:SceneThDeco(slot)
+    sceneItems[#sceneItems+1]={s:GetReplayRetNo(page,slot),sceneFlag,page,slot,on,off,deco}
+   end
+  end
+ end
  originalInitBrowser(s)
  "#).exec().map_err(|e|e.to_string())?;
     let rows: Table = env.get("calls").map_err(|e| e.to_string())?;
     let base_count: usize = env.get("baseCount").map_err(|e| e.to_string())?;
     let cg_count: usize = env.get("cgCount").map_err(|e| e.to_string())?;
     let bgm_count: usize = env.get("bgmCount").map_err(|e| e.to_string())?;
+    let scene_count: usize = env.get("sceneCount").map_err(|e| e.to_string())?;
     let mut metadata = GalleryMetadata {
         base_buttons: vec![],
         cg_page_buttons: vec![],
@@ -124,6 +153,10 @@ pub fn gallery_metadata(root: &Path) -> Result<GalleryMetadata, String> {
         cg_groups: vec![],
         bgm_tracks: vec![],
         cg_pages: 8,
+        scene_pages: 2,
+        scene_page_buttons: vec![],
+        scene_slot_buttons: vec![],
+        scene_items: vec![],
     };
     for (i, row) in rows.sequence_values::<Table>().enumerate() {
         let row = row.map_err(|e| e.to_string())?;
@@ -133,6 +166,7 @@ pub fn gallery_metadata(root: &Path) -> Result<GalleryMetadata, String> {
             "GalleryBase" => "SYS_GalleryBase.pna",
             "GalleryCg" => "SYS_GalleryCg.pna",
             "GalleryBgm" => "SYS_GalleryBGM.pna",
+            "GalleryScene" => "SYS_GalleryReplay.pna",
             "CgBrowser01" => "SYS_GalleryBrowser.pna",
             _ => return Err(format!("Unverified gallery layer {layer}")),
         }
@@ -163,9 +197,28 @@ pub fn gallery_metadata(root: &Path) -> Result<GalleryMetadata, String> {
             }
         } else if i < bgm_count {
             metadata.bgm_buttons.push(b)
+        } else if i < scene_count {
+            if b.action < 200 {
+                metadata.scene_page_buttons.push(b)
+            } else {
+                metadata.scene_slot_buttons.push(b)
+            }
         } else {
             metadata.browser_buttons.push(b)
         }
+    }
+    let scene_items: Table = env.get("sceneItems").map_err(|e| e.to_string())?;
+    for row in scene_items.sequence_values::<Table>() {
+        let row = row.map_err(|e| e.to_string())?;
+        metadata.scene_items.push(GallerySceneItem {
+            index: row.get(1).map_err(|e| e.to_string())?,
+            flag: row.get(2).map_err(|e| e.to_string())?,
+            page: row.get(3).map_err(|e| e.to_string())?,
+            slot: row.get(4).map_err(|e| e.to_string())?,
+            thumbnail_on: row.get(5).map_err(|e| e.to_string())?,
+            thumbnail_off: row.get(6).map_err(|e| e.to_string())?,
+            decoration: row.get(7).map_err(|e| e.to_string())?,
+        });
     }
     let mut keys = Vec::new();
     for (prefix, count) in [
@@ -224,11 +277,15 @@ pub fn gallery_action(
     action: i32,
 ) -> Result<GalleryAction, String> {
     let bytes = verified(root)?;
-    if ![1, 3].contains(&tab) || !(1..=8).contains(&page) {
+    if ![1, 2, 3].contains(&tab) || !(1..=if tab == 2 { 2 } else { 8 }).contains(&page) {
         return Err(format!("Unverified gallery state tab={tab} page={page}"));
     }
-    let supported = matches!(action, 0 | 1 | 3 | 10..=13)
+    let supported = matches!(action, 0 | 1 | 2 | 3 | 10..=13)
         || tab == 1 && matches!(action,101..=108|120|121|201..=212)
+        || tab == 2
+            && (matches!(action, 101..=102 | 120 | 121)
+                || (201..=212).contains(&action)
+                    && (i32::from(page) - 1) * 12 + action - 200 <= 18)
         || tab == 3 && matches!(action, 301..=322);
     if !supported {
         return Err(format!("Unverified gallery action {action}"));
@@ -241,23 +298,27 @@ pub fn gallery_action(
  cclass={lua_Layers={create=function()return {rtSnap=empty}end}}
  cfunc={LegacyGame__lua_SetVariable=function(k,v)vars[k]=v end}
  function openConfirm()resultKind=7 end
- s={CgMenu={ThAllMax=12},MenuButton={},BT_DataBace={},
+ s={CgMenu={ThAllMax=12},SceneMenu={ThAllMax=12},MenuButton={},BT_DataBace={},
  CGPageInit=function(self,n)resultKind=2;resultIndex=n end,
+ ScenePageInit=function(self,n)resultKind=9;resultIndex=n end,
  GallerySetBgmButton=function(self,n)resultKind=4;resultIndex=n end,
  BGMPageInit=empty,
  initPageGallery=function(self,n)resultKind=1;resultIndex=n end,
  GalleryBgmStop=function()resultKind=5 end,
  PlayTitleSound=empty,
- closeGallery=function()if vars[99]==1 then resultKind=3;resultIndex=vars[105] elseif vars[99]==-1 then resultKind=6 else resultKind=8 end end}
+ closeGallery=function()if vars[99]==1 then resultKind=3;resultIndex=vars[105] elseif vars[99]==2 then resultKind=10;resultIndex=vars[110] elseif vars[99]==-1 then resultKind=6 else resultKind=8 end end}
  "#).exec().map_err(|e|e.to_string())?;
     let info = lua.create_table().map_err(|e| e.to_string())?;
     info.set("Page", tab).map_err(|e| e.to_string())?;
     info.set("CgPage", page).map_err(|e| e.to_string())?;
+    info.set("ScenePage", page).map_err(|e| e.to_string())?;
     env.set("g_GalleryInfo", info).map_err(|e| e.to_string())?;
     let menu: Table = env.get("s").map_err(|e| e.to_string())?;
     for (name, path) in [
         ("CgButtonJob", vec![4, 1]),
         ("GetCgRetNo", vec![4, 5]),
+        ("SceneButtonJob", vec![5, 1]),
+        ("GetReplayRetNo", vec![5, 5]),
         ("GalleryBgmButtonJob", vec![6, 10]),
     ] {
         menu.set(name, function(&lua, &bytes, &path, env.clone())?)
@@ -278,6 +339,8 @@ pub fn gallery_action(
         6 => GalleryAction::Back,
         7 => GalleryAction::Quit,
         8 => GalleryAction::Title,
+        9 if (1..=2).contains(&index) => GalleryAction::ScenePage(index as u8),
+        10 if (1..=18).contains(&index) => GalleryAction::OpenScene(index as u8),
         _ => {
             return Err(format!(
                 "Original gallery callback outside verified range kind={kind} index={index}"
@@ -524,12 +587,9 @@ pub fn gallery_title_action(root: &Path, action: i32) -> Result<GalleryAction, S
         .map_err(|e| e.to_string())?;
     let destination: i32 = env.get("destination").map_err(|e| e.to_string())?;
     match destination {
-        1 | 3 => Ok(GalleryAction::Tab(destination as u8)),
+        1..=3 => Ok(GalleryAction::Tab(destination as u8)),
         -1 => Ok(GalleryAction::Title),
         4 => Ok(GalleryAction::After),
-        2 => Err(format!(
-            "GalleryTitle destination {destination} is not connected"
-        )),
         _ => Err(format!("Unverified GalleryTitle destination {destination}")),
     }
 }
@@ -558,7 +618,10 @@ mod title_tests {
             gallery_title_action(root, -1).unwrap(),
             GalleryAction::Title
         );
-        assert!(gallery_title_action(root, 2).is_err());
+        assert_eq!(
+            gallery_title_action(root, 2).unwrap(),
+            GalleryAction::Tab(2)
+        );
         assert_eq!(gallery_title_action(root, 4).unwrap(), GalleryAction::After);
         for mask in 0..32 {
             let flags = (1008..=1012)
@@ -566,6 +629,96 @@ mod title_tests {
                 .collect();
             let unlocked = gallery_title_metadata(root, &flags).unwrap();
             assert_eq!(unlocked.enabled.contains(&4), mask != 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires original licensed Script.arc"]
+    fn original_scene_buttons_flags_and_callbacks() {
+        let archive = std::env::var_os("ADVHD_ARCHIVE_PATH").unwrap();
+        let root = Path::new(&archive).parent().unwrap();
+        let metadata = gallery_metadata(root).unwrap();
+        assert_eq!(metadata.scene_pages, 2);
+        assert_eq!(metadata.scene_items.len(), 18);
+        assert_eq!(metadata.scene_page_buttons.len(), 2);
+        assert_eq!(metadata.scene_slot_buttons.len(), 12);
+        for (i, button) in metadata.scene_page_buttons.iter().enumerate() {
+            let shift = 6 * i as i32;
+            assert_eq!(
+                (
+                    button.hit,
+                    button.normal,
+                    button.focused,
+                    button.selected,
+                    button.disabled
+                ),
+                (54 - shift, 54 - shift, 53 - shift, 52 - shift, -1)
+            );
+            assert_eq!(
+                (
+                    button.kind,
+                    button.action,
+                    button.right_action,
+                    button.priority
+                ),
+                (1, 101 + i as i32, 0, 0)
+            );
+        }
+        for (i, button) in metadata.scene_slot_buttons.iter().enumerate() {
+            assert_eq!(
+                (
+                    button.hit,
+                    button.normal,
+                    button.focused,
+                    button.selected,
+                    button.disabled
+                ),
+                (85 - i as i32, -1, -1, -1, -1)
+            );
+            assert_eq!(
+                (
+                    button.kind,
+                    button.action,
+                    button.right_action,
+                    button.priority
+                ),
+                (1, 201 + i as i32, 0, 0)
+            );
+        }
+        for item in &metadata.scene_items {
+            assert_eq!(item.flag, 1099 + u16::from(item.index));
+            assert_eq!(
+                item.thumbnail_on,
+                21 - 14 * i32::from(item.page - 1) - i32::from(item.slot - 1)
+            );
+            assert_eq!(
+                item.thumbnail_off,
+                45 - 14 * i32::from(item.page - 1) - i32::from(item.slot - 1)
+            );
+            assert_eq!(item.decoration, 72 - i32::from(item.slot));
+            assert_eq!(
+                gallery_action(root, 2, item.page, 200 + i32::from(item.slot)).unwrap(),
+                GalleryAction::OpenScene(item.index)
+            );
+        }
+        assert_eq!(
+            gallery_action(root, 1, 8, 2).unwrap(),
+            GalleryAction::Tab(2)
+        );
+        assert_eq!(
+            gallery_action(root, 2, 1, 102).unwrap(),
+            GalleryAction::ScenePage(2)
+        );
+        assert_eq!(
+            gallery_action(root, 2, 2, 101).unwrap(),
+            GalleryAction::ScenePage(1)
+        );
+        for action in 207..=212 {
+            assert!(gallery_action(root, 2, 2, action).is_err());
         }
     }
 }

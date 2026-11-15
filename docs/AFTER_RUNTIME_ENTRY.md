@@ -18,7 +18,7 @@ After先执行 `after_gallery_launch_plan` 对原LegacyGame.lua、mainmenu.ws2�
 
 本机证据 `D:/codex/analysis/round103-numeric-init.txt`；`round103-numeric-init-oracle.py/.json` 通过Unicorn执行原486CB0及40F240等机器码，边界桩只提供allocator/memset/memcpy。allocator故意预填AB，实际结果300个浮点字节全零，包括系统区200..299。
 
-0xFD原处理器是 `46BEA0`，没有参数：清全局state17（5E47F8），清engine+1A90的C++string长度与首字节；仅scene+20组件的vtable+0x0C返回true时清scene+1C。原函数没有释放捕获图像。`round103-fd-handler.txt` 与 `round103-fd-oracle.py/.json` 覆盖SSO/heap字符串及capture存在/不存在四组合。VM仅在MAINMENU源支持该组合，发出 `NativeSnapshotResetRequested`，由Host显式处理，保留scene_snapshot图像与图层，存在capture时调用现有clear_captured_layer，并记录NATIVE_SNAPSHOT_RESET日志。此入口没有执行会启用state17/string的0xFB；0xFB仍不在支持范围，不是通用snapshot实现。FD之后原65遇到capture=false时返回started=false、batch_end=false，按原VM语义直接推进，不启动动画或注册等待；After分支记录完整源PC和转场参数，不注入假捕获来满足Opening的started=true断言。
+0xFD原处理器是 `46BEA0`，没有参数：清全局state17（5E47F8），清engine+1A90的C++string长度与首字节；仅scene+20组件的vtable+0x0C返回true时清scene+1C。原函数没有释放捕获图像。`round103-fd-handler.txt` 与 `round103-fd-oracle.py/.json` 覆盖SSO/heap字符串及capture存在/不存在四组合。VM仅在MAINMENU源支持该组合，发出 `NativeSnapshotResetRequested`，由Host显式处理，保留scene_snapshot图像与图层，存在capture时调用现有clear_captured_layer，并记录NATIVE_SNAPSHOT_RESET日志。此入口没有执行会启用state17/string的0xFA；0xFA/0xFB仍不在支持范围，不是通用snapshot实现。round120复核原注册表与原函数执行纠正了此前的操作码误记：启用state17/string的是0xFA→46BD60；0xFB→46BD80读取布尔写engine+E0，不触state17，详见[SCENE_REPLAY_PARAMETERS](SCENE_REPLAY_PARAMETERS.md)。FD之后原65遇到capture=false时返回started=false、batch_end=false，按原VM语义直接推进，不启动动画或注册等待；After分支记录完整源PC和转场参数，不注入假捕获来满足Opening的started=true断言。
 
 ## 图像路由与永久旗标边界
 

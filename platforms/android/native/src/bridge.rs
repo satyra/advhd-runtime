@@ -66,7 +66,7 @@ fn start(
     journal.validate_restore_target(&restore_script, restore_to as usize, restore_marker as u32)?;
     entry.validate()?;
     let entry_token = entry.encode();
-    let after = entry != advhd_probe::StoryEntry::Opening;
+    let gallery_entry = entry != advhd_probe::StoryEntry::Opening;
     let mut current = session().lock().map_err(|e| e.to_string())?;
     if current.is_some() {
         return Err("Session already running; close this activity before restarting".into());
@@ -207,10 +207,10 @@ fn start(
                 journal
                     .borrow_mut()
                     .observe(&format!("resources:{fingerprint}"));
-                if after {
+                if gallery_entry {
                     assert!(
                         expected_resources.is_empty() || expected_resources == fingerprint,
-                        "AFTER checkpoint resources differ from the saved fingerprint"
+                        "Gallery story checkpoint resources differ from the saved fingerprint"
                     );
                     let _ = events.send((format!("RESOURCE\t{fingerprint}"), None));
                 }
@@ -231,7 +231,7 @@ fn start(
             advhd_probe::Frame,
         )> = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if after {
+            if gallery_entry {
                 journal
                     .borrow_mut()
                     .observe(&format!("entry:{entry_token}"));
@@ -1533,6 +1533,9 @@ fn start(
                         advhd_probe::SceneUpdate::GalleryFlags { .. } => {
                             unreachable!("gallery progress handled before journal")
                         }
+                        advhd_probe::SceneUpdate::SceneGallery { frame } => {
+                            events.send(("RG".into(), Some(frame))).is_ok()
+                        }
                         advhd_probe::SceneUpdate::TitleMenu {
                             completed_anna,
                             frame,
@@ -1783,6 +1786,7 @@ fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
         ClearDialogue => "clear".into(),
         ClearTextHistory => "history-clear".into(),
         ClickVoice(_) => "click-query".into(),
+        SceneGallery { .. } => "scene-gallery".into(),
         TitleMenu { completed_anna, .. } => format!("title:{completed_anna}"),
         Tick(delta) => format!("tick:{delta}"),
         EffectTick(delta) => format!("effect:{delta}"),

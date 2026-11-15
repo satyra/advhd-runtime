@@ -1,5 +1,7 @@
 # 鉴赏菜单与CG浏览调查（round101）
 
+当前Scene已在round120接通；本文早期未接入描述属于历史记录。现状与验收见[Scene参数](SCENE_REPLAY_PARAMETERS.md)及[验收记录](SCENE_REPLAY_VALIDATION_20261115.md)。
+
 适用范围：当前受测非试玩版样本。`menu_gallery.lua` SHA256为`1cdf42d04942770393bd65b3da32a0ca4eb9c15172a90bf02c482151192f3f6c`，`CG_PAGE.ws2`为`2ce1d4845fb525d3d16b5e3e95b765b688c24dbfe2d8526ea12e96ef8e2ecb54`。不同版本拒绝复用未经验证的布局；原字节码、原脚本、图片和商业程序不随项目分发。
 
 ## 证据等级
@@ -56,3 +58,10 @@ CG/BGM分层动画由共享Rust给出时长与透明度，Android保留原图位
 ## round103 AFTER 接入
 
 AFTER入口按原flag1008..1012开放，已接原Sys_AfterSelect八按钮、五角色alpha命中、LU/RU返回及原500ms系统BGM淡出。五角色kind0每张hit含290个低于阈值像素，不能沿用普通鉴赏矩形等价判断。既有真实安娜通关记录按当前资源身份迁移为1008；测试种子解锁与真实通关分开记录。原MAINMENU前导由共享Rust执行，Android不直接猜测目标脚本。完整入口和设备结果见 [AFTER_RUNTIME_ENTRY](AFTER_RUNTIME_ENTRY.md)。回想仍未接入。
+
+
+## round120 Scene 接入
+
+Scene 已按原菜单接入两页18项，解锁位为1100..1117；第二页末六槽保留空位和不可点击状态。标题入口与子tab执行原Lua，页码101独立于CG页码100，结束后恢复原Scene页和音乐120（0保持静音）。启动前校验原脚本SHA与Graphic.arc/BLACK.PNG，失败保留当前菜单。
+
+共享Runtime从原MAINMENU回想分支执行REPLAY_EXE，再由原正文入口守卫进入对应段；使用原Rio1/CP932。回想保留DISABLEDATA，禁止普通/快速存读与选择点回退；不伪造可保存的回想模式。自然结束经EVRET/TITLE/MAINMENU返回Scene，提前退出使用原ALBUM确认类型2及独立确认选项。原参数、证据边界和FA/FB纠正见[Scene规格](SCENE_REPLAY_PARAMETERS.md)；本轮验收另见round120报告。上文“回想未接入”描述的是对应历史轮次。

@@ -30,6 +30,8 @@ import java.util.concurrent.TimeUnit;
 
 /** Real story discovery is tested separately from explicitly seeded BGM UI coverage. */
 final class GalleryScenario {
+    private static String evidencePrefix = "round101-gallery";
+    private static String animationPrefix = "round102-gallery";
     static void runAnimation(Instrumentation test) {
         SharedPreferences settings = test.getTargetContext().getSharedPreferences("player_settings", 0);
         SharedPreferences saves = test.getTargetContext().getSharedPreferences("opening_checkpoint_v1", 0);
@@ -132,7 +134,7 @@ final class GalleryScenario {
         org.json.JSONObject metadata = new org.json.JSONObject().put("speed", speed).put("duration_ms", duration).put("tab", action)
                 .put("samples_outgoing_content_logo_base", new org.json.JSONArray(samples)).put("observed_ms", times[1] - times[0]).put("endpoint_matched_samples", matched);
         for (int index = 0; index < shots.length; index++) if (shots[index] != null) {
-            File file = new File(test.getTargetContext().getExternalFilesDir(null), "round102-gallery-" + label + "-" + index + ".png");
+            File file = new File(test.getTargetContext().getExternalFilesDir(null), animationPrefix + "-" + label + "-" + index + ".png");
             try (FileOutputStream output = new FileOutputStream(file)) { require(shots[index].compress(Bitmap.CompressFormat.PNG, 100, output), "Cannot save animation frame"); }
             java.nio.file.Files.write(new File(file.getPath() + ".json").toPath(), metadata.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
@@ -181,10 +183,22 @@ final class GalleryScenario {
         Activity active = null;
         boolean prepared = false;
         try {
+            String round = args.getString("gallery_round");
+            if (round != null) require(round.matches("[A-Za-z0-9_-]+"), "Invalid gallery evidence round");
+            evidencePrefix = round == null ? "round101-gallery" : round + "-gallery";
+            animationPrefix = round == null ? "round102-gallery" : round + "-gallery";
+            require(evidencePrefix.matches("[A-Za-z0-9_-]+"), "Invalid gallery evidence prefix");
             if (!phase.equals("cold")) require(settings.edit().remove("gallery_flags_v1").commit(), "Cannot isolate gallery progress");
             active = launch(test);
             final Activity target = active;
             await(() -> (Boolean) main(test, () -> get(get(target, "titleMenu"), "inputEnabled")), 120000);
+            if (args.containsKey("gallery_root")) {
+                File root = new File(args.getString("gallery_root")).getCanonicalFile();
+                File files = test.getTargetContext().getFilesDir().getCanonicalFile();
+                require(root.toPath().startsWith(files.toPath()) && !root.equals(files), "gallery_root must be an isolated private files directory");
+                require(new File(root, "Rio.arc").isFile() && new File(root, "Chip8.arc").isFile(), "Isolated gallery resource root incomplete");
+                main(test, () -> { AfterScenario.set(target, "gameRoot", root); return null; });
+            }
             if (!phase.equals("cold")) {
                 main(test, () -> invoke(target, "startOpening", new Class<?>[]{Integer.class, String.class, String.class, int.class}, null, "CO_01", "", 0));
                 await(() -> flags(settings).contains("1500") && flags(settings).contains("1632") && flags(settings).contains("1038") && main(test, () -> get(target, "waitId")) != null, 180000);
@@ -234,9 +248,18 @@ final class GalleryScenario {
                 require(info(test, target).contains("tab=1 · page=1"), "Gallery did not open at original CG page1");
                 require(enabled(info(test, target), 201), "Actual CO_01 discovery did not unlock CG1");
                 screenshot(test, target, phase, "unlocked-cg-flags-1500-1632");
-                require(!enabled(info(test, target), 202) && !enabled(info(test, target), 2), "Locked CG/scene recall became available");
+                require(!enabled(info(test, target), 202) && enabled(info(test, target), 2), "Locked CG or available Scene tab differs");
                 click(test, (View)get(gallery, "controls"), 202);
                 require(info(test, target).contains("\nmenu\n"), "Disabled CG thumbnail accepted input");
+                click(test, (View)get(gallery, "controls"), 2);
+                click(test, (View)get(gallery, "controls"), 101);
+                require(info(test, target).contains("tab=2 · page=1") && !enabled(info(test, target), 201), "Scene tab did not retain the locked first replay");
+                String lockedScene = info(test, target);
+                click(test, (View)get(gallery, "controls"), 201);
+                require(lockedScene.equals(info(test, target)), "Locked Scene replay accepted input");
+                click(test, (View)get(gallery, "controls"), 1);
+                require(info(test, target).contains("tab=1 · page=1") && enabled(info(test, target), 201)
+                    && !enabled(info(test, target), 202), "Scene tab round-trip changed the discovered CG menu");
                 click(test, (View)get(gallery, "controls"), 201);
                 require(info(test, target).contains("\nbrowser\n"), "Unlocked CG did not open");
                 require(info(test, target).contains("差分 1/1"), "Unseen CG differences were exposed");
@@ -375,7 +398,7 @@ final class GalleryScenario {
                 metadata.put("empty_slot203_matched_samples", compareEmptySlot(test, target, gallery, captured));
             }
         }
-        File destination = new File(test.getTargetContext().getExternalFilesDir(null), "round101-gallery-" + phase + "-" + label + ".png");
+        File destination = new File(test.getTargetContext().getExternalFilesDir(null), evidencePrefix + "-" + phase + "-" + label + ".png");
         try (FileOutputStream output = new FileOutputStream(destination)) {
             require(captured.compress(Bitmap.CompressFormat.PNG, 100, output), "Could not write gallery screenshot");
         }

@@ -3,6 +3,8 @@
 #[cfg(feature = "lua-menu")]
 pub mod after_gallery;
 mod blur;
+#[cfg(feature = "lua-menu")]
+pub mod scene_replay;
 pub mod story_entry;
 pub use story_entry::StoryEntry;
 #[cfg(feature = "lua-menu")]
@@ -672,6 +674,9 @@ pub enum SceneUpdate<'a> {
     ClearDialogue,
     ClearTextHistory,
     ClickVoice(&'a mut bool),
+    SceneGallery {
+        frame: Frame,
+    },
     TitleMenu {
         completed_anna: bool,
         frame: Frame,
@@ -954,6 +959,11 @@ pub fn run_scene_probe_with_lazy_frames(
     if let StoryEntry::After { selection, .. } = entry {
         after_gallery::after_gallery_launch_plan(files.calls.parent().unwrap(), *selection)
             .expect("verified AFTER original scripts");
+    }
+    #[cfg(feature = "lua-menu")]
+    if let StoryEntry::Scene { selection, .. } = entry {
+        scene_replay::scene_replay_launch_plan(files.calls.parent().unwrap(), *selection)
+            .expect("verified Scene original scripts");
     }
     #[cfg(not(feature = "lua-menu"))]
     assert!(
@@ -1344,8 +1354,10 @@ pub fn run_scene_probe_with_lazy_frames(
         ) -> Result<ResolvedGraphic, String> {
             let resource = String::from_utf16(resource_name).map_err(|e| e.to_string())?;
             let resource_bytes = resource.as_bytes();
-            let archive_name = if resource.eq_ignore_ascii_case("WHITE.PNG") {
-                // Original ArcFileName.lua: MAINMENU bg01/WHITE.PNG uses Graphic.arc.
+            let archive_name = if resource.eq_ignore_ascii_case("WHITE.PNG")
+                || resource.eq_ignore_ascii_case("BLACK.PNG")
+            {
+                // Original ArcFileName.lua: WHITE.PNG and REPLAY_EXE BLACK.PNG use Graphic.arc.
                 self.general_graphics_archive
                     .file_name()
                     .unwrap()
@@ -1971,7 +1983,7 @@ pub fn run_scene_probe_with_lazy_frames(
     let transfer_scripts = |name: &[u8]| {
         // Verified getRioArcFileName routes for the sample's system scripts.
         match name {
-            b"TITLE" | b"MAINMENU" | b"EVRET" => system_roots.as_ref().unwrap(),
+            b"TITLE" | b"MAINMENU" | b"EVRET" | b"REPLAY_EXE" => system_roots.as_ref().unwrap(),
             _ => &root_scripts,
         }
     };
@@ -2045,6 +2057,20 @@ pub fn run_scene_probe_with_lazy_frames(
     let mut initial_numbers = vec![0.0; 300];
     let entry_pc = match entry {
         StoryEntry::Opening => 0,
+        StoryEntry::Scene {
+            selection,
+            permanent_flags,
+        } => {
+            for &flag in permanent_flags {
+                initial_flags[usize::from(flag)] = true;
+            }
+            // Cold-title profile; the original branch sets flag127. No local reset.
+            initial_numbers[99] = 2.0;
+            initial_numbers[110] = f32::from(*selection);
+            initial_numbers[101] = f32::from((*selection - 1) / 12 + 1);
+            initial_numbers[103] = 2.0;
+            0x29c
+        }
         StoryEntry::After {
             selection,
             permanent_flags,
@@ -2060,6 +2086,15 @@ pub fn run_scene_probe_with_lazy_frames(
         NativeControlVm::with_numbers(&program, initial_flags, initial_numbers, entry_pc).unwrap(),
         8,
     );
+    if matches!(entry, StoryEntry::Scene { .. }) {
+        vm.set_data_disabled(true);
+        if !update(SceneUpdate::ShortcutRestrictions {
+            gestures_disabled: false,
+            data_disabled: true,
+        }) {
+            return false;
+        }
+    }
     vm.set_timer_input_enabled(timer_input_enabled);
     vm.set_pna_input_enabled(pna_input_enabled);
     let mut audio = include_bgm.then(|| OpeningAudioFixture {
@@ -3675,6 +3710,21 @@ pub fn run_scene_probe_with_lazy_frames(
             continue;
         }
         if location.opcode == Some(0x1c) {
+            if matches!(entry, StoryEntry::Scene { .. })
+                && location.origin == Some("MAINMENU")
+                && location.pc == 0x22a
+                && vm.active_instruction().unwrap().unwrap().operands == b"openGallery\0\0\x02\0\0"
+            {
+                assert!(
+                    !vm.control().flags()[127],
+                    "original gallery return clears replay flag"
+                );
+                return update(SceneUpdate::SceneGallery {
+                    frame: prepared_title
+                        .take()
+                        .expect("TITLE prepared return artwork"),
+                });
+            }
             let before = vm.shortcut_restrictions();
             // This opening probe runs in normal playback mode.
             vm.step_with_message_skip(|_| None, Some(false)).unwrap();
@@ -4336,7 +4386,8 @@ pub fn run_scene_probe_with_lazy_frames(
                                 && matches!(
                                     captured_effect,
                                     Some(
-                                        CapturedTransition::RadialBlur
+                                        CapturedTransition::Mosaic
+                                            | CapturedTransition::RadialBlur
                                             | CapturedTransition::RotationTrail
                                             | CapturedTransition::VerticalCrop
                                             | CapturedTransition::HorizontalCrop
@@ -4788,7 +4839,7 @@ pub fn run_scene_probe_with_lazy_frames(
         match outcome {
             Ok(ScriptStepOutcome::NativeSnapshotResetRequested) => {
                 // Original MAINMENU FD clears state17 and its snapshot name. This
-                // entry has never enabled either (0xFB remains unsupported). The
+                // entry has never enabled either (0xFA remains unsupported). The
                 // native handler clears the capture marker only when present;
                 // it does not release the captured image or scene layer data.
                 if host.capture_present() {
@@ -6962,3 +7013,183 @@ pub mod lua_window;
 
 #[cfg(feature = "lua-menu")]
 mod window_runtime;
+
+#[cfg(all(test, feature = "lua-menu"))]
+mod scene_story_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    #[test]
+    #[ignore = "requires licensed archives; executes Scene replay to original gallery return"]
+    fn original_scene_runs_to_gallery() {
+        let selections: Vec<u8> = std::env::var("ADVHD_SCENE_SELECTION")
+            .map(|s| vec![s.parse().unwrap()])
+            .unwrap_or_else(|_| (1..=18).collect());
+        // Independent Rio1 operand oracle: hash each rendered UTF-8 page with its exact PCs.
+        let expected = [
+            (
+                486,
+                "ANNA_1_07",
+                "f02150282d8645cc7c81e7a55f5f3dbfe060313ce3bd1c4b7490db95ae478d2e",
+            ),
+            (
+                371,
+                "ANNA_1_08",
+                "8530a727ae385ff188fc62bf631d6213fe5dd909e3dd95606c8e1100afb7dd60",
+            ),
+            (
+                364,
+                "ANNA_1_09",
+                "22c3ce55b4bb9de7302da91f6302cb7d0ee3af7d7a0ce3ba95eac9b9e516e53d",
+            ),
+            (
+                429,
+                "ANNA_1_12",
+                "8ff2ef64dd756f507838ffea1d477649cf03c8ad80dd66798a0c766a178628d1",
+            ),
+            (
+                507,
+                "IYO_08",
+                "33bf7c9236476521ee724a5c980ad3541e053d0a69b6d446313fe2c28c7242b1",
+            ),
+            (
+                355,
+                "IYO_09",
+                "ae3f85c9d02ddb0cd3e99e2476731d1df3e59f636ae75c3845edd2907697ac7f",
+            ),
+            (
+                410,
+                "IYO_10",
+                "ea2fe7c5923869860798dab59844c107d90acdaa9535865431b377ac6915507f",
+            ),
+            (
+                402,
+                "IYO_14",
+                "f99803966ddf6153e3cdd67029fb4faebc1355b31ddd7ce1eed192b5c36dde97",
+            ),
+            (
+                53,
+                "CLAIRE_01",
+                "496781b2baf45231c43eeac252d485aca23a52915c79cc6ab332d0a9c1072e88",
+            ),
+            (
+                466,
+                "CLAIRE_06",
+                "b4494509b408ab68938fc7e519bbde2534530a1c274fa00d0ee7b0e4b9888c41",
+            ),
+            (
+                272,
+                "CLAIRE_08",
+                "2b793499a06c31e30805dc33056ea64eb0e65a3d29fbe32a14c4a2c5453d8f15",
+            ),
+            (
+                302,
+                "CLAIRE_09",
+                "88d2f0f3ec42ebf71e890803f06bde1ed6040af22022fac075ae35e6f5cc1e51",
+            ),
+            (
+                198,
+                "CLAIRE_10",
+                "bac8a6d4846ea01798af5215017cbf2a422cbcda1e850066854fd4575ba26089",
+            ),
+            (
+                370,
+                "CLAIRE_13",
+                "430bd8b4cf94e7e26b769684cbffc8046ad9cafc1895178663d0f6b2ca57c122",
+            ),
+            (
+                389,
+                "RIRI_10",
+                "373c95b21d2ec3231ef0d053e1b02b680f31a5da4dbd0c2086b795d1f8441929",
+            ),
+            (
+                336,
+                "RIRI_11",
+                "21bdbd0a8f752e208ae50277989b85a2bd38a74a5f63e34422bb2e1c61d07c6f",
+            ),
+            (
+                458,
+                "RIRI_13",
+                "99f066bf7d0044eb0b29a09ebb2180c848b0d9e04f92c6fe8cf447b8506183d2",
+            ),
+            (
+                359,
+                "RIRI_16",
+                "37dd79690e4e47b73461eb9e08c08840729f0b2920c88cdfad9066c4fe396c22",
+            ),
+        ];
+        for selection in selections {
+            let (expected_pages, expected_script, expected_digest) =
+                expected[usize::from(selection - 1)];
+            let mut transcript = Sha256::new();
+            let mut scope = ProbeScope::through_composited_transitions();
+            scope.retain_history_checkpoints = false;
+            scope.delegate_audio_playback = true;
+            let entry = StoryEntry::Scene {
+                selection,
+                permanent_flags: (1100..1118).chain([3999]).collect(),
+            };
+            let pages = std::cell::Cell::new(0);
+            let mut returned = 0;
+            let mut restricted = false;
+            assert!(run_scene_probe_with_lazy_frames(
+                &OpeningFiles::from_env(),
+                scope,
+                &entry,
+                |text, wait, can_continue, _| {
+                    assert!(can_continue);
+                    pages.set(pages.get() + 1);
+                    assert_eq!(String::from_utf16(&text.script).unwrap(), expected_script);
+                    let digest =
+                        Sha256::digest(String::from_utf16(&text.markup.text).unwrap().as_bytes());
+                    transcript.update(format!("{}:{}:{digest:x}\n", wait.from, wait.next_pc));
+                    eprintln!(
+                        "SCENE_PAGE selection={selection} page={} script={} from={:x} resume={:x}",
+                        pages.get(),
+                        String::from_utf16(&text.script).unwrap(),
+                        wait.from,
+                        wait.next_pc
+                    );
+                    true
+                },
+                |_| {},
+                |event| {
+                    match event {
+                        SceneUpdate::ShortcutRestrictions {
+                            gestures_disabled,
+                            data_disabled,
+                        } => {
+                            assert!(!gestures_disabled && data_disabled);
+                            restricted = true;
+                        }
+                        SceneUpdate::GalleryFlags { flags } => {
+                            assert!(flags.contains(&3999));
+                            assert!((1100..1118).all(|flag| flags.contains(&flag)));
+                        }
+                        SceneUpdate::AutoSave { enabled, .. } => assert!(!enabled),
+                        SceneUpdate::PollParallelText {
+                            can_auto_advance,
+                            advance,
+                            ..
+                        } => *advance = can_auto_advance,
+                        SceneUpdate::PollAnimationWait { advance, .. } => *advance = false,
+                        SceneUpdate::SceneGallery { .. } => returned += 1,
+                        SceneUpdate::TitleMenu { .. } => {
+                            panic!("Scene returned to title instead of gallery")
+                        }
+                        SceneUpdate::Choice { .. } => panic!("unverified choice in replay"),
+                        _ => {}
+                    }
+                    true
+                }
+            ));
+            assert!(restricted);
+            assert_eq!(pages.get(), expected_pages);
+            assert_eq!(format!("{:x}", transcript.finalize()), expected_digest);
+            assert_eq!(returned, 1);
+            eprintln!(
+                "SCENE_COMPLETE selection={selection} pages={} returned={returned}",
+                pages.get()
+            );
+        }
+    }
+}

@@ -202,6 +202,60 @@ fn async_completion_and_zero_duration_preserve_active_clock() {
 }
 
 #[test]
+fn scene_mosaic_runs_without_transition_wait_until_named_timer_finishes() {
+    // CLAIRE_09@818A; original 463B2A/4990A0/515AF0 oracle records
+    // the same 1500-tick clock as mode 2, but no event-6 wait registration.
+    let mut bytes = vec![0x65, 25, 0, 0, 0, 0, 0xc0, 0x3f, 0, 0, 0, 0, 0, 0];
+    // Original @8209/@8217 timer, after the independent layer-animation setup.
+    bytes.extend(b"\x11timer01\0\0\0\0\xc0\x3f\x12timer01\0\x01\0");
+    let program = NativeProgram::decode(&bytes, 10).unwrap();
+    let mut vm = vm(&program);
+    let mut host = Host::default();
+    assert!(matches!(
+        vm.step_transition(&mut host, SETTINGS).unwrap(),
+        ScriptStepOutcome::TransitionDispatched {
+            started: true,
+            batch_end: true,
+            ..
+        }
+    ));
+    assert!(!vm.transition_wait_blocks_dispatch());
+    let timer_settings = TimerSettings {
+        speed: 0,
+        fast: false,
+    };
+    for _ in 0..2 {
+        vm.step_timer(
+            |name| Ok::<_, ()>(name.iter().map(|&b| u16::from(b)).collect()),
+            timer_settings,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::WaitingForTimer
+    );
+    for delta in [16, 734] {
+        assert!(!vm.advance_transition(delta).completion_event);
+        assert_eq!(vm.advance_timers(delta), 0);
+    }
+    assert_eq!(vm.transition_progress(), Some(0.5));
+    assert!(vm.advance_transition(750).completion_event);
+    assert_eq!(vm.advance_timers(750), 1);
+    assert!(vm.consume_transition_completion(&mut host, true));
+    // Transition completion must not substitute for the independent timer event.
+    assert_eq!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::WaitingForTimer
+    );
+    assert_eq!(vm.consume_timer_events(), 1);
+    assert_eq!(
+        vm.step(|_| None).unwrap(),
+        ScriptStepOutcome::Control(StepOutcome::AtEndOfBody)
+    );
+}
+
+#[test]
 fn occupied_clock_missing_effect_and_backend_failure_do_not_fake_success() {
     let mut bytes = instruction(0, 1.0, false);
     bytes.extend(instruction(2, 20.0, false));
