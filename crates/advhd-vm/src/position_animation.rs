@@ -165,6 +165,18 @@ impl PositionAnimationBank {
         })
     }
 
+    /// Both ordinary position channels from CO_01's 700ms dual-layer input.
+    pub(crate) fn is_running_dual_fade_position(&self, name: &[u16]) -> bool {
+        self.named.get(name).is_some_and(|animation| {
+            animation.running && animation.remaining_replays == 0 && animation.channels.len() == 2
+                && [(1, 0.0f32), (2, 30.0f32)].into_iter().all(|(channel, expected)| {
+                    animation.channels.get(&channel).is_some_and(|track| matches!(track.segments.as_slice(),
+                        [ScalarSegment { displacement, curve: AnimationCurve::Decelerating, duration: 700, delay: 0 }]
+                        if *displacement == expected))
+                })
+        })
+    }
+
     /// Native selected type-5 finishes one queued segment per frame through
     /// the current sequence, then restores normal timing for later replays.
     pub(crate) fn check_interrupt(&self, name: &[u16]) -> Result<(), PositionAnimationError> {

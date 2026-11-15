@@ -115,9 +115,9 @@ fn write_snapshot_request(
         return Err("snapshot target has no retained pretext in the same script".into());
     }
     validate_snapshot_choices(&target, &pending.host.consumed_choices)?;
-    let mut journal = Journal::new_session(&target.journal, target.pc > 0)?;
+    let journal = Journal::new_session(&target.journal, target.pc > 0)?;
     let prefix = source_journal.prefix_at(pending.journal_cursor)?;
-    journal.resume_prefix(&prefix)?;
+    journal.validate_prefix(&prefix)?;
     if target.journal.is_empty()
         && (target.script != pending.script || target.pc != pending.next_pc || target.marker != 0)
     {
@@ -543,7 +543,7 @@ fn start(
                         },
                     )
                 }) {
-                    Ok(Some(snapshot)) => {
+                    Ok(Some(mut snapshot)) => {
                         let candidate_started = Instant::now();
                         let mut candidate =
                             Journal::new_session(&original_target.journal, restore_to > 0)
@@ -554,7 +554,8 @@ fn start(
                             &format!("duration_us={}", candidate_started.elapsed().as_micros()),
                         );
                         let prefix_started = Instant::now();
-                        let prefix_result = candidate.resume_prefix(&snapshot.journal);
+                        let prefix_result =
+                            candidate.resume_prefix(std::mem::take(&mut snapshot.journal));
                         restore_profile(
                             restore_started,
                             "journal_prefix",

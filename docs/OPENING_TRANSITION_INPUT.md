@@ -34,3 +34,19 @@
 - 原资源定向测试 `crates/advhd-probe/tests/real_opening_transition_input.rs`：实际从CO_01入口运行，点击B106和B396，首次正文到PC2278且完整帧尺寸1280×720。修复前稳定复现同一transition错误，修复后通过。原日志为本机 `opening-position-input-red.log` 与 `opening-position-input-green.log`。
 - VM合成回归断言点击当下PC、转场进度、位置及等待不变；下一帧位置完成、type5消费和转场299→300自然完成；点击后的VM/scene clone保持同一行为。参数反例保留原拒绝及状态不变。
 - animation_session单测32项通过，证据 `D:/codex/analysis/round121/opening-position-input-vm.log`。设备验收由主任务另行记录，本节不将CPU结果冒称设备结果。
+
+
+## CO_01:28456 读档后双层位置输入（round124）
+
+用户槽7的快照在正文27998前恢复，发布正文等待28024；实际失败发生在继续后点击28456的动画等待，不能把它归为读档未完成。旧APK专用实例定向回归复现相同id125及`UnsupportedInputContext transition`，自然播放可通过后续六页。
+
+该段参数独立从本机原资源回读：28224的65为effect0/style0/primary f32 `0x3f333333`（0.7秒）/secondary0/mode0；28278和28391的47分别为bg01/effect01、st01/effect01，group1/curve2/indirect mask C0，原值[5,6,0,0]，前置09令变量5=0、6=30，解析后位移[0,30,0,0]，duration0.7/repeat0/delay0。28323的48为mode3，28436为mode2，其余repeat override/flag均0、空callback；随后各自57 history limit0。st01由34加载PNA资源，不能用两个普通图层的合成夹具代替真实类型。
+
+本机`round124/original-input/co01-pc28456-input-oracle.py/json`实跑原普通属性管理器、输入消费者、属性更新及515AF0转场完成驱动：空type0依登记顺序请求两层finish，点击当下位置、PC28456及转场17字段不变；下一属性帧各产生一个命名type5，位移到[0,30]；转场独立从100推进到699无type6，再1ms产生唯一type6并清控制器，额外16ms不重复。实验使用既有资源/字符串/分配/math替身及43F910队列sink，显式按bg01→st01推进属性，不声称运行了完整场景枚举、GUI/D3D或后继57。57的原462410→490D40证据只表明设置历史容量，不是动画点击处理器。
+
+具体设备结果与性能记录见本轮快照验收文档。
+
+
+补充PNA实证：`round124/original-input/co01-pc28456-pna-property-input-oracle.py/json`实际执行4D2D90→48A480→423920构造st01，保留PNA vtable 5C0920，原virtual+8查询返回type2；同一输入/双type5/独立转场完成全部通过。D3D缓冲及投影准备使用替身，未执行资源加载器4D30D0或PNA帧播放。原47/48及context=-1父层输入共用layer+11C属性管理器；context非-1的子PNA路径另有type2分流，不在本轮开放范围。
+
+VM仅接受两个不同图层、已验证的轨道参数与mode3→mode2登记；第二层允许上述静态PNA父层，活动PNA帧、子对象、电影、不同参数与并行交叉仍拒绝。沿用转场现有两位标记的空余11组合表示该700ms异步fade，旧00/10/01序列化布局及查询行为不变，不新增快照字段。回归使用原C0间接参数与实际PNA类型，覆盖点击前后clone/快照往返、过期token、状态不变、自然type6及未验证组合拒绝。

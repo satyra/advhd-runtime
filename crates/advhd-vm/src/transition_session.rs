@@ -11,6 +11,8 @@ pub(crate) struct TransitionSession {
     driver: OneShotTransitionDriver,
     pub(crate) waiting: bool,
     active: bool,
+    // Existing two-bit snapshot layout: 10 additive flash, 01 short crop,
+    // 11 the verified 700ms fade with two position inputs, 00 other.
     async_additive_flash: bool,
     async_short_crop: bool,
     completions_pending: usize,
@@ -112,17 +114,23 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                             true,
                         );
                         if started {
-                            self.transition.async_additive_flash = parameters.effective_index()
-                                == 22
+                            let dual_position_fade = parameters.effective_index() == 0
                                 && parameters.style == 0
                                 && parameters.mode == 0
-                                && parameters.primary == 3.0
+                                && parameters.primary == 0.7
                                 && parameters.secondary == 0.0;
-                            self.transition.async_short_crop = parameters.effective_index() == 38
-                                && parameters.style == 0
-                                && parameters.mode == 0
-                                && parameters.primary == 0.3
-                                && parameters.secondary == 0.0;
+                            self.transition.async_additive_flash = dual_position_fade
+                                || parameters.effective_index() == 22
+                                    && parameters.style == 0
+                                    && parameters.mode == 0
+                                    && parameters.primary == 3.0
+                                    && parameters.secondary == 0.0;
+                            self.transition.async_short_crop = dual_position_fade
+                                || parameters.effective_index() == 38
+                                    && parameters.style == 0
+                                    && parameters.mode == 0
+                                    && parameters.primary == 0.3
+                                    && parameters.secondary == 0.0;
                         }
                     }
                     // Original handler ignores the start result: a missing effect
@@ -184,11 +192,21 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     }
 
     pub(crate) fn async_additive_flash_running(&self) -> bool {
-        self.transition.async_additive_flash && self.transition.driver.clock().is_some()
+        self.transition.async_additive_flash
+            && !self.transition.async_short_crop
+            && self.transition.driver.clock().is_some()
     }
 
     pub(crate) fn async_short_crop_running(&self) -> bool {
-        self.transition.async_short_crop && self.transition.driver.clock().is_some()
+        self.transition.async_short_crop
+            && !self.transition.async_additive_flash
+            && self.transition.driver.clock().is_some()
+    }
+
+    pub(crate) fn async_dual_position_fade_running(&self) -> bool {
+        self.transition.async_additive_flash
+            && self.transition.async_short_crop
+            && self.transition.driver.clock().is_some()
     }
 
     pub fn transition_progress(&self) -> Option<f32> {
@@ -196,5 +214,29 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             .driver
             .clock()
             .map(TransitionClock::progress)
+    }
+}
+
+#[cfg(test)]
+mod marker_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_marker_layout_and_new_pair_roundtrip_without_new_fields() {
+        let program = crate::NativeProgram::decode(&[], 1).unwrap();
+        for (additive, crop) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut driver = OneShotTransitionDriver::default();
+            assert!(driver.try_start(TransitionClock::new(700, 0, 16), true));
+            let legacy_fields = (driver, false, true, additive, crop, 0usize);
+            let bytes = bincode::serialize(&legacy_fields).unwrap();
+            let session: TransitionSession = bincode::deserialize(&bytes).unwrap();
+            assert_eq!(bincode::serialize(&session).unwrap(), bytes);
+            let mut vm =
+                NativeScriptVm::new(crate::NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+            vm.transition = session;
+            assert_eq!(vm.async_additive_flash_running(), additive && !crop);
+            assert_eq!(vm.async_short_crop_running(), crop && !additive);
+            assert_eq!(vm.async_dual_position_fade_running(), additive && crop);
+        }
     }
 }

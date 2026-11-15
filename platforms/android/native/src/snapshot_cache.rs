@@ -1,5 +1,6 @@
 //! Private, disposable acceleration state. Original save records remain authoritative.
 use bincode::Options;
+use flate2::{write::ZlibEncoder, Compression, Decompress, FlushDecompress, Status};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -83,10 +84,12 @@ pub(crate) fn prune_generation(root: &Path, generation: u64) -> Result<usize, St
         let path = entry.path();
         let mut header = [0; 8];
         match File::open(&path).and_then(|mut file| file.read_exact(&mut header)) {
-            Ok(()) if &header == MAGIC => match fs::remove_file(&path) {
-                Ok(()) => removed += 1,
-                Err(error) => errors.push(format!("{}: {error}", path.display())),
-            },
+            Ok(()) if &header == MAGIC || &header == JOURNAL_MAGIC => {
+                match fs::remove_file(&path) {
+                    Ok(()) => removed += 1,
+                    Err(error) => errors.push(format!("{}: {error}", path.display())),
+                }
+            }
             Ok(()) => {}
             Err(error) => errors.push(format!("{}: {error}", path.display())),
         }
@@ -98,6 +101,9 @@ pub(crate) fn prune_generation(root: &Path, generation: u64) -> Result<usize, St
     }
 }
 const MAGIC: &[u8; 8] = b"ADVHSN03";
+// A disk container only: its reconstructed bincode payload and target stay v3.
+const JOURNAL_MAGIC: &[u8; 8] = b"ADVHJC01";
+const JOURNAL_METADATA: usize = 32;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const FORMAT: u32 = 3;
 
@@ -234,7 +240,8 @@ pub(crate) fn load_profiled(
     }
     let mut header = [0u8; 48];
     file.read_exact(&mut header).map_err(|e| e.to_string())?;
-    if &header[..8] != MAGIC {
+    let wrapped = &header[..8] == JOURNAL_MAGIC;
+    if &header[..8] != MAGIC && !wrapped {
         return Err("snapshot magic/version mismatch".into());
     }
     let length = u64::from_le_bytes(header[8..16].try_into().unwrap());
@@ -245,12 +252,29 @@ pub(crate) fn load_profiled(
     file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 != length {
+        return Err("snapshot payload read length mismatch".into());
+    }
     profile("snapshot_read", read_started.elapsed().as_micros(), size);
     let hash_started = Instant::now();
-    let digest = Sha256::digest(&bytes);
+    let mut checksum = Sha256::new();
+    if wrapped {
+        checksum.update(&header[..16]);
+    }
+    checksum.update(&bytes);
+    let digest = checksum.finalize();
     profile("snapshot_hash", hash_started.elapsed().as_micros(), length);
     if digest.as_slice() != &header[16..] {
         return Err("snapshot checksum mismatch".into());
+    }
+    if wrapped {
+        let decompress_started = Instant::now();
+        unwrap_journal(&mut bytes)?;
+        profile(
+            "snapshot_decompress",
+            decompress_started.elapsed().as_micros(),
+            bytes.len() as u64,
+        );
     }
     let decode_started = Instant::now();
     let snapshot: Snapshot = codec()
@@ -259,29 +283,137 @@ pub(crate) fn load_profiled(
     profile(
         "snapshot_decode",
         decode_started.elapsed().as_micros(),
-        length,
+        bytes.len() as u64,
     );
     if snapshot.format != FORMAT || snapshot.target != *target {
         return Err("snapshot identity mismatch".into());
     }
     Ok(Some(snapshot))
 }
+/// Expand only the journal in place. The compressed journal is copied aside;
+/// prefix/core and suffix/events never need another full payload allocation.
+fn unwrap_journal(bytes: &mut Vec<u8>) -> Result<(), String> {
+    if bytes.len() < JOURNAL_METADATA {
+        return Err("snapshot journal metadata truncated".into());
+    }
+    let field = |offset| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    let raw_length = field(0);
+    let prefix_length = field(8);
+    let journal_length = field(16);
+    let stored_length = field(24);
+    if raw_length > MAX_BYTES
+        || prefix_length > raw_length
+        || journal_length > raw_length - prefix_length
+    {
+        return Err("snapshot journal decoded length outside supported bounds".into());
+    }
+    let suffix_length = raw_length - prefix_length - journal_length;
+    let expected = (JOURNAL_METADATA as u64)
+        .checked_add(prefix_length)
+        .and_then(|length| length.checked_add(stored_length))
+        .and_then(|length| length.checked_add(suffix_length));
+    if expected != Some(bytes.len() as u64) {
+        return Err("snapshot journal stored length mismatch".into());
+    }
+    let raw_length = raw_length as usize;
+    let prefix_length = prefix_length as usize;
+    let journal_length = journal_length as usize;
+    let stored_length = stored_length as usize;
+    let journal_start = JOURNAL_METADATA + prefix_length;
+    let suffix_start = journal_start + stored_length;
+    let compressed = bytes[journal_start..suffix_start].to_vec();
+    bytes.resize(raw_length.max(bytes.len()), 0);
+    bytes.copy_within(JOURNAL_METADATA..journal_start, 0);
+    bytes.copy_within(
+        suffix_start..suffix_start + suffix_length as usize,
+        prefix_length + journal_length,
+    );
+    bytes.truncate(raw_length);
+    let mut decoder = Decompress::new(true);
+    let status = decoder
+        .decompress(
+            &compressed,
+            &mut bytes[prefix_length..prefix_length + journal_length],
+            FlushDecompress::Finish,
+        )
+        .map_err(|error| format!("snapshot journal decompress: {error}"))?;
+    if status != Status::StreamEnd
+        || decoder.total_in() != stored_length as u64
+        || decoder.total_out() != journal_length as u64
+    {
+        return Err("snapshot journal compressed stream length/trailing data mismatch".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn store(root: &Path, snapshot: &Snapshot) -> Result<String, String> {
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let path = cache_path(root, &snapshot.target)?;
     let bytes = codec().serialize(snapshot).map_err(|e| e.to_string())?;
+    // Measure the prefix without walking or copying the core's byte buffer.
+    let prefix_length = codec()
+        .serialized_size(&(
+            snapshot.format,
+            &snapshot.target,
+            &snapshot.anchor_script,
+            snapshot.anchor_pc,
+            snapshot.anchor_next_pc,
+        ))
+        .map_err(|error| error.to_string())? as usize
+        + 8
+        + snapshot.core.len()
+        + codec()
+            .serialized_size(&snapshot.host)
+            .map_err(|error| error.to_string())? as usize;
+    let journal_length = codec()
+        .serialized_size(&snapshot.journal)
+        .map_err(|error| error.to_string())? as usize;
+    let suffix_start = prefix_length + journal_length;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder
+        .write_all(&bytes[prefix_length..suffix_start])
+        .map_err(|error| error.to_string())?;
+    let compressed = encoder.finish().map_err(|error| error.to_string())?;
+    let wrapped = compressed.len() + JOURNAL_METADATA < journal_length;
+    let mut metadata = [0u8; JOURNAL_METADATA];
+    metadata[..8].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+    metadata[8..16].copy_from_slice(&(prefix_length as u64).to_le_bytes());
+    metadata[16..24].copy_from_slice(&(journal_length as u64).to_le_bytes());
+    metadata[24..32].copy_from_slice(&(compressed.len() as u64).to_le_bytes());
+    let segments: Vec<&[u8]> = if wrapped {
+        vec![
+            &metadata,
+            &bytes[..prefix_length],
+            &compressed,
+            &bytes[suffix_start..],
+        ]
+    } else {
+        vec![&bytes]
+    };
+    let mut header = [0u8; 48];
+    header[..8].copy_from_slice(if wrapped { JOURNAL_MAGIC } else { MAGIC });
+    header[8..16].copy_from_slice(
+        &(segments.iter().map(|segment| segment.len()).sum::<usize>() as u64).to_le_bytes(),
+    );
+    let mut checksum = Sha256::new();
+    if wrapped {
+        checksum.update(&header[..16]);
+    }
+    for segment in &segments {
+        checksum.update(segment);
+    }
+    header[16..].copy_from_slice(&checksum.finalize());
     let temporary = path.with_extension(format!(
         "{}-{}.tmp",
         std::process::id(),
         NEXT_WRITE.fetch_add(1, Ordering::Relaxed)
     ));
     let mut file = File::create(&temporary).map_err(|e| e.to_string())?;
-    file.write_all(MAGIC)
-        .and_then(|_| file.write_all(&(bytes.len() as u64).to_le_bytes()))
-        .and_then(|_| file.write_all(&Sha256::digest(&bytes)))
-        .and_then(|_| file.write_all(&bytes))
-        .and_then(|_| file.sync_all())
-        .map_err(|e| e.to_string())?;
+    file.write_all(&header).map_err(|error| error.to_string())?;
+    for segment in segments {
+        file.write_all(segment).map_err(|error| error.to_string())?;
+    }
+    file.sync_all().map_err(|error| error.to_string())?;
     drop(file);
     let state = lifecycle().lock().map_err(|e| e.to_string())?;
     let record_digest = format!("{:x}", Sha256::digest(snapshot.target.record_id.as_bytes()));
@@ -310,6 +442,263 @@ mod tests {
         host: HostAnchor,
         journal: crate::replay_journal::JournalPrefix,
         events: Vec<String>,
+    }
+
+    fn test_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "advhd-snapshot-{label}-{}-{}",
+            std::process::id(),
+            NEXT_WRITE.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    fn compressed_example() -> Snapshot {
+        let mut snapshot = example();
+        snapshot.core = (0..128 * 1024).map(|index| (index % 251) as u8).collect();
+        snapshot.events = vec![
+            "N\t名前😀".into(),
+            "H\t冒号:制表\t换行\n空字符\0尾".into(),
+            "I".into(),
+            "GAL\t1,2".into(),
+        ];
+        snapshot.host.text_phase_frame = Some(advhd_probe::Frame {
+            width: 2,
+            height: 1,
+            argb: vec![-1, 42],
+        });
+        let mut journal = crate::replay_journal::Journal::new_session("", false).unwrap();
+        for index in 0..2000 {
+            journal.observe(&format!("snapshot-storage-regression:{index}"));
+        }
+        snapshot.journal = journal.prefix();
+        snapshot
+    }
+
+    fn legacy_bytes(snapshot: &Snapshot) -> Vec<u8> {
+        let payload = codec().serialize(snapshot).unwrap();
+        [
+            MAGIC.as_slice(),
+            &(payload.len() as u64).to_le_bytes(),
+            Sha256::digest(&payload).as_slice(),
+            &payload,
+        ]
+        .concat()
+    }
+
+    fn reseal_wrapper(bytes: &mut [u8]) {
+        let length = (bytes.len() - 48) as u64;
+        bytes[8..16].copy_from_slice(&length.to_le_bytes());
+        let mut hash = Sha256::new();
+        hash.update(&bytes[..16]);
+        hash.update(&bytes[48..]);
+        bytes[16..48].copy_from_slice(&hash.finalize());
+    }
+
+    #[test]
+    fn journal_wrapper_small_journal_keeps_overlapping_prefix_and_suffix_exact() {
+        let snapshot = example();
+        let raw = codec().serialize(&snapshot).unwrap();
+        let journal = codec().serialize(&snapshot.journal).unwrap();
+        assert!(journal.len() < JOURNAL_METADATA);
+        let suffix_length = codec().serialized_size(&snapshot.events).unwrap() as usize;
+        let prefix_length = raw.len() - suffix_length - journal.len();
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&journal).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut wrapped = Vec::new();
+        for length in [raw.len(), prefix_length, journal.len(), compressed.len()] {
+            wrapped.extend_from_slice(&(length as u64).to_le_bytes());
+        }
+        wrapped.extend_from_slice(&raw[..prefix_length]);
+        wrapped.extend_from_slice(&compressed);
+        wrapped.extend_from_slice(&raw[prefix_length + journal.len()..]);
+        unwrap_journal(&mut wrapped).unwrap();
+        assert_eq!(wrapped, raw);
+    }
+
+    #[test]
+    fn journal_wrapper_reconstructs_identical_v3_and_reads_legacy_without_rewriting() {
+        let root = test_root("journal-roundtrip");
+        let snapshot = compressed_example();
+        let expected = codec().serialize(&snapshot).unwrap();
+        let key = store(&root, &snapshot).unwrap();
+        let path = cache_path(&root, &snapshot.target).unwrap();
+        assert_eq!(path.file_stem().unwrap(), key.as_str());
+        let wrapped = fs::read(&path).unwrap();
+        assert_eq!(&wrapped[..8], JOURNAL_MAGIC);
+        assert!(wrapped.len() < expected.len());
+        let mut raw = wrapped[48..].to_vec();
+        unwrap_journal(&mut raw).unwrap();
+        assert_eq!(raw, expected);
+        let mut stages = Vec::new();
+        let restored = load_profiled(&root, &snapshot.target, |stage, _, size| {
+            stages.push((stage.to_owned(), size))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(codec().serialize(&restored).unwrap(), expected);
+        assert_eq!(
+            stages
+                .iter()
+                .map(|(stage, _)| stage.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "snapshot_read",
+                "snapshot_hash",
+                "snapshot_decompress",
+                "snapshot_decode"
+            ]
+        );
+        assert_eq!(stages[2].1, expected.len() as u64);
+        assert_eq!(fs::read(&path).unwrap(), wrapped);
+        let legacy = legacy_bytes(&snapshot);
+        fs::write(&path, &legacy).unwrap();
+        assert_eq!(
+            codec()
+                .serialize(&load(&root, &snapshot.target).unwrap().unwrap())
+                .unwrap(),
+            expected
+        );
+        assert_eq!(fs::read(&path).unwrap(), legacy);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn journal_wrapper_rejects_corruption_metadata_limits_stream_trailing_and_truncation() {
+        let root = test_root("journal-corruption");
+        let snapshot = compressed_example();
+        store(&root, &snapshot).unwrap();
+        let path = cache_path(&root, &snapshot.target).unwrap();
+        let original = fs::read(&path).unwrap();
+        let field = |offset| u64::from_le_bytes(original[offset..offset + 8].try_into().unwrap());
+        let raw_length = field(48);
+        let prefix_length = field(56) as usize;
+        let packed_length = field(72) as usize;
+        let packed_start = 48 + JOURNAL_METADATA + prefix_length;
+        let packed_end = packed_start + packed_length;
+        let reject = |bytes: &[u8], expected: &str| {
+            fs::write(&path, bytes).unwrap();
+            let error = load(&root, &snapshot.target).err().unwrap();
+            assert!(error.contains(expected), "expected {expected}: {error}");
+        };
+        for offset in [
+            16,
+            48,
+            56,
+            64,
+            72,
+            packed_start,
+            packed_end,
+            original.len() - 1,
+        ] {
+            let mut malformed = original.clone();
+            malformed[offset] ^= 1;
+            reject(&malformed, "checksum");
+        }
+        for length in [0, 7, 47, 48, 79, original.len() - 1] {
+            reject(
+                &original[..length],
+                if length < 48 {
+                    "outside supported bounds"
+                } else {
+                    "length"
+                },
+            );
+        }
+        for (offset, value) in [
+            (48, MAX_BYTES + 1),
+            (48, u64::MAX),
+            (56, raw_length + 1),
+            (64, raw_length + 1),
+            (72, u64::MAX),
+        ] {
+            let mut malformed = original.clone();
+            malformed[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            reseal_wrapper(&mut malformed);
+            reject(
+                &malformed,
+                if offset == 72 {
+                    "stored length"
+                } else {
+                    "outside supported bounds"
+                },
+            );
+        }
+        let mut malformed = original.clone();
+        malformed[packed_start] ^= 0xff;
+        reseal_wrapper(&mut malformed);
+        reject(&malformed, "decompress");
+        // Valid outer checksum must not hide a truncated or suffixed zlib stream.
+        for trailing in [false, true] {
+            let mut malformed = original.clone();
+            let new_length = if trailing {
+                malformed.insert(packed_end, 0);
+                packed_length + 1
+            } else {
+                malformed.remove(packed_end - 1);
+                packed_length - 1
+            };
+            malformed[72..80].copy_from_slice(&(new_length as u64).to_le_bytes());
+            reseal_wrapper(&mut malformed);
+            reject(&malformed, "compressed stream");
+        }
+        // The stream must produce exactly the declared journal byte count.
+        for increment in [false, true] {
+            let mut malformed = original.clone();
+            let journal_length = field(64);
+            let adjust = |value| if increment { value + 1 } else { value - 1 };
+            malformed[48..56].copy_from_slice(&adjust(raw_length).to_le_bytes());
+            malformed[64..72].copy_from_slice(&adjust(journal_length).to_le_bytes());
+            reseal_wrapper(&mut malformed);
+            reject(&malformed, "compressed stream");
+        }
+        let mut malformed = original.clone();
+        malformed.push(0);
+        malformed[48..56].copy_from_slice(&(raw_length + 1).to_le_bytes());
+        reseal_wrapper(&mut malformed);
+        reject(&malformed, "snapshot decode");
+        // Reconstructed payload still enforces FORMAT and full target identity.
+        let mut changed = compressed_example();
+        changed.format = FORMAT + 1;
+        store(&root, &changed).unwrap();
+        assert!(load(&root, &snapshot.target)
+            .err()
+            .unwrap()
+            .contains("identity"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn journal_wrapper_and_legacy_share_prune_and_atomic_publication_rules() {
+        let root = test_root("journal-lifecycle");
+        let snapshot = compressed_example();
+        store(&root, &snapshot).unwrap();
+        let path = cache_path(&root, &snapshot.target).unwrap();
+        let before = fs::read(&path).unwrap();
+        let mut legacy = example();
+        legacy.target.record_id = "legacy-deleted".into();
+        store(&root, &legacy).unwrap();
+        assert_eq!(
+            &fs::read(cache_path(&root, &legacy.target).unwrap()).unwrap()[..8],
+            MAGIC
+        );
+        let stale = set_live_records(&root, &[]).unwrap();
+        let generation =
+            set_live_records(&root, std::slice::from_ref(&snapshot.target.record_id)).unwrap();
+        assert_eq!(prune_generation(&root, stale).unwrap(), 0);
+        assert_eq!(prune_generation(&root, generation).unwrap(), 1);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let removed = set_live_records(&root, &[]).unwrap();
+        let mut changed = compressed_example();
+        changed.core.push(7);
+        assert!(store(&root, &changed)
+            .err()
+            .unwrap()
+            .contains("before publication"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(prune_generation(&root, removed).unwrap(), 1);
+        fs::remove_dir(&root).unwrap();
     }
 
     #[test]

@@ -489,7 +489,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         } else if self.transition.waiting
             || (self.transition_active()
                 && !async_timer_only
-                && !self.can_interrupt_verified_transition_animation(scene, &selected))
+                && !self.can_interrupt_verified_transition_animation(scene, &selected)
+                && !self.can_interrupt_dual_position_fade(scene, &selected))
         {
             Some("transition")
         } else if self.has_pending_shake_wait()
@@ -569,6 +570,116 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                                 .animations
                                 .is_running_short_position(&key.animation)))
             })
+    }
+
+    fn can_interrupt_dual_position_fade<P, S>(
+        &self,
+        scene: &SceneState<StandardGraphic<P>, S>,
+        selected: &[AnimationKey],
+    ) -> bool {
+        if !self.async_dual_position_fade_running()
+            || selected.len() != 2
+            || selected[0].layer == selected[1].layer
+            || self.callback_active_context()
+            || self.has_pending_timer_wait()
+            || self.has_pending_pna_wait()
+            || self.animations.waiting.as_deref() != Some(selected)
+        {
+            return false;
+        }
+        let program = self.control.program;
+        let Ok(index) = program.index(self.control.pc) else {
+            return false;
+        };
+        if program
+            .instructions
+            .get(index)
+            .is_none_or(|instruction| instruction.opcode != 0x57)
+        {
+            return false;
+        }
+        // 45/09 update transforms/variables between these animation commands.
+        // Keep the actual mode3 then mode2 registrations and both history limits.
+        let mut commands = Vec::new();
+        for instruction in program.instructions[..=index].iter().rev() {
+            match instruction.opcode {
+                0x47 | 0x48 | 0x57 => commands.push(instruction),
+                0x45 | 0x09 => {}
+                _ => return false,
+            }
+            if commands.len() == 6 {
+                break;
+            }
+        }
+        if commands.len() != 6 {
+            return false;
+        }
+        for ((key, commands), expected_mode) in selected
+            .iter()
+            .rev()
+            .zip(commands.as_chunks::<3>().0)
+            .zip([2, 3])
+        {
+            let [next, start, create] = commands;
+            if (next.opcode, start.opcode, create.opcode) != (0x57, 0x48, 0x47) {
+                return false;
+            }
+            let start =
+                AnimationWaitParameters::parse(start.operands).expect("validated 48 layout");
+            let create = AnimationParameters::parse(create.operands).expect("validated 47 layout");
+            if (
+                start.repeat_override,
+                start.wait_mode,
+                start.flag,
+                start.callback,
+            ) != (0, expected_mode, 0, &[])
+                || (create.layer_name, create.animation_name)
+                    != (start.layer_name, start.animation_name)
+                || (
+                    create.group,
+                    create.curve,
+                    create.duration_seconds,
+                    create.repeat,
+                    create.delay_seconds,
+                ) != (1, 2, 0.7, 0, 0.0)
+                || !matches!(create.indirect_mask, 0 | 0xc0)
+                || create.values
+                    != if create.indirect_mask == 0 {
+                        [0.0, 30.0, 0.0, 0.0]
+                    } else {
+                        [5.0, 6.0, 0.0, 0.0]
+                    }
+                || next.operands.strip_suffix(&[0, 0, 0]) != Some(start.layer_name)
+                || start
+                    .layer_name
+                    .iter()
+                    .copied()
+                    .map(u16::from)
+                    .ne(key.layer.iter().copied())
+                || start
+                    .animation_name
+                    .iter()
+                    .copied()
+                    .map(u16::from)
+                    .ne(key.animation.iter().copied())
+                || !scene.layers.get(&key.layer).is_some_and(|layer| {
+                    (layer.payload.kind == crate::GraphicKind::Standard
+                        // Original 4D2D90 constructs the same +11C property
+                        // manager. Only its static parent (context -1) was
+                        // verified; animated PNA frames remain outside scope.
+                        || (expected_mode == 2 && layer.payload.kind == crate::GraphicKind::Pna
+                            && key.context == -1
+                            && layer.payload.pna.as_ref().is_some_and(|bank| !bank.is_running())))
+                        && layer
+                            .payload
+                            .animations
+                            .is_running_dual_fade_position(&key.animation)
+                })
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn check_animation_input<P, S, E>(
@@ -1507,6 +1618,373 @@ mod tests {
         let next = bytes.len();
         bytes.extend(b"\x57st01\0\0\0");
         (bytes, next)
+    }
+
+    fn dual_position_fade_input_program() -> (Vec<u8>, usize) {
+        // CO_01 28224..28456: retain maskC0 and indirect variable indices.
+        let mut bytes = b"\x65\0\0\0".to_vec();
+        bytes.extend(0.7f32.to_le_bytes());
+        bytes.extend(0.0f32.to_le_bytes());
+        bytes.extend([0, 0]);
+        for (layer, mode) in [(b"bg01", 3), (b"st01", 2)] {
+            bytes.push(0x47);
+            bytes.extend(layer);
+            bytes.extend(b"\0effect01\0\x01\0\x02\xc0");
+            for value in [5.0f32, 6.0, 0.0, 0.0, 0.7] {
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend([0, 0]);
+            bytes.extend(0.0f32.to_le_bytes());
+            bytes.push(0x48);
+            bytes.extend(layer);
+            bytes.extend(b"\0effect01\0\0\0");
+            bytes.extend([mode, 0, 0]);
+            bytes.push(0x57);
+            bytes.extend(layer);
+            bytes.extend([0, 0, 0]);
+        }
+        let next = bytes.len() - 8;
+        (bytes, next)
+    }
+
+    fn dual_position_fade_vm<'p, 'b>(program: &'p NativeProgram<'b>) -> NativeScriptVm<'p, 'b> {
+        let mut numbers = vec![0.0; 7];
+        numbers[6] = 30.0;
+        NativeScriptVm::new(
+            NativeControlVm::with_numbers(program, vec![], numbers, 0).unwrap(),
+            1,
+        )
+    }
+
+    fn dual_position_fade_scene() -> SceneState<StandardGraphic<()>, ()> {
+        let mut scene = input_scene();
+        let mut layer = scene.layers[&vec![1]].clone();
+        layer.payload.animations = crate::PositionAnimationBank::default();
+        scene.clear_all_layers();
+        for name in ["bg01", "st01"] {
+            let mut layer = layer.clone();
+            if name == "st01" {
+                // Original opcode34 ST08A_M.PNA is a static PNA character,
+                // not the Standard graphic used by the first synthetic repro.
+                layer.payload.kind = crate::GraphicKind::Pna;
+                layer.payload.pna = Some(crate::PnaAnimationBank::default());
+            }
+            assert!(scene
+                .insert_layer(name.encode_utf16().collect(), layer)
+                .is_ok());
+        }
+        scene
+    }
+
+    #[test]
+    fn dual_position_fade_input_finishes_two_properties_and_leaves_transition_natural() {
+        let (bytes, next) = dual_position_fade_input_program();
+        let program = NativeProgram::decode(&bytes, 16).unwrap();
+        let mut vm = dual_position_fade_vm(&program);
+        vm.step_transition(
+            &mut AsyncInputTransitionHost::default(),
+            crate::TransitionSettings {
+                speed: 0,
+                first_tick_cap: 16,
+            },
+        )
+        .unwrap();
+        let mut scene = dual_position_fade_scene();
+        for _ in 0..5 {
+            vm.step_animation(
+                &mut scene,
+                |bytes| Ok::<_, ()>(bytes.iter().copied().map(u16::from).collect()),
+                || Ok(()),
+            )
+            .unwrap();
+        }
+        for delta in [16, 84] {
+            assert!(!vm.advance_transition(delta).completion_event);
+            assert_eq!(vm.advance_animations(&mut scene, delta, 16, -1), 0);
+        }
+        let token = vm.pending_animation_input().unwrap();
+        let saved = vm.clone();
+        let positions: Vec<_> = scene
+            .layer_order()
+            .iter()
+            .map(|name| scene.layer(name).unwrap().payload.vectors[0])
+            .collect();
+        assert!(!vm
+            .interrupt_animation_waits(&mut scene, token + 999)
+            .unwrap());
+        assert_eq!(vm.control.pc, next);
+        assert_eq!(vm.transition_progress(), saved.transition_progress());
+        assert_eq!(vm.animations.waiting, saved.animations.waiting);
+        assert_eq!(
+            vm.animations.input_registrations,
+            saved.animations.input_registrations
+        );
+        assert_eq!(
+            vm.animation_input_generation(),
+            saved.animation_input_generation()
+        );
+        assert_eq!(
+            positions,
+            scene
+                .layer_order()
+                .iter()
+                .map(|name| scene.layer(name).unwrap().payload.vectors[0])
+                .collect::<Vec<_>>()
+        );
+        let snapshot =
+            crate::VmSnapshot::capture_with_program_ids(&vm, |_| Some("fixture".into())).unwrap();
+        let snapshot: crate::VmSnapshot =
+            bincode::deserialize(&bincode::serialize(&snapshot).unwrap()).unwrap();
+        let restored = snapshot.restore(|_| Some(&program)).unwrap();
+        for mut timeline in [vm, saved, restored] {
+            let mut scene = scene.clone();
+            assert!(timeline
+                .interrupt_animation_waits(&mut scene, token)
+                .unwrap());
+            assert!(!timeline
+                .interrupt_animation_waits(&mut scene, token)
+                .unwrap());
+            assert_eq!(timeline.control.pc, next);
+            assert_eq!(
+                timeline.transition_progress(),
+                snapshot
+                    .restore(|_| Some(&program))
+                    .unwrap()
+                    .transition_progress()
+            );
+            assert_eq!(
+                positions,
+                scene
+                    .layer_order()
+                    .iter()
+                    .map(|name| scene.layer(name).unwrap().payload.vectors[0])
+                    .collect::<Vec<_>>()
+            );
+            assert!(timeline.has_pending_animation_wait());
+            assert_eq!(timeline.pending_animation_input(), None);
+            let after =
+                crate::VmSnapshot::capture_with_program_ids(&timeline, |_| Some("fixture".into()))
+                    .unwrap();
+            let after: crate::VmSnapshot =
+                bincode::deserialize(&bincode::serialize(&after).unwrap()).unwrap();
+            let restored_after = after.restore(|_| Some(&program)).unwrap();
+            let cloned_after = timeline.clone();
+            for mut timeline in [timeline, cloned_after, restored_after] {
+                let mut scene = scene.clone();
+                let progress = timeline.transition_progress();
+                assert_eq!(timeline.advance_animations(&mut scene, 16, 16, -1), 2);
+                for name in ["bg01", "st01"] {
+                    assert_eq!(
+                        scene.layers[&name.encode_utf16().collect::<Vec<_>>()]
+                            .payload
+                            .vectors[0],
+                        [0.0, 30.0, 0.0]
+                    );
+                }
+                let mut finished = Vec::new();
+                assert_eq!(
+                    timeline
+                        .consume_animation_events(|layer, animation, context| {
+                            finished.push((
+                                String::from_utf16(layer).unwrap(),
+                                String::from_utf16(animation).unwrap(),
+                                context,
+                            ));
+                            Ok::<_, ()>(())
+                        })
+                        .unwrap(),
+                    2
+                );
+                assert_eq!(
+                    finished,
+                    [
+                        ("bg01".into(), "effect01".into(), -1),
+                        ("st01".into(), "effect01".into(), -1)
+                    ]
+                );
+                assert_eq!(timeline.control.pc, next);
+                assert_eq!(timeline.transition_progress(), progress);
+                assert!(!timeline.has_pending_animation_wait());
+                assert!(!timeline.advance_transition(599).completion_event);
+                assert!(timeline.advance_transition(1).completion_event);
+                assert!(!timeline.advance_transition(16).completion_event);
+                assert!(timeline
+                    .consume_transition_completion(&mut AsyncInputTransitionHost::default(), true));
+                assert!(!timeline
+                    .consume_transition_completion(&mut AsyncInputTransitionHost::default(), true));
+            }
+        }
+    }
+
+    #[test]
+    fn dual_position_fade_keeps_unknown_parameters_rejected_without_mutation() {
+        for variant in [
+            "effect",
+            "transition duration",
+            "curve",
+            "animation duration",
+            "displacement",
+            "first mode",
+            "history",
+            "blocking",
+            "same layer",
+            "PNA playback",
+            "first PNA",
+            "movie",
+        ] {
+            let (mut bytes, next) = dual_position_fade_input_program();
+            let decoded = NativeProgram::decode(&bytes, 16).unwrap();
+            let first_start = decoded.instructions[2].pc;
+            let second_commands: Vec<_> = decoded.instructions[4..=6]
+                .iter()
+                .map(|instruction| (instruction.pc, instruction.opcode))
+                .collect();
+            match variant {
+                "effect" => bytes[1] = 38,
+                "transition duration" => bytes[4..8].copy_from_slice(&0.6f32.to_le_bytes()),
+                "curve" => bytes[31] = 0,
+                "animation duration" => bytes[49..53].copy_from_slice(&0.6f32.to_le_bytes()),
+                "displacement" => {
+                    bytes[32] = 0;
+                    bytes[33..37].copy_from_slice(&0.0f32.to_le_bytes());
+                    bytes[37..41].copy_from_slice(&29.0f32.to_le_bytes());
+                }
+                "first mode" => bytes[first_start + 17] = 0,
+                "history" => bytes[next + 6..next + 8].copy_from_slice(&1i16.to_le_bytes()),
+                "blocking" | "PNA playback" | "first PNA" | "movie" => {}
+                "same layer" => {
+                    // Two distinct names on one object must not inherit the
+                    // oracle's evidence for two independent layer objects.
+                    for (pc, opcode) in second_commands {
+                        bytes[pc + 1..pc + 5].copy_from_slice(b"bg01");
+                        if opcode != 0x57 {
+                            bytes[pc + 6..pc + 14].copy_from_slice(b"effect02");
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let program = NativeProgram::decode(&bytes, 16).unwrap();
+            let mut vm = dual_position_fade_vm(&program);
+            vm.step_transition(
+                &mut AsyncInputTransitionHost::default(),
+                crate::TransitionSettings {
+                    speed: 0,
+                    first_tick_cap: 16,
+                },
+            )
+            .unwrap();
+            let mut scene = dual_position_fade_scene();
+            for _ in 0..5 {
+                vm.step_animation(
+                    &mut scene,
+                    |bytes| Ok::<_, ()>(bytes.iter().copied().map(u16::from).collect()),
+                    || Ok(()),
+                )
+                .unwrap();
+            }
+            if variant == "blocking" {
+                vm.transition.waiting = true;
+            }
+            if variant == "PNA playback" {
+                let bank = scene
+                    .layers
+                    .get_mut(&"st01".encode_utf16().collect::<Vec<_>>())
+                    .unwrap()
+                    .payload
+                    .pna
+                    .as_mut()
+                    .unwrap();
+                let name = "frame".encode_utf16().collect::<Vec<_>>();
+                assert!(bank
+                    .register(
+                        name.clone(),
+                        crate::PnaKey {
+                            frame: 0,
+                            fraction: 0.0,
+                            flag: false
+                        }
+                    )
+                    .unwrap());
+                bank.play_once(&name, 1000, 0, 16).unwrap();
+            }
+            if variant == "first PNA" {
+                let layer = &mut scene
+                    .layers
+                    .get_mut(&"bg01".encode_utf16().collect::<Vec<_>>())
+                    .unwrap()
+                    .payload;
+                layer.kind = crate::GraphicKind::Pna;
+                layer.pna = Some(crate::PnaAnimationBank::default());
+            }
+            if variant == "movie" {
+                scene
+                    .layers
+                    .get_mut(&"st01".encode_utf16().collect::<Vec<_>>())
+                    .unwrap()
+                    .payload
+                    .kind = crate::GraphicKind::Movie;
+            }
+            let token = vm.pending_animation_input().unwrap();
+            let before = bincode::serialize(&(
+                crate::VmSnapshot::capture_with_program_ids(&vm, |_| Some("fixture".into()))
+                    .unwrap(),
+                &scene,
+            ))
+            .unwrap();
+            assert!(!vm
+                .interrupt_animation_waits(&mut scene, token + 999)
+                .unwrap());
+            assert!(
+                matches!(
+                    vm.interrupt_animation_waits(&mut scene, token),
+                    Err(AnimationError::UnsupportedInputContext {
+                        context: "transition",
+                        ..
+                    })
+                ),
+                "{variant}"
+            );
+            assert_eq!(
+                before,
+                bincode::serialize(&(
+                    crate::VmSnapshot::capture_with_program_ids(&vm, |_| Some("fixture".into()))
+                        .unwrap(),
+                    &scene
+                ))
+                .unwrap(),
+                "{variant}"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_context_still_rejects_matching_property_input() {
+        let mut bytes = vec![0xe6];
+        bytes.extend(10u32.to_le_bytes());
+        bytes.extend(11u32.to_le_bytes());
+        bytes.extend([0x2e; 3]);
+        let program = NativeProgram::decode(&bytes, 8).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        vm.begin_parallel().unwrap();
+        vm.register_animation_wait(AnimationKey {
+            layer: vec![1],
+            animation: vec![2],
+            context: -1,
+        });
+        vm.end_animation_dispatch_batch();
+        let mut scene = input_scene();
+        let before = vm.animations.input_registrations.clone();
+        assert!(!vm.interrupt_animation_waits(&mut scene, 999).unwrap());
+        assert!(matches!(
+            vm.interrupt_animation_waits(&mut scene, 0),
+            Err(AnimationError::UnsupportedInputContext {
+                context: "parallel",
+                ..
+            })
+        ));
+        assert_eq!(vm.animations.input_registrations, before);
+        assert_eq!(scene.layers[&vec![1]].payload.vectors[0], [0.0; 3]);
     }
 
     #[test]

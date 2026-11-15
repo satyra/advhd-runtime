@@ -1378,12 +1378,19 @@ pub(crate) struct JournalCursor {
     last_count: usize,
     available: bool,
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct JournalPrefix {
     version: u8,
     requires_replay: bool,
     runs: Vec<(usize, String)>,
     available: bool,
+}
+struct PrefixPosition {
+    version: u8,
+    runs_consumed: usize,
+    front_consumed: usize,
+    events: usize,
+    bytes: usize,
 }
 impl Journal {
     pub(crate) fn cursor(&self) -> JournalCursor {
@@ -1461,59 +1468,79 @@ impl Journal {
             available: self.available,
         }
     }
-    pub(crate) fn resume_prefix(&mut self, prefix: &JournalPrefix) -> Result<(), String> {
+    pub(crate) fn validate_prefix(&self, prefix: &JournalPrefix) -> Result<(), String> {
+        self.prefix_position(prefix).map(|_| ())
+    }
+    fn prefix_position(&self, prefix: &JournalPrefix) -> Result<PrefixPosition, String> {
         if !(1..=11).contains(&prefix.version) {
             return Err("unsupported snapshot journal version".into());
         }
-        // A sidecar preserves the source session contract for an otherwise PC-only
-        // save. Explicit journal saves never change version.
-        if !self.restoring && self.runs.is_empty() && self.recorded_events == 0 {
-            self.version = prefix.version;
-        }
-        if prefix.version != self.version || !prefix.available {
+        // A sidecar preserves the source contract only for an unused PC-only
+        // journal. Validation does not change even that journal until success.
+        let version = if !self.restoring && self.runs.is_empty() && self.recorded_events == 0 {
+            prefix.version
+        } else {
+            self.version
+        };
+        if prefix.version != version || !prefix.available {
             return Err("snapshot journal version/availability mismatch".into());
         }
-        // Validate on a clone before replacing the authoritative replay cursor.
-        let mut pending = self.replay.clone();
-        let mut events = 0usize;
-        let mut bytes = 0usize;
+        let mut position = PrefixPosition {
+            version,
+            runs_consumed: 0,
+            front_consumed: 0,
+            events: 0,
+            bytes: 0,
+        };
         for (count, token) in &prefix.runs {
             if *count == 0 {
                 return Err("snapshot has empty journal run".into());
             }
-            events = events
+            position.events = position
+                .events
                 .checked_add(*count)
                 .ok_or("snapshot journal count overflow")?;
-            bytes = token
+            position.bytes = token
                 .len()
                 .checked_mul(*count)
-                .and_then(|n| bytes.checked_add(n))
+                .and_then(|n| position.bytes.checked_add(n))
                 .ok_or("snapshot journal size overflow")?;
-            if events > MAX_EVENTS || bytes > MAX_DECODED_BYTES {
+            if position.events > MAX_EVENTS || position.bytes > MAX_DECODED_BYTES {
                 return Err("snapshot journal prefix exceeds limits".into());
             }
             if self.restoring {
                 let mut remaining = *count;
                 while remaining != 0 {
-                    let Some((pending_count, pending_token)) = pending.front_mut() else {
+                    let Some((pending_count, pending_token)) =
+                        self.replay.get(position.runs_consumed)
+                    else {
                         return Err("snapshot journal prefix exceeds target".into());
                     };
                     if pending_token != token {
                         return Err("snapshot journal prefix differs from target".into());
                     }
-                    let consumed = remaining.min(*pending_count);
+                    let consumed = remaining.min(*pending_count - position.front_consumed);
                     remaining -= consumed;
-                    *pending_count -= consumed;
-                    if *pending_count == 0 {
-                        pending.pop_front();
+                    position.front_consumed += consumed;
+                    if position.front_consumed == *pending_count {
+                        position.runs_consumed += 1;
+                        position.front_consumed = 0;
                     }
                 }
             }
         }
-        self.replay = pending;
-        self.runs = prefix.runs.clone();
-        self.recorded_events = events;
-        self.recorded_bytes = bytes;
+        Ok(position)
+    }
+    pub(crate) fn resume_prefix(&mut self, prefix: JournalPrefix) -> Result<(), String> {
+        let position = self.prefix_position(&prefix)?;
+        self.replay.drain(..position.runs_consumed);
+        if position.front_consumed != 0 {
+            self.replay.front_mut().unwrap().0 -= position.front_consumed;
+        }
+        self.version = position.version;
+        self.runs = prefix.runs;
+        self.recorded_events = position.events;
+        self.recorded_bytes = position.bytes;
         self.requires_replay = prefix.requires_replay;
         Ok(())
     }
@@ -1522,6 +1549,114 @@ impl Journal {
 #[cfg(test)]
 mod snapshot_prefix_tests {
     use super::*;
+    fn state(journal: &Journal) -> Vec<u8> {
+        bincode::serialize(&(
+            journal.version,
+            journal.requires_replay,
+            &journal.runs,
+            &journal.replay,
+            journal.restoring,
+            journal.available,
+            journal.recorded_events,
+            journal.recorded_bytes,
+        ))
+        .unwrap()
+    }
+    #[test]
+    fn rejected_prefix_leaves_every_journal_field_and_replay_unchanged() {
+        for pc_only in [false, true] {
+            for variant in 0..7 {
+                let mut journal = if pc_only {
+                    Journal::new_session("", true).unwrap()
+                } else {
+                    Journal::new("J11;1,T:S:7:0=;3,p:0=false;1,T:S:12:1=").unwrap()
+                };
+                let mut prefix = JournalPrefix {
+                    version: 11,
+                    requires_replay: true,
+                    runs: vec![(1, "T:S:7:0=".into()), (2, "p:0=false".into())],
+                    available: true,
+                };
+                match variant {
+                    0 => prefix.version = 12,
+                    1 => prefix.available = false,
+                    2 => prefix.runs[1].0 = 0,
+                    3 => prefix.runs[1].0 = MAX_EVENTS,
+                    4 => prefix.runs[1] = (MAX_EVENTS - 1, "x".repeat(64)),
+                    5 => prefix.runs[1].0 = usize::MAX,
+                    _ => {
+                        // Mismatch occurs after a valid first run: validation
+                        // must not advance the authoritative replay cursor.
+                        prefix.runs[1].1 = "p:wrong=false".into();
+                        if pc_only {
+                            prefix.available = false;
+                        }
+                    }
+                }
+                let before = state(&journal);
+                assert!(
+                    journal.validate_prefix(&prefix).is_err(),
+                    "{pc_only}/{variant}"
+                );
+                assert_eq!(state(&journal), before);
+                assert!(
+                    journal.resume_prefix(prefix).is_err(),
+                    "{pc_only}/{variant}"
+                );
+                assert_eq!(state(&journal), before);
+            }
+        }
+    }
+    #[test]
+    fn owned_prefix_moves_strings_and_preserves_all_versions_and_snapshot_bytes() {
+        for version in 1..=11 {
+            let mut source = Journal::new("").unwrap();
+            source.version = version;
+            source.observe("T:S:7:0");
+            source.exchange("p:0", "false");
+            source.exchange("p:0", "false");
+            let prefix = source.prefix();
+            let encoded = bincode::serialize(&prefix).unwrap();
+            let runs_address = prefix.runs.as_ptr();
+            let string_address = prefix.runs[1].1.as_ptr();
+            let mut restored = Journal::new_session("", true).unwrap();
+            restored.resume_prefix(prefix).unwrap();
+            assert_eq!(restored.runs.as_ptr(), runs_address);
+            assert_eq!(restored.runs[1].1.as_ptr(), string_address);
+            assert_eq!(bincode::serialize(&restored.prefix()).unwrap(), encoded);
+            for journal in [&mut source, &mut restored] {
+                journal.exchange("p:0", "true");
+                journal.observe("T:S:12:1");
+            }
+            assert_eq!(restored.snapshot(), source.snapshot());
+        }
+    }
+    #[test]
+    fn checked_cursor_handles_partial_and_split_runs_without_copying_replay_strings() {
+        let mut journal = Journal::new("J11;1,T:S:7:0=;3,p:0=false;1,T:S:12:1=").unwrap();
+        let replay_string = journal.replay[1].1.as_ptr();
+        let prefix = JournalPrefix {
+            version: 11,
+            requires_replay: false,
+            runs: vec![
+                (1, "T:S:7:0=".into()),
+                (1, "p:0=false".into()),
+                (1, "p:0=false".into()),
+            ],
+            available: true,
+        };
+        journal.resume_prefix(prefix).unwrap();
+        assert_eq!(journal.replay[0].0, 1);
+        assert_eq!(journal.replay[0].1.as_ptr(), replay_string);
+        assert_eq!(journal.exchange("p:0", ""), "false");
+        journal.observe("T:S:12:1");
+        assert!(journal.at_target());
+        let mut too_short = Journal::new("J11;1,T:S:7:0=").unwrap();
+        let before = state(&too_short);
+        let prefix = journal.prefix();
+        assert!(too_short.resume_prefix(prefix).is_err());
+        assert_eq!(state(&too_short), before);
+    }
     #[test]
     fn compressed_prefix_keeps_tail_and_reconstructs_identical_full_journal() {
         let mut source = Journal::new_session("", true).unwrap();
@@ -1533,13 +1668,13 @@ mod snapshot_prefix_tests {
         source.observe("T:S:12:1");
         let full = source.snapshot().unwrap();
         let mut restored = Journal::new(&full).unwrap();
-        restored.resume_prefix(&prefix).unwrap();
+        restored.resume_prefix(prefix.clone()).unwrap();
         assert_eq!(restored.exchange("p:0", ""), "true");
         restored.observe("T:S:12:1");
         assert!(restored.at_target());
         assert_eq!(restored.snapshot().unwrap(), full);
         let mut wrong = Journal::new("J7;1,T:S:99:0=").unwrap();
-        assert!(wrong.resume_prefix(&prefix).is_err());
+        assert!(wrong.resume_prefix(prefix).is_err());
         assert!(wrong.runs.is_empty());
     }
     #[test]
@@ -1548,11 +1683,11 @@ mod snapshot_prefix_tests {
         source.observe("T:S:7:0");
         let prefix = source.prefix();
         let mut pc_only = Journal::new_session("", true).unwrap();
-        pc_only.resume_prefix(&prefix).unwrap();
+        pc_only.resume_prefix(prefix.clone()).unwrap();
         assert_eq!(pc_only.version, 11);
         assert!(!pc_only.restoring());
         let mut explicit = Journal::new("J7;1,T:S:7:0=").unwrap();
-        assert!(explicit.resume_prefix(&prefix).is_err());
+        assert!(explicit.resume_prefix(prefix).is_err());
         assert_eq!(explicit.version, 7);
     }
 }
