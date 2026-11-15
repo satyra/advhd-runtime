@@ -168,6 +168,8 @@ class MainActivity : Activity() {
     private var nativeSessionId = 0L
 
     private fun stopOwnedSession() {
+        if (restorePc != null) currentPc = null
+        discardRestore()
         if (ownsNativeSession) {
             ownsNativeSession = false
             nativeSessionId = 0L
@@ -184,9 +186,24 @@ class MainActivity : Activity() {
         checkpointImage = null
         callbackCheckpointBlocked = checkpointRequiresJournal
     }
+
+    private fun postPhaseAdvance(id: Long, epoch: Long) {
+        if (!phaseAdvanceQueued) return
+        phaseAdvanceQueued = false
+        val sessionId = nativeSessionId
+        handler.post {
+            if (running && ownsNativeSession && nativeSessionId == sessionId &&
+                waitId == id && phaseCheckpointEpoch == epoch) {
+                subtitle.performClick()
+            }
+        }
+    }
+
     private var gesturesDisabled = false
     private var restorePc: Int? = null
     private var restoreMarker = 0
+    private val pendingRestoreGalleryFlags = mutableSetOf<String>()
+    private val pendingRestoreSeenPages = mutableSetOf<String>()
     private val dialogueHistory = mutableListOf<String>()
     private var currentSpeaker = ""
     private val restoredSounds = mutableMapOf<String, String>()
@@ -991,12 +1008,59 @@ class MainActivity : Activity() {
 
     private fun noteDisplayedPage(pc: Int) {
         val key = if (currentScript == "CO_01") pc.toString() else "$currentScript@$pc"
-        displayedWasSeen = key in seenPages
-        if (seenPages.add(key)) {
-            settings.edit().putString("seen_identity", seenIdentity)
-                .putStringSet("seen_pages", seenPages.toSet()).apply()
+        displayedWasSeen = key in seenPages || key in pendingRestoreSeenPages
+        if (!displayedWasSeen) {
+            if (restorePc != null) {
+                pendingRestoreSeenPages.add(key)
+            } else {
+                seenPages.add(key)
+                settings.edit().putString("seen_identity", seenIdentity)
+                    .putStringSet("seen_pages", seenPages.toSet()).apply()
+            }
         }
         if (playback == Playback.ReadOnly && !displayedWasSeen) playback = Playback.Manual
+    }
+
+    private fun updatedGalleryFlags(discovered: Collection<String>): Set<String>? {
+        val flags = settings.getStringSet("gallery_flags_v1", emptySet()).orEmpty().toMutableSet()
+        return flags.takeIf { it.addAll(discovered) }
+    }
+
+    private fun recordGalleryFlags(flags: Collection<String>) {
+        if (restorePc != null) {
+            pendingRestoreGalleryFlags.addAll(flags)
+            return
+        }
+        val updated = updatedGalleryFlags(flags) ?: return
+        check(settings.edit().putStringSet("gallery_flags_v1", updated).commit()) { "鉴赏记录保存失败" }
+        android.util.Log.d("AdvHDGallery", "Progress persisted flags=${updated.size}")
+    }
+
+    private fun finishRestore() {
+        // The replay endpoint can arrive before the saved audio identities are validated.
+        playRestoredSounds()
+        val flags = pendingRestoreGalleryFlags.takeIf { it.isNotEmpty() }?.let(::updatedGalleryFlags)
+        val pages = if (pendingRestoreSeenPages.isEmpty()) null else seenPages + pendingRestoreSeenPages
+        if (flags != null || pages != null) {
+            val edit = settings.edit()
+            if (flags != null) edit.putStringSet("gallery_flags_v1", flags)
+            if (pages != null) edit.putString("seen_identity", seenIdentity).putStringSet("seen_pages", pages)
+            check(commitPreferenceEdit(settings, edit)) { "读档进度保存失败" }
+            if (pages != null) seenPages.addAll(pendingRestoreSeenPages)
+            if (flags != null) android.util.Log.d("AdvHDGallery", "Progress persisted flags=${flags.size}")
+        }
+        discardRestore()
+    }
+
+    private fun discardRestore() {
+        restoringJournal = false
+        restorePc = null
+        restoreMarker = 0
+        pendingRestoreGalleryFlags.clear()
+        pendingRestoreSeenPages.clear()
+        restoredSounds.clear()
+        replayedGainBases.clear()
+        restoredAudio = null
     }
 
     private fun playSystemCue(cue: String) {
@@ -1082,7 +1146,7 @@ class MainActivity : Activity() {
                 edit.putString(checkpointKey(destination, field), saves.getString(checkpointKey(source, field), null))
             }
         }
-        val saved = edit
+        val saved = commitPreferenceEdit(saves, edit
             .putInt(checkpointKey(slot, "pc"), pc)
             .putInt(checkpointKey(slot, "marker"), marker)
             .putString(checkpointKey(slot, "script"), script)
@@ -1093,8 +1157,7 @@ class MainActivity : Activity() {
             .putString(checkpointKey(slot, "sample"), if (storyEntry == "S1:opening") sampleIdentity(pc, script) else storyResources)
             .putLong(checkpointKey(slot, "date"), System.currentTimeMillis())
             .putString(checkpointKey(slot, "preview"), preview)
-            .putString(checkpointKey(slot, "thumbnail"), Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP))
-            .commit()
+            .putString(checkpointKey(slot, "thumbnail"), Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP)))
         loadButton.isEnabled = checkpointPc(1) != null
         if (!saved || !automatic) {
             status.text = if (saved) "已存档 · PC $pc" else "写入存档失败"
@@ -1238,15 +1301,9 @@ class MainActivity : Activity() {
         checkpointMarkerIdentity = ""
         checkpointJournal = ""
         checkpointImage = null
-        restoringJournal = false
         gesturesDisabled = false
-        restorePc = null
-        restoreMarker = 0
         dialogueHistory.clear()
-        restoredSounds.clear()
         loopOrdinals.clear()
-        replayedGainBases.clear()
-        restoredAudio = null
         failedAudioLoops.clear()
         registeredVoiceSlots.clear()
         voiceOrdinals.clear()
@@ -1277,14 +1334,9 @@ class MainActivity : Activity() {
                            expectedResources: String, preservedAudio: AudioVoice?,
                            gain: AudioSceneCheckpoint? = null) {
         clearOpeningKeeping(preservedAudio)
-        restoredAudio = gain
         storyEntry = entry
         storyResources = ""
-        restoringJournal = journal.isNotEmpty()
         background.contentDescription = "Rust 虚拟机当前场景"
-        restorePc = target
-        restoreMarker = marker
-        restoreScript = script
         currentScript = script
         choiceHistory = choices
         seenIdentity = sampleIdentity(9435)
@@ -1297,6 +1349,11 @@ class MainActivity : Activity() {
         nativeClickVoice(settings.getBoolean("click_voice", false))
         nativeSessionId = nativeStart(gameRoot.absolutePath, script, target ?: 0, marker, choices, foreground, journal, File(filesDir, "movie-checkpoints").absolutePath, entry, expectedResources)
         ownsNativeSession = true
+        restoredAudio = gain
+        restoringJournal = journal.isNotEmpty()
+        restorePc = target
+        restoreMarker = marker
+        restoreScript = script
         running = true
         status.text = if (target == null) "正在开始游戏…" else "正在恢复存档…"
         handler.post(poll)
@@ -1308,6 +1365,7 @@ class MainActivity : Activity() {
         var sourceChannels = 2
         var associatedPan = false
         var ready = false
+        var startRequested = false
         var started = false
         var gain = 1f
         var scriptBase = 1000
@@ -1523,10 +1581,17 @@ class MainActivity : Activity() {
 
     private fun movieVolume(): Float = (volumeSetting(308) / 1000f) * (volumeSetting(314) / 1000f)
 
+    private fun startVoiceIfForeground(voice: AudioVoice) {
+        voice.startRequested = true
+        if (foreground) {
+            voice.player.start()
+            voice.started = true
+        }
+    }
+
     private fun releaseVoice(voice: AudioVoice) {
         val fade = voice.fade
         voice.fade = null
-        fade?.cancel()
         voice.gainRamp = null
         val slot = audioSlots.entries.firstOrNull { it.value === voice }?.key
         if (slot != null) {
@@ -1534,6 +1599,7 @@ class MainActivity : Activity() {
             registeredVoiceSlots.remove(slot)
         }
         audioVoices.remove(voice)
+        fade?.cancel()
         voice.player.release()
     }
 
@@ -1543,11 +1609,12 @@ class MainActivity : Activity() {
     }
 
     private fun audioPlaybackFailed(slot: String, voice: AudioVoice, what: Int, extra: Int) {
-        if (audioSlots[slot] === voice && voice.loopIdentity != null) {
+        val current = audioSlots[slot] === voice
+        if (current && voice.loopIdentity != null) {
             failedAudioLoops[slot] = tracksAudioGain(voice)
         }
         releaseVoice(voice)
-        status.text = "音频播放失败（$what/$extra）"
+        if (current) status.text = "音频播放失败（$what/$extra）"
     }
 
     private fun playScriptAudio(event: String) {
@@ -1577,7 +1644,7 @@ class MainActivity : Activity() {
         if (repeats == -1 && !systemCue && !restored) {
             loopOrdinals[slot] = (loopOrdinals[slot] ?: 0) + 1
         }
-        if (!systemCue && restorePc != null) {
+        if (!systemCue && !restored && restorePc != null) {
             restoredSounds.remove(slot)
             replayedGainBases.remove(slot)
             if (music || archive == "Voice.arc" || repeats == -1) {
@@ -1585,12 +1652,7 @@ class MainActivity : Activity() {
             }
             return
         }
-        if (archive == "Voice.arc" && slot != "ConfTestVoice") {
-            lastVoiceEvent = event
-            messageMenu.invalidate()
-        }
         audioSlots[slot]?.let(::releaseVoice)
-        val player = MediaPlayer()
         val channel = when {
             music -> 310
             systemCue || slot == "systemse" -> 324
@@ -1599,8 +1661,9 @@ class MainActivity : Activity() {
             archive == "Se.arc" -> 312
             else -> 0
         }
-        val voice = AudioVoice(player, archive == "Voice.arc", channel,
-            if (previewCharacter != 0) previewCharacter else if (channel == 316) nativeVoiceCharacter(slot) else 0)
+        val character = if (previewCharacter != 0) previewCharacter else if (channel == 316) nativeVoiceCharacter(slot) else 0
+        val player = MediaPlayer()
+        val voice = AudioVoice(player, archive == "Voice.arc", channel, character)
         val fadeTicks = if (savedGain == null) fields[7].toLong() else 0L
         val delayTicks = if (savedGain == null) fields[8].toLong() else 0L
         voice.loopIdentity = if (repeats == -1 && !systemCue) AudioSourceIdentity.fromPlay(fields, loopOrdinals.getValue(slot)) else null
@@ -1615,25 +1678,15 @@ class MainActivity : Activity() {
         voice.pan = fields[9].toInt()
         voice.sourceChannels = fields[10].toInt()
         voice.associatedPan = fields[11] == "1"
-        audioSlots[slot] = voice
-        audioVoices.add(voice)
-        player.setAudioAttributes(AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_GAME)
-            .setContentType(if (music) AudioAttributes.CONTENT_TYPE_MUSIC else if (archive == "Voice.arc") AudioAttributes.CONTENT_TYPE_SPEECH else AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build())
-        FileInputStream(File(gameRoot, archive)).use {
-            player.setDataSource(it.fd, fields[3].toLong(), fields[4].toLong())
-        }
-        player.isLooping = repeats == -1
         player.setOnPreparedListener {
+            if (audioSlots[slot] !== voice) return@setOnPreparedListener
             voice.ready = true
             val now = android.os.SystemClock.elapsedRealtime()
             resumeSavedAudioGain(voice, now)
             sampleAudioGain(voice, now)
             applyVolume(voice)
             if (fadeTicks == 0L && delayTicks == 0L) {
-                voice.started = true
-                if (foreground) it.start()
+                startVoiceIfForeground(voice)
             } else {
                 val fade = ValueAnimator.ofFloat(0f, 1f).apply {
                     startDelay = delayTicks
@@ -1641,8 +1694,7 @@ class MainActivity : Activity() {
                     interpolator = LinearInterpolator()
                     addListener(object : AnimatorListenerAdapter() {
                         override fun onAnimationStart(animation: Animator) {
-                            voice.started = true
-                            if (foreground) player.start()
+                            if (voice.fade === animation) startVoiceIfForeground(voice)
                         }
                         override fun onAnimationEnd(animation: Animator) {
                             if (voice.fade === animation) {
@@ -1652,6 +1704,7 @@ class MainActivity : Activity() {
                         }
                     })
                     addUpdateListener { animation ->
+                        if (voice.fade !== animation) return@addUpdateListener
                         voice.gain = (animation.animatedFraction * voice.sourceBase).toInt() / 1000f
                         applyVolume(voice)
                     }
@@ -1670,7 +1723,7 @@ class MainActivity : Activity() {
             if (remainingReplays > 0) {
                 remainingReplays--
                 android.util.Log.d("AdvHDAudio", "repeat slot=$slot remaining=$remainingReplays")
-                if (foreground) it.start()
+                startVoiceIfForeground(voice)
             } else {
                 releaseVoice(voice)
             }
@@ -1679,7 +1732,26 @@ class MainActivity : Activity() {
             audioPlaybackFailed(slot, voice, what, extra)
             true
         }
-        player.prepareAsync()
+        try {
+            player.setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_GAME)
+                .setContentType(if (music) AudioAttributes.CONTENT_TYPE_MUSIC else if (archive == "Voice.arc") AudioAttributes.CONTENT_TYPE_SPEECH else AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build())
+            FileInputStream(File(gameRoot, archive)).use {
+                player.setDataSource(it.fd, fields[3].toLong(), fields[4].toLong())
+            }
+            player.isLooping = repeats == -1
+            player.prepareAsync()
+        } catch (error: Exception) {
+            player.release()
+            throw error
+        }
+        audioSlots[slot] = voice
+        audioVoices.add(voice)
+        if (archive == "Voice.arc" && slot != "ConfTestVoice") {
+            lastVoiceEvent = event
+            messageMenu.invalidate()
+        }
         android.util.Log.d("AdvHDAudio", "prepare slot=$slot archive=$archive offset=${fields[3]}")
     }
 
@@ -1691,7 +1763,7 @@ class MainActivity : Activity() {
         replayedGainBases.remove(fields[1])
         val voice = audioSlots.remove(fields[1]) ?: return
         val fadeMillis = fields[2].toLong()
-        if (fadeMillis == 0L) {
+        if (fadeMillis == 0L || !voice.started) {
             releaseVoice(voice)
             return
         }
@@ -1710,9 +1782,9 @@ class MainActivity : Activity() {
         val fade = ValueAnimator.ofFloat(voice.gain, 0f).apply {
             duration = fadeMillis
             interpolator = LinearInterpolator()
-            addUpdateListener {
-                val gain = it.animatedValue as Float
-                voice.gain = gain
+            addUpdateListener { animation ->
+                if (voice.fade !== animation) return@addUpdateListener
+                voice.gain = animation.animatedValue as Float
                 applyVolume(voice)
             }
             addListener(object : AnimatorListenerAdapter() {
@@ -1781,8 +1853,7 @@ class MainActivity : Activity() {
         val options = fields.drop(4).chunked(2)
         applyNativeFrame()
         if (!restoringJournal && restoreMarker == 0 && restorePc == pc && restoreScript == script) {
-            restorePc = null
-            playRestoredSounds()
+            finishRestore()
         }
         if (autosave) writeCheckpoint(201, pc, script, options.joinToString(" / ") { it[1] }, automatic = true)
         waitId = null
@@ -1877,6 +1948,8 @@ class MainActivity : Activity() {
                             val fields = event.split('\t')
                             val script = fields[1]
                             val pc = fields[2].toInt()
+                            val autosave = fields[3].toBooleanStrict()
+                            val marker = fields[4].toInt()
                             clearCrossfade()
                             applyNativeFrame()
                             checkpointMarkerIdentity = ""
@@ -1888,13 +1961,11 @@ class MainActivity : Activity() {
                                     (background.drawable as BitmapDrawable).bitmap.copy(Bitmap.Config.ARGB_8888, false) else null
                                 callbackCheckpointBlocked = checkpointRequiresJournal && checkpointJournal.isEmpty()
                             }
-                            if (!restoringJournal && restoreMarker == fields[4].toInt() && restorePc == pc && restoreScript == script) {
-                                restorePc = null
-                                restoreMarker = 0
-                                playRestoredSounds()
+                            if (!restoringJournal && restoreMarker == marker && restorePc == pc && restoreScript == script) {
+                                finishRestore()
                             }
-                            if (fields[3].toBooleanStrict()) {
-                                writeCheckpoint(201, pc, script, "自动存档 · $script PC$pc", automatic = true, marker = fields[4].toInt())
+                            if (autosave) {
+                                writeCheckpoint(201, pc, script, "自动存档 · $script PC$pc", automatic = true, marker = marker)
                             }
                             android.util.Log.d("AdvHDSave", "Automatic marker script=$script pc=$pc save=${fields[3]}")
                         }
@@ -1953,9 +2024,7 @@ class MainActivity : Activity() {
                                 handler.post(this)
                                 return
                             }
-                            if (!restoringJournal) restorePc = null
                             if (speaker.text.toString() != currentSpeaker) speaker.text = currentSpeaker
-                            if (!restoringJournal && target != null) playRestoredSounds()
                             currentPc = pc
                             currentScript = script
                             noteDisplayedPage(pc)
@@ -1975,6 +2044,7 @@ class MainActivity : Activity() {
                             parallelTextDisplayed = fields[5].toBooleanStrict()
                             saveButton.isEnabled = !dataActionsDisabled && !parallelCheckpointBlocked && !callbackCheckpointBlocked
                             messageMenu.invalidate()
+                            if (!restoringJournal && target != null) finishRestore()
                             scheduleAutomaticAdvance()
                         }
                         "G" -> {
@@ -2047,14 +2117,7 @@ class MainActivity : Activity() {
                             }
                         }
                         "RESOURCE" -> storyResources = event.substringAfter('\t')
-                        "GAL" -> {
-                            val flags = settings.getStringSet("gallery_flags_v1", emptySet()).orEmpty().toMutableSet()
-                            val changed = flags.addAll(event.substringAfter('\t').split(',').filter { it.isNotEmpty() })
-                            if (changed) {
-                                check(settings.edit().putStringSet("gallery_flags_v1", flags).commit()) { "鉴赏记录保存失败" }
-                                android.util.Log.d("AdvHDGallery", "Progress persisted flags=${flags.size}")
-                            }
-                        }
+                        "GAL" -> recordGalleryFlags(event.substringAfter('\t').split(',').filter { it.isNotEmpty() })
                         "Y" -> {
                             status.text = "正在校验游戏资源… ${event.substringAfter('\t')}%"
                         }
@@ -2119,10 +2182,7 @@ class MainActivity : Activity() {
                             }
                             saveButton.isEnabled = !dataActionsDisabled && waitId != null
                             messageMenu.invalidate()
-                            if (phaseAdvanceQueued) {
-                                phaseAdvanceQueued = false
-                                handler.post { if (waitId == id && phaseCheckpointEpoch == epoch) subtitle.performClick() }
-                            }
+                            postPhaseAdvance(id, epoch)
                         }
                         "PX" -> {
                             val fields = event.split('\t')
@@ -2133,17 +2193,11 @@ class MainActivity : Activity() {
                                 pendingPhaseSave = null
                                 status.text = "当前演出状态无法保存，请稍后重试"
                                 saveButton.isEnabled = waitId != null && !dataActionsDisabled && !parallelCheckpointBlocked && !callbackCheckpointBlocked
-                                if (phaseAdvanceQueued) {
-                                    phaseAdvanceQueued = false
-                                    handler.post { if (waitId == request.id && phaseCheckpointEpoch == request.epoch) subtitle.performClick() }
-                                }
+                                postPhaseAdvance(request.id, request.epoch)
                             }
                         }
                         "O" -> {
-                            restoringJournal = false
-                            restorePc = null
-                            restoreMarker = 0
-                            playRestoredSounds()
+                            finishRestore()
                             scheduleAutomaticAdvance()
                         }
                         "Q" -> {
@@ -2180,6 +2234,7 @@ class MainActivity : Activity() {
                             )
                         }
                         "R" -> {
+                            check(restorePc == null) { "读档未到达存档位置即返回标题" }
                             val returnedTitle = nativeBitmap(nativeTakeFrame())
                             val annaCompleted = event.substringAfter('\t').toBooleanStrict()
                             if (annaCompleted) saves.edit().putBoolean(annaCompletionKey(), true).apply()
@@ -2191,8 +2246,14 @@ class MainActivity : Activity() {
                             return
                         }
                         "D", "E" -> {
-                            if (event.startsWith("E")) releaseAudio()
-                            status.text = event.substringAfter('\t')
+                            val failedRestore = restorePc != null
+                            if (event.startsWith("E") || failedRestore) releaseAudio()
+                            if (failedRestore) {
+                                saveButton.isEnabled = false
+                                stopOwnedSession()
+                            }
+                            val message = event.substringAfter('\t')
+                            status.text = if (failedRestore && event.startsWith("D")) "读档未到达存档位置：$message" else message
                             running = false
                             waitId = null
                             subtitle.isClickable = false
@@ -2348,7 +2409,7 @@ class MainActivity : Activity() {
                 invalidateJournalBoundary()
                 waitId = null
                 messageMenu.invalidate()
-                handler.removeCallbacks(automaticAdvance)
+                this@MainActivity.handler.removeCallbacks(automaticAdvance)
                 isClickable = false
                 saveButton.isEnabled = false
                 try {
@@ -2641,7 +2702,7 @@ class MainActivity : Activity() {
         handler.removeCallbacks(audioGainTick)
         audioGainTick.run()
         for (voice in audioVoices.toList()) {
-            if (voice.ready && voice.started) voice.player.start()
+            if (voice.ready && voice.startRequested) startVoiceIfForeground(voice)
             voice.fade?.resume()
         }
     }

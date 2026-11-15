@@ -47,7 +47,6 @@ import org.json.JSONObject;
 /** Traverses the original IYO route. The driver force-stops the app between invocations. */
 final class IyoStoryScenario {
     private static final String TAG = "AdvHDIyoQA";
-    private static final String PREFIX = "round118-iyo-";
     private static final String SLOT = "slot_130_";
     private static final String FLAGS = "gallery_flags_v1";
     private static final String COMPLETION = "1009";
@@ -69,6 +68,7 @@ final class IyoStoryScenario {
 
     private final Instrumentation test;
     private final Bundle args;
+    private final String evidencePrefix;
     private final SharedPreferences settings;
     private final SharedPreferences saves;
     private final File privateDir;
@@ -96,6 +96,9 @@ final class IyoStoryScenario {
     private IyoStoryScenario(Instrumentation test, Bundle args) {
         this.test = test;
         this.args = args;
+        String evidenceRound = args.getString("evidence_round", "round118");
+        require(evidenceRound.matches("round[0-9]+"), "Invalid IYO evidence_round");
+        evidencePrefix = evidenceRound + "-iyo-";
         settings = test.getTargetContext().getSharedPreferences("player_settings", 0);
         saves = test.getTargetContext().getSharedPreferences("opening_checkpoint_v1", 0);
         privateDir = test.getTargetContext().getFilesDir();
@@ -191,7 +194,7 @@ final class IyoStoryScenario {
 
     private String evidenceName() {
         String phase = args.getString("iyo_phase");
-        return PREFIX + ("title".equals(phase) ? phase : phase + "-" + start + "-" + end);
+        return evidencePrefix + ("title".equals(phase) ? phase : phase + "-" + start + "-" + end);
     }
 
     @SuppressWarnings("unchecked")
@@ -706,7 +709,7 @@ final class IyoStoryScenario {
     }
 
     private File checkpointMetadata(int boundaryPage) {
-        return new File(privateDir, PREFIX + "checkpoint-page" + boundaryPage + ".json");
+        return new File(privateDir, evidencePrefix + "checkpoint-page" + boundaryPage + ".json");
     }
 
     private JSONObject verifyCheckpoint(boolean cold) throws Exception {

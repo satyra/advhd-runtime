@@ -105,8 +105,9 @@ static int emit_frame(MovieDecoder *movie, uint8_t *rgba, size_t rgba_size,
         if (rgba_size < (size_t)stride * height) return AVERROR(ENOSPC);
         if (frame->width != stride / 4 || frame->height != height ||
             frame->format != movie->codec[VIDEO]->pix_fmt) return AVERROR_INVALIDDATA;
-        uint8_t *data[] = {rgba};
-        const int strides[] = {stride};
+        // sws_scale copies four plane entries even for packed RGBA.
+        uint8_t *data[4] = {rgba};
+        const int strides[4] = {stride};
         result = sws_scale(movie->scale, (const uint8_t * const *)frame->data,
             frame->linesize, 0, height, data, strides);
         if (result < 0) return result;

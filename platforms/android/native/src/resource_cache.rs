@@ -1,7 +1,30 @@
 //! Reuse a content fingerprint while the resource file identities are unchanged.
 //! This detects ordinary file edits/replacement, not hostile metadata forgery.
 use sha2::{Digest, Sha256};
-use std::{fs, io, path::Path};
+use std::{
+    fs,
+    io::{self, Read},
+    path::Path,
+};
+
+const CACHE_FILENAME: &str = ".advhd-resource-fingerprint-v1";
+const RECORD_VERSION: &str = "2";
+const SHA256_HEX_LEN: usize = 64;
+const RECORD_LEN: usize = RECORD_VERSION.len() + 3 * (1 + SHA256_HEX_LEN);
+
+fn cached_digest<'a>(record: &'a str, key: &str) -> Option<&'a str> {
+    if record.len() != RECORD_LEN {
+        return None;
+    }
+    let (body, checksum) = record.rsplit_once('\n')?;
+    let (version, entry) = body.split_once('\n')?;
+    let (cached_key, digest) = entry.split_once('\n')?;
+    (version == RECORD_VERSION
+        && cached_key == key
+        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && checksum == format!("{:x}", Sha256::digest(body)))
+    .then_some(digest)
+}
 
 fn manifest(root: &Path) -> io::Result<String> {
     let mut files = fs::read_dir(root)?
@@ -57,16 +80,16 @@ pub(crate) fn load_or_compute(
     compute: impl FnOnce() -> io::Result<String>,
 ) -> io::Result<(String, CacheStatus)> {
     let before = manifest(root)?;
-    let cache = root.join(".advhd-resource-fingerprint-v1");
-    let read_error = match fs::read_to_string(&cache) {
-        Ok(record) => {
-            if let Some((key, digest)) = record.split_once('\n') {
-                if key == before
-                    && digest.len() == 64
-                    && digest.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return Ok((digest.to_owned(), CacheStatus::Hit));
-                }
+    let cache = root.join(CACHE_FILENAME);
+    let mut record = String::new();
+    let read_result = fs::File::open(&cache).and_then(|file| {
+        file.take((RECORD_LEN + 1) as u64)
+            .read_to_string(&mut record)
+    });
+    let read_error = match read_result {
+        Ok(_) => {
+            if let Some(digest) = cached_digest(&record, &before) {
+                return Ok((digest.to_owned(), CacheStatus::Hit));
             }
             None
         }
@@ -79,9 +102,10 @@ pub(crate) fn load_or_compute(
             "game resources changed during fingerprinting",
         ));
     }
-    // A truncated write is a cache miss next time; the journal still uses the
-    // original full-content hash, never the metadata key.
-    let write_error = fs::write(cache, format!("{before}\n{digest}")).err();
+    // Keep the checksum separate from the full-content hash used by the journal.
+    let body = format!("{RECORD_VERSION}\n{before}\n{digest}");
+    let checksum = Sha256::digest(&body);
+    let write_error = fs::write(cache, format!("{body}\n{checksum:x}")).err();
     Ok((
         digest,
         CacheStatus::Miss {
@@ -136,10 +160,10 @@ mod tests {
         assert!(!cache_hit(&root, compute));
         fs::remove_file(root.join("movie.CMV")).unwrap();
         assert!(!cache_hit(&root, compute));
-        fs::write(root.join(".advhd-resource-fingerprint-v1"), "partial").unwrap();
+        fs::write(root.join(CACHE_FILENAME), "partial").unwrap();
         assert!(!cache_hit(&root, compute));
         assert!(cache_hit(&root, || panic!("cache hit")));
-        fs::remove_file(root.join(".advhd-resource-fingerprint-v1")).unwrap();
+        fs::remove_file(root.join(CACHE_FILENAME)).unwrap();
         assert!(load_or_compute(&root, || {
             fs::write(&arc, b"concurrent change")?;
             compute()
@@ -149,12 +173,57 @@ mod tests {
     }
 
     #[test]
+    fn rebuilds_corrupt_and_legacy_cache_records() {
+        let root =
+            std::env::temp_dir().join(format!("advhd-fingerprint-rebuild-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let cache = root.join(CACHE_FILENAME);
+        let arc = root.join("script.arc");
+        fs::write(&arc, b"original").unwrap();
+        let compute = || Ok(format!("{:x}", Sha256::digest(fs::read(&arc)?)));
+        let expected = compute().unwrap();
+        assert!(!cache_hit(&root, compute));
+        let record = fs::read_to_string(&cache).unwrap();
+        let mut wrong_digest = expected.clone();
+        let replacement = if expected.starts_with('0') { '1' } else { '0' };
+        wrong_digest.replace_range(..1, &replacement.to_string());
+        for (kind, invalid_record) in [
+            (
+                "hex substitution",
+                record.replacen(&expected, &wrong_digest, 1),
+            ),
+            ("truncated", record[..record.len() - 1].to_owned()),
+            (
+                "legacy",
+                format!("{}\n{expected}", manifest(&root).unwrap()),
+            ),
+            ("oversized", format!("{record}0")),
+        ] {
+            fs::write(&cache, invalid_record).unwrap();
+            let (digest, status) = load_or_compute(&root, compute).unwrap();
+            assert!(
+                matches!(
+                    status,
+                    CacheStatus::Miss {
+                        read_error: None,
+                        write_error: None
+                    }
+                ),
+                "{kind}: {status:?}"
+            );
+            assert_eq!(digest, expected, "{kind}");
+            assert!(cache_hit(&root, || panic!("rebuilt cache must hit")));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn unavailable_cache_does_not_mask_the_content_result() {
         let root = std::env::temp_dir().join(format!(
             "advhd-fingerprint-unavailable-{}",
             std::process::id()
         ));
-        let cache = root.join(".advhd-resource-fingerprint-v1");
+        let cache = root.join(CACHE_FILENAME);
         fs::create_dir_all(&cache).unwrap();
         let arc = root.join("script.arc");
         fs::write(&arc, b"original").unwrap();

@@ -1,0 +1,12 @@
+{
+  "adb": "C:/Android/platform-tools/adb.exe",
+  "ldconsole": "C:/LDPlayer/ldconsole.exe",
+  "ldconsole_encoding": "mbcs",
+  "instance_index": "10",
+  "instance_name": "advhd-dedicated-qa",
+  "adb_serial": "emulator-5554",
+  "ro_serialno": "replace-with-dedicated-instance-serial",
+  "package": "org.advhd.probe",
+  "evidence_dir": "./evidence/round-example",
+  "run_prefix": "round-example-"
+}

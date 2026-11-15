@@ -538,13 +538,18 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         let Ok(index) = program.index(self.control.pc) else {
             return false;
         };
-        let [.., start, next] = &program.instructions[..=index] else {
+        let Some([.., start, next]) = program.instructions.get(..=index) else {
             return false;
         };
         if (start.opcode, next.opcode) != (0x48, 0x57) {
             return false;
         }
         let start = AnimationWaitParameters::parse(start.operands).expect("validated 48 layout");
+        // The verified IYO sequence follows with the same layer's zero history
+        // limit. Do not consume input for other, unverified 48/57 combinations.
+        if next.operands.strip_suffix(&[0, 0, 0]) != Some(start.layer_name) {
+            return false;
+        }
         (
             start.repeat_override,
             start.wait_mode,
@@ -1346,8 +1351,7 @@ mod tests {
         (bytes, transition_pc, speaker_pc)
     }
 
-    #[test]
-    fn iyo_scale_input_finishes_only_property_wait_under_additive_flash() {
+    fn iyo_scale_input_program(next_layer: &[u8], history_limit: i16) -> (Vec<u8>, usize) {
         // IYO_12 1B8C5/1B90B/1B938/1B94C with the two indirect scales resolved.
         let mut bytes =
             b"\x65\x16\0\0\0\0\x40\x40\0\0\0\0\0\0\x47st01\0effect01\0\x02\0\x02\0".to_vec();
@@ -1357,7 +1361,82 @@ mod tests {
         }
         bytes.extend(b"\0\0\x48st01\0effect01\0\0\0\x02\0\0");
         let next_batch = bytes.len();
-        bytes.extend(b"\x57st01\0\0\0");
+        bytes.push(0x57);
+        bytes.extend(next_layer);
+        bytes.push(0);
+        bytes.extend(history_limit.to_le_bytes());
+        (bytes, next_batch)
+    }
+
+    #[test]
+    fn iyo_scale_input_rejects_unverified_following_history_parameters() {
+        for (next_layer, limit) in [
+            (b"st02".as_slice(), 0),
+            (b"missing", 0),
+            (b"st01", 1),
+            (b"st01", -1),
+            (b"", 0),
+        ] {
+            let (mut bytes, next_batch) = iyo_scale_input_program(next_layer, limit);
+            if next_layer.is_empty() {
+                bytes.truncate(next_batch); // The 48 wait is the final instruction.
+            }
+            let program = NativeProgram::decode(&bytes, 4).unwrap();
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+            vm.step_transition(
+                &mut AsyncInputTransitionHost::default(),
+                crate::TransitionSettings {
+                    speed: 0,
+                    first_tick_cap: 16,
+                },
+            )
+            .unwrap();
+            let mut scene = input_scene();
+            let layer_name: Vec<_> = "st01".encode_utf16().collect();
+            let mut layer = scene.layers[&vec![1]].clone();
+            scene.clear_all_layers();
+            layer.payload.animations = crate::PositionAnimationBank::default();
+            layer.payload.vectors[2] = [1.05, 1.05, 1.0];
+            assert!(scene
+                .insert_layer(layer_name.clone(), layer.clone())
+                .is_ok());
+            assert!(scene
+                .insert_layer("st02".encode_utf16().collect(), layer)
+                .is_ok());
+            for _ in 0..2 {
+                vm.step_animation(
+                    &mut scene,
+                    |bytes| Ok::<_, ()>(bytes.iter().copied().map(u16::from).collect()),
+                    || Ok(()),
+                )
+                .unwrap();
+            }
+            vm.advance_transition(2240);
+            vm.advance_animations(&mut scene, 2240, 2240, -1);
+            let token = vm.pending_animation_input().unwrap();
+            let progress = vm.transition_progress();
+            let scale = scene.layers[&layer_name].payload.vectors[2];
+            assert!(
+                matches!(
+                    vm.interrupt_animation_waits(&mut scene, token),
+                    Err(AnimationError::UnsupportedInputContext {
+                        context: "transition",
+                        ..
+                    })
+                ),
+                "accepted unverified 57 layer={next_layer:?} limit={limit}"
+            );
+            assert_eq!(vm.animation_input_generation(), 0);
+            assert_eq!(vm.pending_animation_input(), Some(token));
+            assert_eq!(vm.transition_progress(), progress);
+            assert_eq!(scene.layers[&layer_name].payload.vectors[2], scale);
+            assert_eq!(vm.control.pc, next_batch);
+        }
+    }
+
+    #[test]
+    fn iyo_scale_input_finishes_only_property_wait_under_additive_flash() {
+        let (bytes, next_batch) = iyo_scale_input_program(b"st01", 0);
         let program = NativeProgram::decode(&bytes, 4).unwrap();
         let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
         let mut host = AsyncInputTransitionHost::default();

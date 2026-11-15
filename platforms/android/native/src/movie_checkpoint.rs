@@ -2,7 +2,7 @@
 use advhd_probe::Frame;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,6 +26,22 @@ fn frame_path(directory: &Path, token: &str) -> Result<PathBuf, String> {
         return Err("Invalid movie frame digest".into());
     }
     Ok(directory.join(format!("{hash}.frame")))
+}
+
+fn create_temporary(directory: &Path, sequence: &AtomicU64) -> io::Result<(PathBuf, File)> {
+    loop {
+        let path = directory.join(format!(
+            ".movie-{}-{}.tmp",
+            std::process::id(),
+            sequence.fetch_add(1, Ordering::Relaxed)
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            // A killed process can leave this name behind before its PID is reused.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Store the exact ARGB integers passed by the host, using a content-addressed file.
@@ -52,16 +68,8 @@ pub(crate) fn store(directory: &Path, frame: Option<&Frame>) -> Result<String, S
         load(directory, &token)?;
         return Ok(token);
     }
-    let temporary = directory.join(format!(
-        ".movie-{}-{}.tmp",
-        std::process::id(),
-        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(|error| error.to_string())?;
+    let (temporary, mut file) =
+        create_temporary(directory, &TEMP_SEQUENCE).map_err(|error| error.to_string())?;
     let result = (|| -> Result<(), String> {
         file.write_all(&bytes).map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
@@ -180,6 +188,23 @@ mod tests {
         invalid.width = WIDTH;
         invalid.argb.pop();
         assert!(store(&directory.0, Some(&invalid)).is_err());
+    }
+
+    #[test]
+    fn abandoned_temporary_name_does_not_block_a_reused_pid() {
+        let directory = Directory::new();
+        let abandoned = directory
+            .0
+            .join(format!(".movie-{}-17.tmp", std::process::id()));
+        fs::write(&abandoned, b"partial frame").unwrap();
+        let (path, _) = create_temporary(&directory.0, &AtomicU64::new(17)).unwrap();
+        assert_eq!(
+            path,
+            directory
+                .0
+                .join(format!(".movie-{}-18.tmp", std::process::id()))
+        );
+        assert_eq!(fs::read(abandoned).unwrap(), b"partial frame");
     }
     #[test]
     fn concurrent_writers_publish_one_complete_frame() {

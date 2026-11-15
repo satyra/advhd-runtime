@@ -164,7 +164,9 @@ final class IyoMovieScenario {
             }
             try {
                 if (failure != null) evidence.put("failure", android.util.Log.getStackTraceString(failure));
-                File output = new File(test.getTargetContext().getExternalFilesDir(null), "round118-iyo-ed02-playback.json");
+                String evidenceRound = args.getString("evidence_round", "round118");
+                require(evidenceRound.matches("round[0-9]+"), "Invalid movie evidence_round");
+                File output = new File(test.getTargetContext().getExternalFilesDir(null), evidenceRound + "-iyo-ed02-playback.json");
                 Files.write(output.toPath(), evidence.toString(2).getBytes(StandardCharsets.UTF_8));
             } catch (Throwable error) {
                 if (failure == null) failure = error;

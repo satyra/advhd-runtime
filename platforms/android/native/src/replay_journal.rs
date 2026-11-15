@@ -108,6 +108,53 @@ impl Journal {
         }
         Ok(journal)
     }
+    pub fn validate_restore_target(
+        &self,
+        script: &str,
+        pc: usize,
+        marker: u32,
+    ) -> Result<(), String> {
+        let Some((_, token)) = self.replay.back() else {
+            return Ok(());
+        };
+        let (identity, _) = token.split_once('=').unwrap();
+        let (kind, endpoint) = identity.split_once(':').unwrap();
+        let (location, journal_marker) = match kind {
+            "T" | "B" => (endpoint.rsplit_once(':').map(|(site, _)| site), 0),
+            "P" | "Q" => (endpoint.rsplitn(3, ':').nth(2), 0),
+            "A" => {
+                let mut fields = endpoint.rsplitn(3, ':');
+                fields.next();
+                let ordinal = fields
+                    .next()
+                    .and_then(|ordinal| ordinal.parse().ok())
+                    .ok_or_else(|| format!("Invalid checkpoint marker: {identity}"))?;
+                (fields.next(), ordinal)
+            }
+            // W reuses the last displayed T and may carry a re-armed wait ID.
+            "W" => {
+                let text_location = self
+                    .replay
+                    .iter()
+                    .rev()
+                    .find_map(|(_, token)| token.strip_prefix("T:"))
+                    .and_then(|text| text.split_once('='))
+                    .and_then(|(text, _)| text.rsplit_once(':'))
+                    .map(|(site, _)| site);
+                (text_location, 0)
+            }
+            _ => unreachable!("decoder only accepts supported boundary kinds"),
+        };
+        let location =
+            location.ok_or_else(|| format!("Checkpoint boundary has no script/PC: {identity}"))?;
+        let expected = format!("{script}:{pc}");
+        if location != expected || journal_marker != marker {
+            return Err(format!(
+                "Checkpoint journal boundary {kind} at {location} marker={journal_marker} differs from slot {expected} marker={marker}"
+            ));
+        }
+        Ok(())
+    }
     pub fn available(&self) -> bool {
         self.available
     }
@@ -384,6 +431,81 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_must_match_every_journal_boundary() {
+        let mut live = Journal::new("").unwrap();
+        live.observe("resources:abc");
+        live.observe("T:OTHER:90:2");
+        live.exchange("a:2", "true");
+        live.observe("T:ROOT:42:3");
+        let text = live.snapshot().unwrap();
+        live.exchange_phase_save("ROOT", 42, 3, 1, true);
+        let text_phase = live.snapshot().unwrap();
+        live.exchange("p:3", "true");
+        // A callback re-armed the same text page with a different wait ID.
+        live.observe("W:4:true");
+        let text_wait = live.snapshot().unwrap();
+        live.exchange("p:4", "true");
+        live.observe_animation_boundary("ROOT", 43, 1);
+        let animation = live.snapshot().unwrap();
+        live.exchange_animation_phase_save("ROOT", 43, 1, 1, true);
+        let animation_phase = live.snapshot().unwrap();
+        live.exchange_animation_input(1, false);
+        live.observe("animation-end:1");
+        live.observe_marker_boundary("ROOT", 44, 7, true);
+        let marker = live.snapshot().unwrap();
+
+        for (encoded, pc, ordinal) in [
+            (text, 42, 0),
+            (text_phase, 42, 0),
+            (text_wait, 42, 0),
+            (animation, 43, 0),
+            (animation_phase, 43, 0),
+            (marker, 44, 7),
+        ] {
+            let restored = Journal::new_session(&encoded, true).unwrap();
+            assert!(restored
+                .validate_restore_target("ROOT", pc, ordinal)
+                .is_ok());
+            for (script, pc, ordinal) in [
+                ("OTHER", pc, ordinal),
+                ("ROOT", pc + 1, ordinal),
+                ("ROOT", pc, ordinal + 1),
+            ] {
+                assert!(
+                    restored.validate_restore_target(script, pc, ordinal).is_err(),
+                    "accepted a journal from a different slot at {script}:{pc} marker={ordinal}: {encoded}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn old_slot_boundaries_keep_their_original_identity() {
+        for (encoded, pc, ordinal) in [
+            ("J1;1,T:ROOT:42:3=", 42, 0),
+            ("J2;1,B:ROOT:43:1=", 43, 0),
+            ("J4;1,T:ROOT:42:3=;1,p:3=true;1,W:4:false=", 42, 0),
+            ("J5;1,A:ROOT:44:7:true=", 44, 7),
+            (
+                "J7;1,T:ROOT:42:3=;1,phase-save:3:1=true;1,P:ROOT:42:3:1=",
+                42,
+                0,
+            ),
+            (
+                "J8;1,B:ROOT:43:1=;1,animation-phase-save:1:1=true;1,Q:ROOT:43:1:1=",
+                43,
+                0,
+            ),
+            ("", 42, 0),
+        ] {
+            let restored = Journal::new_session(encoded, true).unwrap();
+            assert!(restored
+                .validate_restore_target("ROOT", pc, ordinal)
+                .is_ok());
+        }
+    }
 
     #[test]
     fn pc_only_seek_keeps_j7_and_its_new_snapshot_can_replay() {

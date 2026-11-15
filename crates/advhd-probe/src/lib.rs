@@ -5847,6 +5847,13 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
         {
             return Err("fixture does not implement fade, delay, gain or seek controls".into());
         }
+        let slot_name = String::from_utf16(slot).map_err(|error| error.to_string())?;
+        if let Some(active) = self.voice.as_ref().filter(|active| active.slot != slot) {
+            let active_name = String::from_utf16(&active.slot).expect("ASCII fixture slot");
+            return Err(format!(
+                "overlapping BGM slots are unsupported: active={active_name} requested={slot_name}"
+            ));
+        }
         let expected: Vec<u16> = self
             .archive
             .file_name()
@@ -5876,7 +5883,7 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
             volume_target: None,
         });
         self.playback.push(AudioEvent::Play(AudioPlayback {
-            slot: "bgm01".into(),
+            slot: slot_name,
             archive: "Bgm.arc",
             offset,
             length: bytes.len() as u64,
@@ -6040,7 +6047,7 @@ impl OpeningAudioFixture {
 #[cfg(test)]
 mod sound_pan_tests {
     use super::*;
-    use advhd_vm::{AudioVolumeHost, AudioVolumeKind, BgmHost};
+    use advhd_vm::{AudioStop, AudioStopHost, AudioVolumeHost, AudioVolumeKind, BgmHost, BgmStart};
 
     fn fixture_audio() -> OpeningAudioFixture {
         OpeningAudioFixture {
@@ -6063,6 +6070,108 @@ mod sound_pan_tests {
             detached_sounds: Vec::new(),
             detached_bgm: Vec::new(),
         }
+    }
+
+    #[test]
+    fn bgm_events_keep_the_decoded_slot_through_volume_and_stops() {
+        let root = std::env::temp_dir().join(format!("advhd-bgm-slot-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let archive = root.join("Bgm.arc");
+        let payload = include_bytes!("../../../tests/fixtures/audio/synthetic-stereo.ogg");
+        let names = ["BGM09.OGG", "BGM03.OGG"];
+        let mut index = Vec::new();
+        for (entry, name) in names.iter().enumerate() {
+            index.extend((payload.len() as u32).to_le_bytes());
+            index.extend(((entry * payload.len()) as u32).to_le_bytes());
+            for unit in name.encode_utf16().chain([0]) {
+                index.extend(unit.to_le_bytes());
+            }
+        }
+        let mut data = (names.len() as u32).to_le_bytes().to_vec();
+        data.extend((index.len() as u32).to_le_bytes());
+        data.extend(index);
+        for _ in names {
+            data.extend(payload);
+        }
+        std::fs::write(&archive, data).unwrap();
+
+        let mut audio = fixture_audio();
+        audio.archive = archive.clone();
+        let slot: Vec<u16> = "bgm02".encode_utf16().collect();
+        let other_slot: Vec<u16> = "bgm03".encode_utf16().collect();
+        let pattern: Vec<u16> = "02".encode_utf16().collect();
+        let archive_name: Vec<u16> = "Bgm.arc".encode_utf16().collect();
+        let resource: Vec<u16> = names[0].encode_utf16().collect();
+        let replacement: Vec<u16> = names[1].encode_utf16().collect();
+        let params = BgmStart {
+            configuration_volume: 1000,
+            level: 10,
+            first_positive: false,
+            first_ticks: 0,
+            control_i16: -1,
+            second_ticks: 0,
+            control_u8: 1,
+            control_u32: 0,
+        };
+        audio
+            .start(&slot, &archive_name, &resource, params)
+            .unwrap();
+        audio
+            .set_audio_volume(AudioVolumeKind::Bgm, &slot, 200, 500)
+            .unwrap();
+        audio.update_volume(&slot, 1000, 10).unwrap();
+        audio.fade_exact_slot(&slot, 500).unwrap();
+        audio
+            .start(&slot, &archive_name, &resource, params)
+            .unwrap();
+        audio
+            .start(&slot, &archive_name, &replacement, params)
+            .unwrap();
+        assert!(audio.same_resource(&slot, &replacement).unwrap());
+        assert!(!audio.same_resource(&slot, &resource).unwrap());
+        audio
+            .stop_literal_matches(&pattern, AudioStop::Immediate)
+            .unwrap();
+        assert!(audio.voice.is_none());
+        let events = std::mem::take(&mut audio.playback);
+
+        audio
+            .start(&slot, &archive_name, &resource, params)
+            .unwrap();
+        let overlap = audio.start(&other_slot, &archive_name, &resource, params);
+        std::fs::remove_file(archive).unwrap();
+        std::fs::remove_dir(root).unwrap();
+
+        let signatures: Vec<_> = events
+            .iter()
+            .map(|event| match event {
+                AudioEvent::Play(play) => ("play", play.slot.as_str(), 0),
+                AudioEvent::Volume {
+                    slot, fade_ticks, ..
+                } => ("volume", slot.as_str(), *fade_ticks),
+                AudioEvent::Stop { slot, fade_ticks } => ("stop", slot.as_str(), *fade_ticks),
+                _ => panic!("unrelated audio event {event:?}"),
+            })
+            .collect();
+        assert_eq!(
+            signatures,
+            [
+                ("play", "bgm02", 0),
+                ("volume", "bgm02", 500),
+                ("volume", "bgm02", 0),
+                ("stop", "bgm02", 500),
+                ("play", "bgm02", 0),
+                ("play", "bgm02", 0),
+                ("stop", "bgm02", 0),
+            ]
+        );
+        let error = overlap.unwrap_err();
+        assert!(
+            error.contains("bgm02") && error.contains("bgm03"),
+            "{error}"
+        );
+        assert!(audio.same_resource(&slot, &resource).unwrap());
+        assert_eq!(audio.playback.len(), 1);
     }
 
     #[test]
@@ -6502,7 +6611,7 @@ impl advhd_vm::AudioStopHost for OpeningAudioFixture {
             }
             if ticks != 0 {
                 self.playback.push(AudioEvent::Stop {
-                    slot: "bgm01".into(),
+                    slot: String::from_utf16(&voice.slot).expect("ASCII fixture slot"),
                     fade_ticks: ticks,
                 });
             }
@@ -6528,17 +6637,14 @@ impl advhd_vm::AudioStopHost for OpeningAudioFixture {
         let matches = |n: &[u16]| p.is_empty() || n.windows(p.len()).any(|s| s == p);
         // Only exact-slot BGM fades are verified. Immediate pattern stops
         // may remove the BGM along with matched SE slots.
-        if self
-            .voice
-            .as_ref()
-            .is_some_and(|voice| matches(&voice.slot))
-        {
+        if let Some(voice) = self.voice.as_ref().filter(|voice| matches(&voice.slot)) {
             if request != advhd_vm::AudioStop::Immediate {
                 return Err("BGM pattern fade is not implemented by this fixture".into());
             }
+            let slot = String::from_utf16(&voice.slot).expect("ASCII fixture slot");
             self.voice = None;
             self.playback.push(AudioEvent::Stop {
-                slot: "bgm01".into(),
+                slot,
                 fade_ticks: 0,
             });
         }

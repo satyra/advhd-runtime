@@ -63,6 +63,7 @@ fn start(
     }
     let replay_choices = parse_replay_choices(&choices)?;
     let journal = Journal::new_session(&journal, restore_to > 0)?;
+    journal.validate_restore_target(&restore_script, restore_to as usize, restore_marker as u32)?;
     entry.validate()?;
     let entry_token = entry.encode();
     let after = entry != advhd_probe::StoryEntry::Opening;
