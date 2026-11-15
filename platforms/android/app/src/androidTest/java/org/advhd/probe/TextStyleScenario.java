@@ -17,6 +17,7 @@ import java.util.Map;
 
 final class TextStyleScenario {
     static void run(Instrumentation test,Bundle arguments) {
+        String prefix=arguments.getString("text_style_prefix","text-style");
         boolean prepare=arguments.containsKey("text_style_prepare_only"),restore=arguments.containsKey("text_style_restore");
         SharedPreferences settings=test.getTargetContext().getSharedPreferences("player_settings",0);
         SharedPreferences saves=test.getTargetContext().getSharedPreferences("opening_checkpoint_v1",0);
@@ -33,7 +34,7 @@ final class TextStyleScenario {
             await(()->Integer.valueOf(137088).equals(field(MainActivity.class,"currentPc").get(current)),180000);
             TextView subtitle=(TextView)field(MainActivity.class,"subtitle").get(current);
             test.runOnMainSync(()->checkSpan(current,subtitle.getText(),0,15,28,false));
-            try(java.io.FileOutputStream out=new java.io.FileOutputStream(test.getTargetContext().getExternalFilesDir(null)+(restore?"/text-style-cold.png":"/text-style-native.png"))) {
+            try(java.io.FileOutputStream out=new java.io.FileOutputStream(test.getTargetContext().getExternalFilesDir(null)+"/"+prefix+(restore?"-cold.png":"-native.png"))) {
                 test.getUiAutomation().takeScreenshot().compress(android.graphics.Bitmap.CompressFormat.PNG,100,out);
             }
             if(prepare) {

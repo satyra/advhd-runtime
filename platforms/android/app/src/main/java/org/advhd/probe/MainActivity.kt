@@ -101,10 +101,19 @@ class MainActivity : Activity() {
     private external fun nativeGalleryLegacyFlags(flags: String, completed: Boolean): String
     private external fun nativeStoryReturnKind(entry: String): Int
     private external fun nativeGalleryClose()
+    private external fun nativeConfirmOpen(root: String, kind: Int, mask: Int, skip: Boolean, replay: Boolean, effect: Int): String
+    private external fun nativeConfirmLayers(): IntArray
+    private external fun nativeConfirmButtons(): IntArray
+    private external fun nativeConfirmKey(key: String, selectedAction: Int): IntArray
+    private external fun nativeConfirmAction(action: Int): String
+    private external fun nativeConfirmClose()
+    private external fun nativeTextStyle(root: String): IntArray
+    private var originalTextStyle: IntArray? = null
+    private var confirmationDialog: android.app.Dialog? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var status: TextView
-    private lateinit var subtitle: TextView
+    private lateinit var subtitle: OriginalTextView
     private lateinit var speaker: TextView
     private lateinit var background: ImageView
     private var movie: MoviePlayback? = null
@@ -260,7 +269,7 @@ class MainActivity : Activity() {
     }
 
     private fun mayAdvanceAutomatically(): Boolean =
-        playback != Playback.Manual && foreground && !settingsOpen &&
+        playback != Playback.Manual && foreground && !settingsOpen && confirmationDialog == null &&
             (hasWindowFocus() || !activityResumed && playInBackground()) && textReveal == null &&
             waitId != null && !animationWait && subtitle.visibility == android.view.View.VISIBLE &&
             (playback != Playback.ReadOnly || displayedWasSeen)
@@ -827,12 +836,16 @@ class MainActivity : Activity() {
     }
 
     private fun applyDialogueSettings() {
-        val size = settings.getInt("text_size", 24).toFloat()
+        val size = settings.getInt("text_size", originalTextStyle?.get(6) ?: 24).toFloat()
         if (originalMessageBackground) {
             subtitle.setTextSize(TypedValue.COMPLEX_UNIT_PX, size * messageScale)
             val readColor = settings.getBoolean("read_color", true) && displayedWasSeen
-            subtitle.setTextColor(if (readColor) Color.rgb(0x53, 0x44, 0x7d) else Color.rgb(0x3f, 0x35, 0x48))
-            subtitle.setShadowLayer(2 * messageScale, 0f, 0f, Color.WHITE)
+            val style = requireNotNull(originalTextStyle)
+            subtitle.setTextColor(style[if (readColor) 1 else 0])
+            subtitle.edgeColor = style[if (readColor) 3 else 2]
+            subtitle.edgePixels = style[4]
+            subtitle.logicalScale = messageScale
+            subtitle.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
         } else {
             subtitle.textSize = size
         }
@@ -868,14 +881,136 @@ class MainActivity : Activity() {
     }
 
     private fun confirmAction(kind: Int, message: String, label: String, confirmed: () -> Unit) {
-        if (settings.getBoolean("skip_confirm_$kind", false)) {
+        if (confirmationDialog != null) return
+        val mask = (0..8).fold(0) { value, i -> if (settings.getBoolean("skip_confirm_$i", false)) value or (1 shl i) else value }
+        val spec = nativeConfirmOpen(gameRoot.absolutePath, kind, mask,
+            settings.getBoolean("skip_confirmation", false), running && nativeStoryReturnKind(storyEntry) == 2,
+            nativeEffectDuration(1000).toInt()).lines()
+        if (spec[0].substringBefore('\t').toBooleanStrict()) {
+            nativeConfirmClose()
             confirmed()
             return
         }
-        AlertDialog.Builder(this).setMessage(message)
-            .setPositiveButton(label) { _, _ -> confirmed() }
-            .setNegativeButton("取消") { _, _ -> playSystemCue("cancel") }
-            .showWithMouse(true)
+        val dialog = android.app.Dialog(this)
+        confirmationDialog = dialog
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val content = FrameLayout(this)
+        val artwork = OriginalArtworkView(this, nativeConfirmLayers()).apply {
+            contentDescription = message
+        }
+        content.addView(artwork, FrameLayout.LayoutParams(-1, -1))
+        lateinit var controls: OriginalMenu
+        var confirmationMask = mask
+        val effects = spec.drop(1).map { row -> row.split('\t').map(String::toDouble) }
+        val opacity = effects.single { it[0] == 1.0 }
+        val scaleEffects = effects.filter { it[0] == 2.0 }
+        var closing = false
+        var keyboardActivation = false
+        var entrance: ValueAnimator? = null
+        fun activate(action: Int) {
+            if (closing) return
+            val response = nativeConfirmAction(action).split('\t')
+            val updated = response[1].toInt()
+            if (updated != confirmationMask) {
+                val edit = settings.edit()
+                for (i in 0..8) edit.putBoolean("skip_confirm_$i", updated and (1 shl i) != 0)
+                check(commitPreferenceEdit(settings, edit)) { "无法保存确认选项" }
+                confirmationMask = updated
+            }
+            if (!keyboardActivation) playSystemCue(if (response[2].isNotEmpty()) "cancel" else "ok")
+            when (response[0]) {
+                "open" -> controls.setArtwork(nativeConfirmButtons()).also { controls.invalidate() }
+                "yes", "no" -> {
+                    closing = true
+                    controls.inputEnabled = false
+                    entrance?.cancel()
+                    content.alpha = 1f
+                    content.animate().alpha(0f).setDuration(opacity[6].toLong())
+                        .setInterpolator(LinearInterpolator()).withEndAction {
+                            dialog.dismiss()
+                            if (response[0] == "yes") confirmed()
+                        }.start()
+                }
+            }
+        }
+        controls = OriginalMenu(this, { true }, ::activate).apply {
+            useNormalAlphaHitTest = true
+            inputEnabled = false
+            setArtwork(nativeConfirmButtons())
+            setKeyboardSelection(spec[0].substringAfter('\t').toInt())
+            contentDescription = "原版确认按钮 · $label"
+        }
+        content.addView(controls, FrameLayout.LayoutParams(-1, -1))
+        val modal = FrameLayout(this)
+        modal.addView(content, FrameLayout.LayoutParams(-1, -1))
+        dialog.setContentView(modal)
+        dialog.setCanceledOnTouchOutside(false)
+        dialog.setCancelable(false)
+        dialog.setOnKeyListener { _, key, event ->
+            if (key == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                if (controls.inputEnabled) activate(2)
+                true
+            } else {
+                keyboardActivation = true
+                try {
+                    controls.handleConfirmationKey(event) { keyName, selected ->
+                        nativeConfirmKey(keyName, selected).also { result ->
+                            if (result[0] != 0 && result[0] != selected) {
+                                virtualMouse.focusMenu(requireNotNull(dialog.window), controls, result[0])
+                            }
+                        }
+                    }
+                } finally { keyboardActivation = false }
+            }
+        }
+        dialog.setOnDismissListener {
+            content.animate().cancel()
+            entrance?.cancel()
+            nativeConfirmClose()
+            confirmationDialog = null
+            if (ownsNativeSession) nativeForeground(foreground && !settingsOpen)
+            scheduleAutomaticAdvance()
+        }
+        if (ownsNativeSession) nativeForeground(false)
+        handler.removeCallbacks(automaticAdvance)
+        dialog.show()
+        val surface = requireNotNull(dialog.window)
+        surface.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        surface.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        surface.setLayout(-1, -1)
+        modal.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val sceneOrigin = IntArray(2); val modalOrigin = IntArray(2)
+            sceneView.getLocationOnScreen(sceneOrigin); modal.getLocationOnScreen(modalOrigin)
+            val layout = content.layoutParams as FrameLayout.LayoutParams
+            val left = sceneOrigin[0] - modalOrigin[0]; val top = sceneOrigin[1] - modalOrigin[1]
+            if (layout.width != sceneView.width || layout.height != sceneView.height || layout.leftMargin != left || layout.topMargin != top) {
+                content.layoutParams = FrameLayout.LayoutParams(sceneView.width, sceneView.height).apply { leftMargin = left; topMargin = top }
+            }
+        }
+        virtualMouse.attach(surface)
+        virtualMouse.focusMenu(surface, controls, spec[0].substringAfter('\t').toInt())
+        content.alpha = 0f
+        val duration = opacity[6].toLong()
+        entrance = ValueAnimator.ofFloat(0f, duration.toFloat()).apply {
+            this.duration = duration
+            interpolator = LinearInterpolator()
+            addUpdateListener { animation ->
+                val elapsed = (animation.animatedValue as Float).toDouble()
+                content.alpha = (if (duration == 0L) opacity[4] else opacity[4] * elapsed / duration).toFloat()
+                var remaining = elapsed
+                var x = 1.0; var y = 1.0
+                for (effect in scaleEffects) {
+                    val fraction = if (effect[6] == 0.0) 1.0 else (remaining / effect[6]).coerceIn(0.0, 1.0)
+                    x += effect[1] * fraction; y += effect[2] * fraction
+                    remaining = (remaining - effect[6]).coerceAtLeast(0.0)
+                }
+                content.scaleX = x.toFloat(); content.scaleY = y.toFloat()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) { if (!closing) controls.inputEnabled = true }
+            })
+            start()
+        }
     }
 
     private fun confirmStoryReturn() = confirmStoryReturn {}
@@ -2137,6 +2272,9 @@ class MainActivity : Activity() {
                         "Y" -> {
                             status.text = "正在校验游戏资源… ${event.substringAfter('\t')}%"
                         }
+                        "RP" -> if (restorePc != null) {
+                            status.text = "正在恢复存档… 已重建 ${event.substringAfter('\t')} 页剧情"
+                        }
                         "S" -> {
                             checkpointMarkerIdentity = ""
                             val fields = event.split('\t', limit = 4)
@@ -2307,7 +2445,10 @@ class MainActivity : Activity() {
     private fun schedulePoll() {
         if (!running) return
         if (restorePc == null && foreground) Choreographer.getInstance().postFrameCallback(pollFrame)
-        else handler.postDelayed(poll, if (restorePc != null) 10 else 50)
+        // The bounded native queue may refill just after an empty poll. During
+        // foreground recovery, a 10 ms retry stalls the worker at thousands of
+        // historical boundaries. Live rendering remains vsync-driven.
+        else handler.postDelayed(poll, if (restorePc != null && foreground) 1 else 50)
     }
 
     private fun cancelPoll() {
@@ -2406,7 +2547,7 @@ class MainActivity : Activity() {
             }
         }
         hostMenuButton = slots
-        subtitle = TextView(this).apply {
+        subtitle = OriginalTextView(this).apply {
             textSize = 24f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER_VERTICAL
@@ -2531,6 +2672,7 @@ class MainActivity : Activity() {
         if (File(gameRoot, "SysGraphic.arc").isFile) {
             try {
                 messageBackground.setImageBitmap(nativeBitmap(nativeSystemArtwork(gameRoot.absolutePath, title = false)))
+                originalTextStyle = nativeTextStyle(gameRoot.absolutePath)
                 originalMessageBackground = true
                 scene.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
                     val width = r - l
@@ -2720,7 +2862,7 @@ class MainActivity : Activity() {
         foreground = true
         cancelPoll()
         schedulePoll()
-        if (ownsNativeSession) nativeForeground(!settingsOpen)
+        if (ownsNativeSession) nativeForeground(!settingsOpen && confirmationDialog == null)
         movie?.foreground = true
         crossfade?.resume()
         titleEntrance?.resume()
@@ -2762,6 +2904,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        confirmationDialog?.dismiss()
         handler.removeCallbacks(hidePointer)
         if (::virtualMouse.isInitialized) virtualMouse.close()
         finishTextReveal()

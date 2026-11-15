@@ -18,13 +18,18 @@ pub mod gallery_runtime;
 #[cfg(feature = "lua-menu")]
 pub mod gallery_screen;
 #[cfg(feature = "lua-menu")]
+pub mod lua_confirm;
+#[cfg(feature = "lua-menu")]
 mod lua_menu;
+#[cfg(feature = "lua-menu")]
+pub mod lua_text_style;
 mod menu;
 pub mod menu_layers;
 mod pna_transform;
+mod session_resources;
 use advhd_archive::WillV2Archive;
 use advhd_script::{Decoder, Footer8Envelope, Profile};
-pub use frame::{CapturedTransition, Frame, MaskedTransition};
+pub use frame::{prepare_discarded_frame, CapturedTransition, Frame, MaskedTransition};
 #[cfg(feature = "lua-menu")]
 pub use lua_menu::{
     auto_text_wait, message_glyph_delay, opening_opacity_callback, opening_opacity_screen,
@@ -98,6 +103,10 @@ impl OpeningFiles {
     }
 }
 pub struct ProbeScope {
+    /// Retain immutable asset/index results only for this running session.
+    pub session_resource_cache: bool,
+    /// Emit cache accounting to stderr when the scene session is dropped.
+    pub resource_cache_diagnostics: bool,
     pub include_transition: bool,
     pub include_next_layer: bool,
     pub include_bgm: bool,
@@ -330,6 +339,8 @@ impl ProbeScope {
     }
     pub fn first_two_pages() -> Self {
         Self {
+            session_resource_cache: true,
+            resource_cache_diagnostics: false,
             include_transition: true,
             include_next_layer: true,
             include_bgm: true,
@@ -971,6 +982,8 @@ pub fn run_scene_probe_with_lazy_frames(
         "AFTER requires lua-menu original-sample validation"
     );
     let ProbeScope {
+        session_resource_cache,
+        resource_cache_diagnostics,
         include_transition,
         include_next_layer,
         include_bgm,
@@ -1198,6 +1211,7 @@ pub fn run_scene_probe_with_lazy_frames(
                 );
             }
             let paint = crate::frame::LayerPaint {
+                linear_sampling: matches!(g.option, 1 | 6),
                 color: g.color,
                 source_rect: g.source_rect,
                 additive: g.kind == GraphicKind::Standard && g.option == 6,
@@ -1248,6 +1262,8 @@ pub fn run_scene_probe_with_lazy_frames(
         frame
     }
     struct Host<'a> {
+        resources: Rc<std::cell::RefCell<session_resources::SessionResources>>,
+        graphics_path: PathBuf,
         archive: WillV2Archive<'a>,
         archive_name: Vec<u16>,
         notices: Vec<bool>,
@@ -1446,9 +1462,8 @@ pub fn run_scene_probe_with_lazy_frames(
         ) -> Result<Self::Payload, String> {
             let name = String::from_utf16(&id.resource).map_err(|e| e.to_string())?;
             if id.archive != self.archive_name {
-                let path = self.external_archive(id)?;
-                let data = streamed_resource_payload(path, &name).map_err(|e| e.to_string())?;
-                let image = Rc::new(decode_sample_png(&data).map_err(|e| e.to_string())?);
+                let path = self.external_archive(id)?.to_owned();
+                let image = self.resources.borrow_mut().png(&path, &name)?;
                 return Ok(ImagePayload::Standard(image));
             }
             let matches: Vec<_> = self
@@ -1463,8 +1478,11 @@ pub fn run_scene_probe_with_lazy_frames(
                     matches.len()
                 ));
             }
-            let image =
-                Rc::new(decode_sample_png(matches[0].raw_payload()).map_err(|e| e.to_string())?);
+            let image = self.resources.borrow_mut().png_bytes(
+                &self.graphics_path,
+                &name,
+                matches[0].raw_payload(),
+            )?;
             Ok(ImagePayload::Standard(image))
         }
         fn has_mos(&mut self, id: &GraphicIdentity) -> Result<bool, String> {
@@ -1473,15 +1491,8 @@ pub fn run_scene_probe_with_lazy_frames(
             let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
             let companion = format!("{stem}.mos");
             if id.archive != self.archive_name {
-                let path = self.external_archive(id)?;
-                let mut file = File::open(path).map_err(|e| e.to_string())?;
-                let (prefix, length) = read_index_prefix(&mut file).map_err(|e| e.to_string())?;
-                let index = advhd_archive::WillV2Index::parse(&prefix, length)
-                    .map_err(|e| e.to_string())?;
-                return Ok(index
-                    .entries()
-                    .iter()
-                    .any(|entry| entry.name().eq_ignore_ascii_case(&companion)));
+                let path = self.external_archive(id)?.to_owned();
+                return self.resources.borrow_mut().has_resource(&path, &companion);
             }
             Ok(self
                 .archive
@@ -1527,10 +1538,8 @@ pub fn run_scene_probe_with_lazy_frames(
         ) -> Result<Self::Payload, String> {
             let name = String::from_utf16(&id.resource).map_err(|e| e.to_string())?;
             if id.archive != self.archive_name {
-                let path = self.external_archive(id)?;
-                let source: Rc<[u8]> = streamed_resource_payload(path, &name)
-                    .map_err(|e| e.to_string())?
-                    .into();
+                let path = self.external_archive(id)?.to_owned();
+                let source = self.resources.borrow_mut().pna_source(&path, &name)?;
                 let pna = advhd_image::Pna::parse(&source).map_err(|e| e.to_string())?;
                 return Ok(ImagePayload::PnaCharacter {
                     canvas: pna.canvas_size(),
@@ -1572,9 +1581,11 @@ pub fn run_scene_probe_with_lazy_frames(
 
         fn apply_face(&mut self, resource: Option<&str>) -> Result<(), String> {
             self.face = if let Some(resource) = resource {
-                let data = streamed_resource_payload(&self.face_archive, resource)
-                    .map_err(|e| e.to_string())?;
-                Some(Rc::new(decode_sample_png(&data)?))
+                Some(
+                    self.resources
+                        .borrow_mut()
+                        .png(&self.face_archive, resource)?,
+                )
             } else {
                 None
             };
@@ -1584,18 +1595,19 @@ pub fn run_scene_probe_with_lazy_frames(
     impl PnaCharacterHost for Host<'_> {
         fn prepare_character_parts(
             &mut self,
-            _: &GraphicIdentity,
+            id: &GraphicIdentity,
             payload: &ImagePayload,
             indices: &[i16],
         ) -> Result<ImagePayload, String> {
             let ImagePayload::PnaCharacter { canvas, source, .. } = payload else {
                 return Err("character part selection requires a static PNA".into());
             };
-            let pna = advhd_image::Pna::parse(source).map_err(|error| error.to_string())?;
-            let composite = Rc::new(
-                pna.composite_character(indices, Default::default())
-                    .map_err(|error| format!("{error:?}"))?,
-            );
+            let path = self.external_archive(id)?.to_owned();
+            let name = String::from_utf16(&id.resource).map_err(|error| error.to_string())?;
+            let composite = self
+                .resources
+                .borrow_mut()
+                .character(&path, &name, source, indices)?;
             Ok(ImagePayload::PnaCharacter {
                 canvas: *canvas,
                 source: source.clone(),
@@ -2014,7 +2026,15 @@ pub fn run_scene_probe_with_lazy_frames(
     };
 
     let graphics_bytes = read_archive(&graphics_path).unwrap();
+    let resources = Rc::new(std::cell::RefCell::new(
+        session_resources::SessionResources::new(
+            session_resource_cache,
+            resource_cache_diagnostics,
+        ),
+    ));
     let mut host = Host {
+        resources: resources.clone(),
+        graphics_path: graphics_path.clone(),
         archive: WillV2Archive::parse(&graphics_bytes).unwrap(),
         archive_name: graphics_path
             .file_name()
@@ -2098,6 +2118,7 @@ pub fn run_scene_probe_with_lazy_frames(
     vm.set_timer_input_enabled(timer_input_enabled);
     vm.set_pna_input_enabled(pna_input_enabled);
     let mut audio = include_bgm.then(|| OpeningAudioFixture {
+        resources,
         archive: files.bgm.clone().expect("configured Bgm archive"),
         voice: None,
         playback: Vec::new(),
@@ -5790,6 +5811,7 @@ fn read_streamed_resource(path: &Path, name: &str) -> io::Result<(Vec<u8>, u64)>
 // externally evaluated original Lua; this is not a production Lua adapter.
 #[derive(Clone)]
 struct OpeningAudioFixture {
+    resources: std::rc::Rc<std::cell::RefCell<session_resources::SessionResources>>,
     playback: Vec<AudioEvent>,
     archive: PathBuf,
     voice: Option<FixtureBgm>,
@@ -5916,14 +5938,18 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
             return Err("archive identity mismatch".into());
         }
         let resource_name = String::from_utf16(resource).map_err(|e| e.to_string())?;
-        let (bytes, offset) =
-            read_streamed_resource(&self.archive, &resource_name).map_err(|e| e.to_string())?;
-        let source_channels = advhd_audio::vorbis_channels(&bytes).map_err(|e| format!("{e:?}"))?;
+        let (bytes, metadata) =
+            self.resources
+                .borrow_mut()
+                .audio(&self.archive, &resource_name, self.decode_pcm)?;
+        let offset = metadata.offset;
+        let source_channels = metadata.channels;
         let voice = self
             .decode_pcm
             .then(|| {
-                let clip = advhd_audio::PcmClip::decode_vorbis(&bytes, 44_100 * 60 * 10)
-                    .map_err(|e| format!("{e:?}"))?;
+                let clip =
+                    advhd_audio::PcmClip::decode_vorbis(bytes.as_ref().unwrap(), 44_100 * 60 * 10)
+                        .map_err(|e| format!("{e:?}"))?;
                 advhd_audio::PcmVoice::new(clip, p.control_i16).map_err(|e| format!("{e:?}"))
             })
             .transpose()?;
@@ -5937,7 +5963,7 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
             slot: slot_name,
             archive: "Bgm.arc",
             offset,
-            length: bytes.len() as u64,
+            length: metadata.length,
             repeats: -1,
             base_volume: 1000,
             fade_in_ticks: 0,
@@ -6102,6 +6128,7 @@ mod sound_pan_tests {
 
     fn fixture_audio() -> OpeningAudioFixture {
         OpeningAudioFixture {
+            resources: Default::default(),
             playback: Vec::new(),
             archive: PathBuf::new(),
             voice: None,
@@ -6524,13 +6551,18 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
             return Err("sound archive identity mismatch".into());
         }
         let name = String::from_utf16(resource).map_err(|e| e.to_string())?;
-        let (bytes, offset) = read_streamed_resource(&path, &name).map_err(|e| e.to_string())?;
-        let source_channels = advhd_audio::vorbis_channels(&bytes).map_err(|e| format!("{e:?}"))?;
+        let (bytes, metadata) = self
+            .resources
+            .borrow_mut()
+            .audio(&path, &name, self.decode_pcm)?;
+        let offset = metadata.offset;
+        let source_channels = metadata.channels;
         let voice = self
             .decode_pcm
             .then(|| {
-                let clip = advhd_audio::PcmClip::decode_vorbis(&bytes, 44_100 * 60 * 10)
-                    .map_err(|e| format!("{e:?}"))?;
+                let clip =
+                    advhd_audio::PcmClip::decode_vorbis(bytes.as_ref().unwrap(), 44_100 * 60 * 10)
+                        .map_err(|e| format!("{e:?}"))?;
                 advhd_audio::PcmVoice::new(clip, p.repeats).map_err(|e| format!("{e:?}"))
             })
             .transpose()?;
@@ -6569,7 +6601,7 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
                 "Se.arc"
             },
             offset,
-            length: bytes.len() as u64,
+            length: metadata.length,
             repeats: p.repeats,
             base_volume: envelope.base_volume(),
             fade_in_ticks: p.first_ticks as u32,

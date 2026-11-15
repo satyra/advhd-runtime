@@ -143,6 +143,28 @@ impl PositionAnimationBank {
         })
     }
 
+    /// Single ordinary position segment verified while effect38 is running.
+    pub(crate) fn is_running_short_position(&self, name: &[u16]) -> bool {
+        self.named.get(name).is_some_and(|animation| {
+            animation.running
+                && animation.remaining_replays == 0
+                && animation.channels.len() == 2
+                && [1, 2].into_iter().all(|channel| {
+                    animation.channels.get(&channel).is_some_and(|track| {
+                        matches!(
+                            track.segments.as_slice(),
+                            [ScalarSegment {
+                                curve: AnimationCurve::Decelerating,
+                                duration: 400,
+                                delay: 0,
+                                ..
+                            }]
+                        )
+                    })
+                })
+        })
+    }
+
     /// Native selected type-5 finishes one queued segment per frame through
     /// the current sequence, then restores normal timing for later replays.
     pub(crate) fn check_interrupt(&self, name: &[u16]) -> Result<(), PositionAnimationError> {

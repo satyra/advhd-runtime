@@ -471,7 +471,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             .map(|(key, _)| key.clone())
             .collect();
         // Native type-2 selection removes only its timer. The separately
-        // verified scale selection also leaves its nonblocking transition alive.
+        // verified property selections also leave their nonblocking transition alive.
         let async_timer_only =
             matches!(timer, Some((InputConsumer::Timer(_), _, _))) && selected.is_empty();
         let unsupported_context = if self.pending_text.is_some() {
@@ -489,7 +489,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         } else if self.transition.waiting
             || (self.transition_active()
                 && !async_timer_only
-                && !self.can_interrupt_additive_flash_scale(scene, &selected))
+                && !self.can_interrupt_verified_transition_animation(scene, &selected))
         {
             Some("transition")
         } else if self.has_pending_shake_wait()
@@ -520,13 +520,13 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         Ok(true)
     }
 
-    fn can_interrupt_additive_flash_scale<P, S>(
+    fn can_interrupt_verified_transition_animation<P, S>(
         &self,
         scene: &SceneState<StandardGraphic<P>, S>,
         selected: &[AnimationKey],
     ) -> bool {
         let [key] = selected else { return false };
-        if !self.async_additive_flash_running()
+        if !(self.async_additive_flash_running() || self.async_short_crop_running())
             || self.callback_active_context()
             || self.has_pending_timer_wait()
             || self.has_pending_pna_wait()
@@ -545,8 +545,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             return false;
         }
         let start = AnimationWaitParameters::parse(start.operands).expect("validated 48 layout");
-        // The verified IYO sequence follows with the same layer's zero history
-        // limit. Do not consume input for other, unverified 48/57 combinations.
+        // Verified IYO and opening sequences both continue with the same
+        // layer's zero history limit. Other 48/57 combinations remain unverified.
         if next.operands.strip_suffix(&[0, 0, 0]) != Some(start.layer_name) {
             return false;
         }
@@ -558,10 +558,16 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
         ) == (0, 2, 0, &[])
             && scene.layers.get(&key.layer).is_some_and(|layer| {
                 layer.payload.kind == crate::GraphicKind::Standard
-                    && layer
-                        .payload
-                        .animations
-                        .is_running_iyo_scale(&key.animation)
+                    && ((self.async_additive_flash_running()
+                        && layer
+                            .payload
+                            .animations
+                            .is_running_iyo_scale(&key.animation))
+                        || (self.async_short_crop_running()
+                            && layer
+                                .payload
+                                .animations
+                                .is_running_short_position(&key.animation)))
             })
     }
 
@@ -1328,7 +1334,7 @@ mod tests {
             true
         }
         fn effect_available(&self, index: u16) -> bool {
-            matches!(index, 0 | 22)
+            matches!(index, 0 | 22 | 38)
         }
         fn select_transition(&mut self, _: u16, _: u8) -> Result<(), ()> {
             Ok(())
@@ -1431,6 +1437,140 @@ mod tests {
             assert_eq!(vm.transition_progress(), progress);
             assert_eq!(scene.layers[&layer_name].payload.vectors[2], scale);
             assert_eq!(vm.control.pc, next_batch);
+        }
+    }
+
+    fn position_crop_input_program() -> (Vec<u8>, usize) {
+        // CO_01 237/323/376/396 numeric contract; displacement is an explicit
+        // resolved fixture, not the original script's indirect variable values.
+        let mut bytes = b"\x65\x26\0\0".to_vec();
+        bytes.extend(0.3f32.to_le_bytes());
+        bytes.extend(0.0f32.to_le_bytes());
+        bytes.extend(b"\0\0\x47st01\0effect01\0\x01\0\x02\0");
+        for value in [160.0f32, 20.0, 0.0, 0.0, 0.4] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend([0, 0]);
+        bytes.extend(0.0f32.to_le_bytes());
+        bytes.extend(b"\x48st01\0effect01\0\0\0\x02\0\0");
+        let next = bytes.len();
+        bytes.extend(b"\x57st01\0\0\0");
+        (bytes, next)
+    }
+
+    #[test]
+    fn short_crop_input_keeps_unverified_parameter_combinations_rejected() {
+        for variant in ["effect", "duration", "curve", "replay", "history"] {
+            let (mut bytes, next) = position_crop_input_program();
+            match variant {
+                "effect" => bytes[1] = 0,
+                "duration" => bytes[49..53].copy_from_slice(&0.5f32.to_le_bytes()),
+                "curve" => bytes[31] = 0,
+                "replay" => bytes[next - 5..next - 3].copy_from_slice(&1i16.to_le_bytes()),
+                "history" => bytes[next + 6..next + 8].copy_from_slice(&1i16.to_le_bytes()),
+                _ => unreachable!(),
+            }
+            let program = NativeProgram::decode(&bytes, 4).unwrap();
+            let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+            vm.step_transition(
+                &mut AsyncInputTransitionHost::default(),
+                crate::TransitionSettings {
+                    speed: 0,
+                    first_tick_cap: 16,
+                },
+            )
+            .unwrap();
+            let mut scene = input_scene();
+            let name: Vec<_> = "st01".encode_utf16().collect();
+            let mut layer = scene.layers[&vec![1]].clone();
+            layer.payload.animations = crate::PositionAnimationBank::default();
+            scene.clear_all_layers();
+            assert!(scene.insert_layer(name.clone(), layer).is_ok());
+            for _ in 0..2 {
+                vm.step_animation(
+                    &mut scene,
+                    |bytes| Ok::<_, ()>(bytes.iter().copied().map(u16::from).collect()),
+                    || Ok(()),
+                )
+                .unwrap();
+            }
+            let token = vm.pending_animation_input().unwrap();
+            let position = scene.layers[&name].payload.vectors[0];
+            let progress = vm.transition_progress();
+            assert!(
+                matches!(
+                    vm.interrupt_animation_waits(&mut scene, token),
+                    Err(AnimationError::UnsupportedInputContext {
+                        context: "transition",
+                        ..
+                    })
+                ),
+                "{variant}"
+            );
+            assert_eq!(vm.pending_animation_input(), Some(token), "{variant}");
+            assert_eq!(vm.animation_input_generation(), 0, "{variant}");
+            assert_eq!(vm.transition_progress(), progress, "{variant}");
+            assert_eq!(
+                scene.layers[&name].payload.vectors[0], position,
+                "{variant}"
+            );
+        }
+    }
+
+    #[test]
+    fn position_input_under_short_crop_finishes_only_property_on_next_frame() {
+        let (bytes, next) = position_crop_input_program();
+        let program = NativeProgram::decode(&bytes, 4).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let mut host = AsyncInputTransitionHost::default();
+        vm.step_transition(
+            &mut host,
+            crate::TransitionSettings {
+                speed: 0,
+                first_tick_cap: 16,
+            },
+        )
+        .unwrap();
+        let mut scene = input_scene();
+        let name: Vec<_> = "st01".encode_utf16().collect();
+        let mut layer = scene.layers[&vec![1]].clone();
+        layer.payload.animations = crate::PositionAnimationBank::default();
+        scene.clear_all_layers();
+        assert!(scene.insert_layer(name.clone(), layer).is_ok());
+        let resolve = |bytes: &[u8]| Ok::<_, ()>(bytes.iter().copied().map(u16::from).collect());
+        for _ in 0..2 {
+            vm.step_animation(&mut scene, resolve, || Ok(())).unwrap();
+        }
+        for delta in [16, 84] {
+            assert!(!vm.advance_transition(delta).completion_event);
+            assert_eq!(vm.advance_animations(&mut scene, delta, 16, -1), 0);
+        }
+        let progress = vm.transition_progress();
+        let position = scene.layers[&name].payload.vectors[0];
+        let token = vm.pending_animation_input().unwrap();
+        assert!(!vm.interrupt_animation_waits(&mut scene, token + 1).unwrap());
+        assert!(vm.interrupt_animation_waits(&mut scene, token).unwrap());
+        assert_eq!(vm.control.pc, next);
+        assert_eq!(vm.transition_progress(), progress);
+        assert_eq!(scene.layers[&name].payload.vectors[0], position);
+        assert!(vm.has_pending_animation_wait());
+        assert_eq!(vm.pending_animation_input(), None);
+        let mut cloned = vm.clone();
+        let mut cloned_scene = scene.clone();
+        for (timeline, scene) in [(&mut vm, &mut scene), (&mut cloned, &mut cloned_scene)] {
+            assert_eq!(timeline.advance_animations(scene, 16, 16, -1), 1);
+            assert_eq!(scene.layers[&name].payload.vectors[0], [160.0, 20.0, 0.0]);
+            assert_eq!(timeline.transition_progress(), progress);
+            assert_eq!(
+                timeline
+                    .consume_animation_events(|_, _, _| Ok::<_, ()>(()))
+                    .unwrap(),
+                1
+            );
+            assert!(!timeline.has_pending_animation_wait());
+            assert!(!timeline.advance_transition(199).completion_event);
+            assert!(timeline.advance_transition(1).completion_event);
+            assert!(timeline.consume_transition_completion(&mut host, true));
         }
     }
 

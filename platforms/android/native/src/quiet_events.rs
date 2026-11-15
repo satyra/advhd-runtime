@@ -5,6 +5,20 @@ pub(crate) struct QuietEvents {
     pub(crate) quiet: Cell<bool>,
 }
 impl QuietEvents {
+    /// Only for optional presentation frames; capture and transition state must
+    /// always call the full renderer. The preparation result never enters a queue.
+    pub(crate) fn presentation_frame(
+        &self,
+        render: &dyn Fn() -> advhd_probe::Frame,
+    ) -> Option<advhd_probe::Frame> {
+        if self.quiet.get() {
+            advhd_probe::prepare_discarded_frame(render);
+            None
+        } else {
+            Some(render())
+        }
+    }
+
     pub(crate) fn send(
         &self,
         event: (String, Option<advhd_probe::Frame>),
@@ -50,6 +64,26 @@ impl QuietEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_presentation_prepares_but_only_live_boundary_returns_pixels() {
+        let (tx, _) = mpsc::sync_channel(1);
+        let events = QuietEvents {
+            inner: tx,
+            quiet: Cell::new(true),
+        };
+        let calls = Cell::new(0);
+        let render = || {
+            calls.set(calls.get() + 1);
+            advhd_probe::Frame::black(2, 1)
+        };
+        assert!(events.presentation_frame(&render).is_none());
+        assert_eq!(calls.get(), 1);
+        events.quiet.set(false);
+        let frame = events.presentation_frame(&render).unwrap();
+        assert_eq!((frame.width, frame.height, frame.argb.len()), (2, 1, 2));
+        assert_eq!(calls.get(), 2);
+    }
 
     #[test]
     fn phase_checkpoint_end_is_only_presented_after_replay() {

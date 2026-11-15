@@ -1,0 +1,49 @@
+# 会话资源缓存与旧PC存档恢复成本
+
+2026-11-15，限定现有AdvHD样本Runtime。缓存只保留同一运行会话中已成功读取/解码的不可变资源；不跨会话推断资源未变，不从PC跳过VM状态，不跳未知指令，不替代资源内容指纹和存档一致性检查。运行中修改资源不受支持，与原已常驻的Chip2.arc/脚本数据契约一致。
+
+## 实际根因与实现
+
+旧PC-only档只保存入口、选择和目标PC，需要从头按J7兼容调度恢复。已保全的用户slot6为ANNA_1_11 PC16036、选择CO_11_SELECT:169:1，无journal；实际共有9231个正文发布边界。此前240秒测试超时仍到CO_08 id3484，说明有实质进展，不能将其描述为等待死锁，也不能把超时本身记作恢复成功。
+
+原Probe Host在重复创建PNG/PNA、选择角色部件和播放每条语音时反复读取归档索引、解码PNG/角色全画布。即使Android拥有音频播放，原路径仍重复读取完整Ogg及索引，只为取得offset/length和声道。
+
+`session_resources.rs`现在提供会话资源缓存：归档文件句柄与一次构建的ASCII不区分大小写名称索引；重复同名记录仍在访问该名称时明确拒绝，未访问的重复项不提前改变失败行为。PNG、角色整图和角色单部件的成功RGBA结果共用128MiB LRU；角色PNA源数据另有64MiB LRU。超过单池预算的对象正常解码但不保留。活动图层、解码临时内存和索引/metadata不属于此缓存字节上限，不能称其为整个应用内存上限。
+
+Host与OpeningAudioFixture通过Rc/RefCell共享此会话缓存，仅共享静态资源与metadata，不共享播放器、音量或运行状态。委派播放的音频首次仍完整读取并运行原vorbis_channels校验，成功后仅复用offset/length/channels；不常驻整条Ogg。CPU PCM模式仍取得完整字节并执行原PCM解码。失败不作为成功资源缓存。
+
+ProbeScope.session_resource_cache默认true，false仅用于受控A/B；resource_cache_diagnostics默认false，启用时会话退出输出计数。未新增SceneUpdate事件或改变journal身份。
+
+## PNA单部件缓存边界
+
+advhd-image保留原composite_character接口作为无缓存参考路径，新增composite_character_with_cache供会话宿主注入成功的PNG部件结果。原索引排序/去重、逆序绘制、record字段检查、尺寸核对和逐像素混合循环保留。首次PNG解码失败或尺寸不符不入缓存；缓存键包含归档、资源、部件索引及全部三个PngDecodeLimits，严格limits不能复用宽松limits的结果。部件和整图共享原128MiB池，没有增加预算。
+
+定向测试覆盖成功部件复用后像素与原接口一致、严格input limit仍返回原错误、PNG CRC失败两次仍失败且不存储、LRU驱逐后活动Rc仍有效、重复名称请求拒绝、cacheoff重新读取/解码，以及首次Ogg校验后只保留metadata。模块5项测试通过，advhd-image全套通过；最终工作区及ARM检查由主任务统一记录。
+
+## 完整原资源CPU对照
+
+本机D:/codex/analysis/round121/deep-restore-cpu为独立CPU工具。明确采用Android PC-only J7能力：timer/PNA/window/parallel callbacks/phase checkpoint启用，scene phase/mixed phase/staged capture/parallel skip关闭，音频委派，历史状态不保留，跟随脚本切换。非目标T返回Advance；PollParallelText使用原can_auto_advance；PollAnimationWait不制造点击；唯一选择严格为CO_11_SELECT:169:1，其他选择明确拒绝。
+
+影片作为显式宿主边界：OP.cmv模式1和ED_01.cmv模式2使用专用Android已实际解码的真实EOF F1；不是由CPU工具重新播放影片，测量不包含影片解码。OP原资源SHA256为ab30a52e3957bd93094c9fe91d2b31e37a70b44f26d6b1dc72bc8b0681e627fe，F1为181cdfe83464f21d73c4c3881b05e514f4070c7196946f379a66c542b5648e2c。ED_01原资源SHA256为f24cbd2dd20ba9f6139b541861371b050352ef13b1eabba939a64d1a320ce3e4，Android F1为91a1083596590bcf949f56cee2986f66c562c00cba4af9dda807477fc7c487b1。ED的设备日志明确记录自然EOF3957帧及PC94185持久化该token。本机独立FFmpeg EOF也核对了对应影片内容，但转换有1至2级通道差，未把它替换成最终A/B边界或声称与Android逐像素一致。
+
+三次完整运行均恢复9231页，目标ANNA_1_11 PC16036/id9230，81549次动画poll、1选择、2影片边界：
+
+- cacheoff：331263毫秒；34255次索引读取、12633次payload读取、5602次PNG解码、3100次角色合成。
+- 会话缓存、未启用单部件复用：137445毫秒；10次索引读取、8816次payload读取、2866次PNG解码、2328次角色合成。
+- 最终共享预算的单部件缓存：129499毫秒；10次索引读取、8868次payload读取、2955次PNG解码、2362次角色合成，4027次部件解码、3059次部件命中。
+
+三者全文本/音频/选择/影片轨迹文件逐字节相同，SHA256为a421e63ccfe16406e89aa684c35eb796ee70a513e010c8b629e89c202d2c0c2b。目标3686400字节完整ARGB小端序输出逐字节相同，SHA256为68ed1ab41e7c24e46d346b9e6f8ee7754efcbb5629ee1928ee1e2738c94277d2。最终缓存占用131908304字节RGBA及57707385字节PNA源，均在原预算内。
+
+单次本机整体耗时较cacheoff减少60.91%；单部件复用较此前会话缓存额外减少5.78%。整图与部件共享预算确有驱逐代价：PNG解码增加89次、角色合成增加34次。不能仅凭3059次部件命中宣传无代价优化，也不将这次CPU数字当作Android速度保证；测试期间有构建/设备任务并行，未做统计显著性结论。
+
+最终运行实际计时：普通PNG解码56.05秒，角色合成39.28秒（其中部件PNG解码15.38秒；是子集，不能重复相加）。这说明仍有首次图像解码及合成成本，不宣称深旧档已能瞬间恢复。
+
+完整机器记录为本机deep-restore-cache-ab-final.json及三个run目录。原商业资源、F1和导出的完整像素/剧情轨迹均仅留本机，不进入Git。
+
+## Android测量边界
+
+此前Vec缓存设备slot6完整恢复373546毫秒。可保全日志中，ANNA_1_10末正文到ED01 EOF间隔50984毫秒，含准备与解码；不能称为单纯解码时间。OP起止日志已被环形日志覆盖，未声称测得其耗时。
+
+早期测试在同一row读取后，又揭字/截图再导出背景，活动演出可在两者之间推进。CPU目标Java数组hash1431815974和白像素42130与该row完全匹配，而稍后文件不同，不能拿稍后文件冒充同一发布时刻。测试已改为从row同一UI读取的int数组原子保全；最终设备完整ARGB小端序输出及恢复时间由主任务记录，不以32位hash取代全像素验收。
+
+最终设备核对：带部件缓存和前台1ms恢复轮询的最终APK槽6完整恢复274757ms；atomic目标ARGB与独立CPU的3686400字节逐字节相同，SHA256同为68ed1ab41e7c24e46d346b9e6f8ee7754efcbb5629ee1928ee1e2738c94277d2。完整实测和剩余耗时限制见[统一验收记录](ENGINE_ADAPTATION_VALIDATION_20261115.md)。

@@ -1,5 +1,23 @@
 //! CPU still-frame reference for the development probe. No platform APIs.
-//! Signed scale and planar rotation with nearest-neighbour CPU sampling.
+//! Signed scale and planar rotation with native point/linear texture sampling.
+
+thread_local! {
+    static PREPARING_DISCARDED_FRAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run the ordinary lazy renderer for decoding, validation and filter preparation.
+/// Its unpublished pixels cannot escape this scope. Capture/transition sources and
+/// published boundaries must use the ordinary renderer instead.
+pub fn prepare_discarded_frame(render: &dyn Fn() -> Frame) {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PREPARING_DISCARDED_FRAME.with(|mode| mode.set(self.0));
+        }
+    }
+    let _reset = Reset(PREPARING_DISCARDED_FRAME.with(|mode| mode.replace(true)));
+    drop(render());
+}
 
 #[derive(Clone)]
 pub struct Frame {
@@ -52,6 +70,7 @@ pub(crate) struct LayerTransform {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct LayerPaint {
+    pub linear_sampling: bool,
     pub color: [f32; 4],
     pub additive: bool,
     pub source_rect: Option<[f32; 4]>,
@@ -797,6 +816,7 @@ impl Frame {
                     z_degrees: (if reverse { -angle } else { angle }) as f32,
                 },
                 LayerPaint {
+                    linear_sampling: false,
                     color: [1.0, 1.0, 1.0, progress],
                     additive: false,
                     source_rect: None,
@@ -945,6 +965,7 @@ impl Frame {
                 z_degrees: 0.0,
             },
             LayerPaint {
+                linear_sampling: false,
                 color,
                 additive: false,
                 source_rect: None,
@@ -994,7 +1015,9 @@ impl Frame {
         mask: Mask<'_>,
         cache: Option<(&std::rc::Rc<Image>, &mut LayerFilterCache)>,
     ) {
+        let preparing = PREPARING_DISCARDED_FRAME.with(std::cell::Cell::get);
         let LayerPaint {
+            linear_sampling,
             color,
             additive,
             source_rect,
@@ -1004,6 +1027,11 @@ impl Frame {
             scale,
             z_degrees,
         } = transform;
+        // Axis-aligned P0/P1/P6 sampling is backed by original GPU fixtures.
+        // Preserve the prior rotated pixel/coverage path until its hardware
+        // subpixel rasterization has an independent joint pixel reference.
+        let native_axis_sampling = z_degrees == 0.0;
+        let linear_sampling = linear_sampling && native_axis_sampling;
         let [w, h] = size;
         assert!(w > 0 && h > 0);
         assert_eq!(rgba.len() as u64, u64::from(w) * u64::from(h) * 4);
@@ -1019,7 +1047,8 @@ impl Frame {
         // Integral translation at unit scale maps complete source rows directly.
         // Keep the generic inverse sampler available as the pixel reference.
         // Within this range all half-pixel coordinates in that sampler are exact.
-        if FAST_TRANSLATION
+        if !preparing
+            && FAST_TRANSLATION
             && scale == [1.0; 2]
             && z_degrees == 0.0
             && position
@@ -1092,6 +1121,11 @@ impl Frame {
             "additive draw with a mask or postprocessing is unverified"
         );
 
+        // These draws have no persistent raster state. Keep the same validation,
+        // lazy image preparation and additive diagnostics, then omit only pixels.
+        if preparing && !postprocess {
+            return;
+        }
         let [mask_target_width, mask_target_height] = if postprocess {
             [self.width, self.height]
         } else {
@@ -1124,7 +1158,9 @@ impl Frame {
                 && key.paint == paint
                 && key.effects == effects
             {
-                self.blend_filtered(pixels, mask);
+                if !preparing {
+                    self.blend_filtered(pixels, mask);
+                }
                 return;
             }
         }
@@ -1134,9 +1170,7 @@ impl Frame {
             Vec::new()
         };
         let unrotated_x: Vec<_> = if z_degrees == 0.0 {
-            (x0..x1)
-                .map(|x| ((x as f32 + 0.5 - left) / scale[0]).floor())
-                .collect()
+            (x0..x1).map(|x| (x as f32 - left) / scale[0]).collect()
         } else {
             Vec::new()
         };
@@ -1146,10 +1180,7 @@ impl Frame {
             })
         });
         for y in y0..y1 {
-            let unrotated_y = ((y as f32 + 0.5 - top) / scale[1]).floor();
-            if z_degrees == 0.0 && !(0.0..h as f32).contains(&unrotated_y) {
-                continue;
-            }
+            let unrotated_y = (y as f32 - top) / scale[1];
             for x in x0..x1 {
                 let (sx, sy) = if z_degrees == 0.0 {
                     (unrotated_x[(x - x0) as usize], unrotated_y)
@@ -1161,9 +1192,28 @@ impl Frame {
                         (centre[1] + sin * dx + cos * dy).floor(),
                     )
                 };
-                if !(0.0..w as f32).contains(&sx) || !(0.0..h as f32).contains(&sy) {
-                    continue;
-                }
+                let (sx, sy) = if native_axis_sampling {
+                    // Coverage is independent from CLAMP texture addressing.
+                    let [a, _, _, b] = corners;
+                    if !(a[0].min(b[0])..a[0].max(b[0])).contains(&(x as f32))
+                        || !(a[1].min(b[1])..a[1].max(b[1])).contains(&(y as f32))
+                    {
+                        continue;
+                    }
+                    if linear_sampling {
+                        (sx, sy)
+                    } else {
+                        (
+                            (sx + 0.5).floor().clamp(0.0, w as f32 - 1.0),
+                            (sy + 0.5).floor().clamp(0.0, h as f32 - 1.0),
+                        )
+                    }
+                } else {
+                    if !(0.0..w as f32).contains(&sx) || !(0.0..h as f32).contains(&sy) {
+                        continue;
+                    }
+                    (sx, sy)
+                };
                 if let Some([left, top, width, height]) = source_rect {
                     if !(left..left + width).contains(&(sx + 0.5))
                         || !(top..top + height).contains(&(sy + 0.5))
@@ -1171,7 +1221,26 @@ impl Frame {
                         continue;
                     }
                 }
-                let src = &rgba[((sy as usize * w as usize + sx as usize) * 4)..][..4];
+                let interpolated;
+                let src = if linear_sampling {
+                    // bltBasic P1/P6 add half a texel before LINEAR/CLAMP sampling.
+                    // D3D9 raster centers are integral; sx/sy index texel centers.
+                    let x0 = (sx.floor() as usize).min(w as usize - 1);
+                    let y0 = (sy.floor() as usize).min(h as usize - 1);
+                    let x1 = (x0 + 1).min(w as usize - 1);
+                    let y1 = (y0 + 1).min(h as usize - 1);
+                    let fx = sx.fract();
+                    let fy = sy.fract();
+                    interpolated = std::array::from_fn::<_, 4, _>(|channel| {
+                        let at = |x, y| f32::from(rgba[(y * w as usize + x) * 4 + channel]);
+                        let a = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * fx;
+                        let b = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx;
+                        (a + (b - a) * fy).round() as u8
+                    });
+                    &interpolated[..]
+                } else {
+                    &rgba[((sy as usize * w as usize + sx as usize) * 4)..][..4]
+                };
                 if postprocess {
                     let index = (y as usize * self.width as usize + x as usize) * 4;
                     let alpha = f32::from(src[3]) * color[3] / 255.0;
@@ -1228,7 +1297,9 @@ impl Frame {
         }
         if postprocess {
             let filtered = self.filter_layer(target, effects);
-            self.blend_filtered(&filtered, mask);
+            if !preparing {
+                self.blend_filtered(&filtered, mask);
+            }
             if let Some((image, cache)) = cache {
                 cache.0 = Some((
                     FilterKey {
@@ -1433,6 +1504,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn original_shader_sampling_matches_native_gpu_pixels() {
+        let rgba: Vec<u8> = (0..8)
+            .flat_map(|y| {
+                (0..16).flat_map(move |x| {
+                    [
+                        ((x * 8 + y * 8) % 256) as u8,
+                        ((x * 8 + y * 16) % 256) as u8,
+                        ((x * 16 + y * 8) % 256) as u8,
+                        255,
+                    ]
+                })
+            })
+            .collect();
+        for line in include_str!("../../../tests/compatibility/ws2-layer-sampling-evidence.txt")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+        {
+            let (parameters, expected) = line.split_once(" | ").unwrap();
+            let values: Vec<f32> = parameters
+                .split_whitespace()
+                .map(|v| v.parse().unwrap())
+                .collect();
+            let mut frame = Frame::black(16, 8);
+            frame.standard_transformed(
+                [16, 8],
+                &rgba,
+                LayerTransform {
+                    position: [values[1], values[2]],
+                    scale: [values[3], values[4]],
+                    z_degrees: 0.0,
+                },
+                LayerPaint {
+                    linear_sampling: values[0] != 0.0,
+                    color: [1.0; 4],
+                    additive: values[0] == 6.0,
+                    source_rect: None,
+                },
+                &[],
+                None,
+            );
+            let expected: Vec<i32> = expected
+                .split_whitespace()
+                .map(|v| (0xff000000 | u32::from_str_radix(v, 16).unwrap()) as i32)
+                .collect();
+            assert_eq!(frame.argb, expected, "native GPU case {parameters}");
+        }
+    }
+
+    #[test]
     fn integral_translation_matches_generic_pixels_for_every_alpha() {
         let size = [256, 3];
         let rgba: Vec<u8> = (0..768u32)
@@ -1454,6 +1574,7 @@ mod tests {
                 z_degrees: 0.0,
             };
             let paint = LayerPaint {
+                linear_sampling: false,
                 color: [1.0; 4],
                 additive: false,
                 source_rect: None,
@@ -1488,6 +1609,7 @@ mod tests {
                             z_degrees: 0.0,
                         },
                         LayerPaint {
+                            linear_sampling: false,
                             color: [1.0; 4],
                             additive: false,
                             source_rect: None,
@@ -1524,6 +1646,7 @@ mod tests {
                 z_degrees: 0.0,
             };
             let paint = LayerPaint {
+                linear_sampling: false,
                 color: [1.0; 4],
                 additive: false,
                 source_rect: None,
@@ -1577,6 +1700,7 @@ mod tests {
                                 z_degrees,
                             };
                             let paint = LayerPaint {
+                                linear_sampling: false,
                                 color: [0.7, 0.8, 0.9, 0.6],
                                 additive: false,
                                 source_rect: None,
@@ -1611,7 +1735,7 @@ mod tests {
         let pixels = [255, 0, 0, 255, 0, 255, 0, 255];
         let mut mirrored = Frame::black(2, 1);
         mirrored.standard([2, 1], &pixels, [0.; 2], [-1., 1.], [1.; 4], &[]);
-        assert_eq!(mirrored.argb, [0xff00ff00u32 as i32, 0xffff0000u32 as i32]);
+        assert_eq!(mirrored.argb, [0xff00ff00u32 as i32; 2]);
         let mut flat = Frame::black(2, 1);
         flat.standard([2, 1], &pixels, [0.; 2], [0., 1.], [1.; 4], &[]);
         assert_eq!(flat.argb, [0xff000000u32 as i32; 2]);
@@ -1727,6 +1851,120 @@ mod tests {
     }
 
     #[test]
+    fn discarded_frame_preserves_validation_and_skips_unpublished_pixels() {
+        let rgba = [170, 85, 40, 255].repeat(1280 * 720);
+        let transform = LayerTransform {
+            position: [0.0; 2],
+            scale: [0.9, 1.0],
+            z_degrees: 0.0,
+        };
+        let paint = LayerPaint {
+            linear_sampling: false,
+            color: [1.0; 4],
+            additive: false,
+            source_rect: None,
+        };
+        let render = || {
+            let mut frame = Frame::black(1280, 720);
+            frame.standard_transformed([1280, 720], &rgba, transform, paint, &[], None);
+            frame
+        };
+        let started = std::time::Instant::now();
+        for _ in 0..8 {
+            prepare_discarded_frame(&render);
+        }
+        let prepared = started.elapsed();
+        let started = std::time::Instant::now();
+        for _ in 0..8 {
+            std::hint::black_box(render());
+        }
+        eprintln!(
+            "discarded-frame 8x1280x720 preparation={prepared:?} full={:?}",
+            started.elapsed()
+        );
+        assert_ne!(render().argb, Frame::black(1280, 720).argb);
+        let invalid = LayerTransform {
+            scale: [f32::NAN, 1.0],
+            ..transform
+        };
+        let failed = std::panic::catch_unwind(|| {
+            prepare_discarded_frame(&|| {
+                let mut frame = Frame::black(1280, 720);
+                frame.standard_transformed([1280, 720], &rgba, invalid, paint, &[], None);
+                frame
+            })
+        });
+        assert!(
+            failed.is_err(),
+            "quiet frames must still reject invalid draws"
+        );
+        assert!(!PREPARING_DISCARDED_FRAME.with(std::cell::Cell::get));
+    }
+
+    #[test]
+    fn discarded_frame_prepares_filters_and_restores_normal_drawing() {
+        let png = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 244, 34, 127, 138, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 96, 96,
+            248, 255, 255, 255, 127, 6, 6, 0, 17, 247, 3, 253, 191, 193, 40, 184, 0, 0, 0, 0, 73,
+            69, 78, 68, 174, 66, 96, 130,
+        ];
+        let image =
+            std::rc::Rc::new(advhd_image::decode_png_rgba8(&png, Default::default()).unwrap());
+        let transform = LayerTransform {
+            position: [0.0; 2],
+            scale: [1.0; 2],
+            z_degrees: 0.0,
+        };
+        let paint = LayerPaint {
+            linear_sampling: false,
+            color: [1.0; 4],
+            additive: false,
+            source_rect: None,
+        };
+        let effects = [advhd_vm::LayerEffect::Inverse];
+        let prepared = std::cell::RefCell::new(LayerFilterCache::default());
+        prepare_discarded_frame(&|| {
+            let mut frame = Frame::black(4, 1);
+            frame.standard_cached(
+                &image,
+                transform,
+                paint,
+                &effects,
+                None,
+                &mut prepared.borrow_mut(),
+            );
+            assert_eq!(frame.argb, [0xff000000u32 as i32; 4]);
+            frame
+        });
+        assert!(prepared.borrow().0.is_some());
+        let mut after = Frame::black(4, 1);
+        after.standard_cached(
+            &image,
+            transform,
+            paint,
+            &effects,
+            None,
+            &mut prepared.borrow_mut(),
+        );
+        let mut direct = Frame::black(4, 1);
+        direct.standard_transformed(
+            [image.width(), image.height()],
+            image.rgba(),
+            transform,
+            paint,
+            &effects,
+            None,
+        );
+        assert_eq!(after.argb, direct.argb);
+        assert_ne!(after.argb, [0xff000000u32 as i32; 4]);
+        let failed =
+            std::panic::catch_unwind(|| prepare_discarded_frame(&|| panic!("decode failed")));
+        assert!(failed.is_err());
+        assert!(!PREPARING_DISCARDED_FRAME.with(std::cell::Cell::get));
+    }
+
+    #[test]
     fn scene_blur_filters_the_composited_canvas_in_pass_order() {
         use advhd_vm::LayerEffect::{BlurHorizontal, BlurVertical};
         let mut frame = Frame::black(11, 11);
@@ -1756,6 +1994,7 @@ mod tests {
                 z_degrees: 0.0,
             },
             LayerPaint {
+                linear_sampling: false,
                 color: [1.0; 4],
                 additive: false,
                 source_rect: None,
@@ -1782,6 +2021,7 @@ mod tests {
                 z_degrees: 0.0,
             },
             LayerPaint {
+                linear_sampling: false,
                 color: [1.0; 4],
                 additive: false,
                 source_rect: None,
@@ -1799,6 +2039,7 @@ mod tests {
             z_degrees: 0.0,
         };
         let paint = LayerPaint {
+            linear_sampling: false,
             color: [1.0; 4],
             additive: false,
             source_rect: None,
@@ -1851,6 +2092,7 @@ mod tests {
                 z_degrees: 0.0,
             },
             LayerPaint {
+                linear_sampling: false,
                 color: [1.0; 4],
                 additive: true,
                 source_rect: None,
@@ -2124,6 +2366,7 @@ mod tests {
                 z_degrees: 0.0,
             },
             LayerPaint {
+                linear_sampling: false,
                 color: [1.0; 4],
                 additive: false,
                 source_rect: Some([1.0, 0.0, 2.0, 1.0]),
@@ -2215,6 +2458,7 @@ mod tests {
                 z_degrees: 90.0,
             },
             LayerPaint {
+                linear_sampling: false,
                 color: [1.0; 4],
                 additive: false,
                 source_rect: None,
@@ -2291,7 +2535,7 @@ mod tests {
             f.argb,
             [
                 0xffff0000u32 as i32,
-                0xffff0000u32 as i32,
+                0xff00ff00u32 as i32,
                 0xff00ff00u32 as i32,
                 0xff00ff00u32 as i32
             ]

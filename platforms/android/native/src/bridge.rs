@@ -161,6 +161,7 @@ fn start(
             sent
         };
         let journal_steps = Cell::new(0u64);
+        let restored_pages = Cell::new(0u64);
         let fingerprinted = Cell::new(false);
         native_progress("worker entered");
         let ensure_fingerprint = || {
@@ -168,22 +169,37 @@ fn start(
                 native_progress("fingerprint start at first callback registration");
                 let fingerprint_started = Instant::now();
                 let receiver_closed = Cell::new(false);
-                let result = crate::resource_cache::load_or_compute(Path::new(&root), || {
-                    resource_fingerprint(Path::new(&root), |percent| {
-                        events.send((format!("Y\t{percent}"), None)).map_err(|_| {
-                            receiver_closed.set(true);
-                            std::io::Error::new(
+                let result = crate::resource_cache::load_or_compute_private(
+                    Path::new(&root),
+                    &Path::new(&checkpoint_root)
+                        .parent()
+                        .expect("checkpoint directory has parent")
+                        .join("resource-fingerprints"),
+                    || {
+                        resource_fingerprint(Path::new(&root), |percent| {
+                            events.send((format!("Y\t{percent}"), None)).map_err(|_| {
+                                receiver_closed.set(true);
+                                std::io::Error::new(
                                 std::io::ErrorKind::Interrupted,
                                 "checkpoint resource fingerprint canceled: event receiver closed",
                             )
+                            })
                         })
-                    })
-                });
+                    },
+                );
                 if receiver_closed.get() {
                     return false;
                 }
                 let (fingerprint, cache_status) = result.expect("checkpoint resource fingerprint");
-                let cached = matches!(cache_status, crate::resource_cache::CacheStatus::Hit);
+                let cached = matches!(cache_status, crate::resource_cache::CacheStatus::Hit { .. });
+                if let crate::resource_cache::CacheStatus::Hit {
+                    write_error: Some(ref error),
+                } = cache_status
+                {
+                    native_progress(&format!(
+                        "resource fingerprint cache migration write failed: {error}"
+                    ));
+                }
                 if let crate::resource_cache::CacheStatus::Miss {
                     read_error,
                     write_error,
@@ -275,6 +291,15 @@ fn start(
                         *phase_root.borrow_mut() = None;
                     }
                     let target = journal.borrow().at_target();
+                    if replaying.get() || (journal_restore.get() && !target) {
+                        let pages = restored_pages.get() + 1;
+                        restored_pages.set(pages);
+                        if pages.is_multiple_of(100)
+                            && events.send((format!("RP\t{pages}"), None)).is_err()
+                        {
+                            return false;
+                        }
+                    }
                     native_progress(&format!(
                         "text script={script} pc={} id={} journal_restore={} target={target}",
                         wait.next_pc,
@@ -308,6 +333,53 @@ fn start(
                         "T\t{}\t{}\t{}\t{script}\t{parallel_text}\t{spans}\t{body}",
                         wait.id, wait.next_pc, can_continue
                     );
+                    if replaying.get() {
+                        // PC-only saves already prescribe advancing every prior text
+                        // boundary. Keep that decision in the worker instead of an
+                        // Android T -> nativeAdvance round trip for every old page.
+                        assert!(
+                            can_continue,
+                            "saved location is beyond the supported story boundary"
+                        );
+                        let speaker = current_speaker.borrow();
+                        let history = if speaker.is_empty() {
+                            body.clone()
+                        } else {
+                            format!("{speaker}\n{body}")
+                        };
+                        if events.send((format!("H\t{history}"), None)).is_err() {
+                            return false;
+                        }
+                        if idle_text_id.get() == Some(wait.id) {
+                            return true;
+                        }
+                        loop {
+                            let command = if foreground.get() {
+                                match input.try_recv() {
+                                    Ok(command) => command,
+                                    Err(TryRecvError::Empty) => break,
+                                    Err(TryRecvError::Disconnected) => return false,
+                                }
+                            } else {
+                                match input.recv() {
+                                    Ok(command) => command,
+                                    Err(_) => return false,
+                                }
+                            };
+                            match command {
+                                Input::Foreground(value) => foreground.set(value),
+                                Input::Cancel => return false,
+                                Input::SavePhase { slot, epoch, .. } => {
+                                    let _ = events.send((format!("PX\t{slot}\t{epoch}"), None));
+                                }
+                                _ => {}
+                            }
+                        }
+                        journal
+                            .borrow_mut()
+                            .exchange(&format!("a:{}", wait.id), "true");
+                        return !worker_canceled.load(Ordering::Relaxed);
+                    }
                     if journal_restore.get() {
                         if let Some(previous) = replay_history_page.borrow_mut().take() {
                             let _ = events.send((format!("H\t{previous}"), None));
@@ -325,7 +397,11 @@ fn start(
                     if events
                         .send((
                             text_event,
-                            (!replaying.get()).then(|| phase_frame.unwrap_or_else(render)),
+                            if replaying.get() {
+                                None
+                            } else {
+                                phase_frame.or_else(|| events.presentation_frame(render))
+                            },
                         ))
                         .is_err()
                     {
@@ -854,7 +930,10 @@ fn start(
                                 .map(|fade| (fade.duration_ticks, fade.delay_ticks))
                                 .unwrap_or_default();
                             events
-                                .send((format!("V\t{pc}\t{duration}\t{delay}"), Some(render())))
+                                .send((
+                                    format!("V\t{pc}\t{duration}\t{delay}"),
+                                    events.presentation_frame(render),
+                                ))
                                 .is_ok()
                         }
                         advhd_probe::SceneUpdate::IdleMotion { final_frame, .. }
@@ -875,6 +954,10 @@ fn start(
                         }
                         advhd_probe::SceneUpdate::Motion { pc, render }
                         | advhd_probe::SceneUpdate::AnimationMotion { pc, render } => {
+                            if events.quiet.get() {
+                                advhd_probe::prepare_discarded_frame(render);
+                                return true;
+                            }
                             let started = Instant::now();
                             let frame = render();
                             send_motion(pc, frame, started, None)
@@ -885,6 +968,10 @@ fn start(
                             logical_elapsed_ms,
                             ..
                         } => {
+                            if events.quiet.get() {
+                                advhd_probe::prepare_discarded_frame(render);
+                                return true;
+                            }
                             let started = Instant::now();
                             let frame = render();
                             send_motion(pc, frame, started, Some(logical_elapsed_ms))
@@ -1053,40 +1140,48 @@ fn start(
                                     let _ = events.send((command.clone(), None));
                                 }
                             }
-                            let frame = compose_and_finish_frame(
-                                || {
-                                    let target_frame = render();
-                                    match transition {
-                                        None => target_frame,
-                                        Some(advhd_probe::ScenePhaseTransition::Captured {
-                                            progress,
-                                        }) => {
-                                            let (effect, previous, _) = captured_transition.as_ref().expect("animation boundary requires captured transition");
-                                            previous.compose_transition(
-                                                &target_frame,
-                                                *effect,
+                            let frame = if events.quiet.get()
+                                && transition.is_none()
+                                && finish_render.is_none()
+                            {
+                                advhd_probe::prepare_discarded_frame(render);
+                                None
+                            } else {
+                                Some(compose_and_finish_frame(
+                                    || {
+                                        let target_frame = render();
+                                        match transition {
+                                            None => target_frame,
+                                            Some(advhd_probe::ScenePhaseTransition::Captured {
                                                 progress,
-                                            )
-                                        }
-                                        Some(advhd_probe::ScenePhaseTransition::Masked {
-                                            progress,
-                                        }) => {
-                                            let (effect, previous, _, mask) =
+                                            }) => {
+                                                let (effect, previous, _) = captured_transition.as_ref().expect("animation boundary requires captured transition");
+                                                previous.compose_transition(
+                                                    &target_frame,
+                                                    *effect,
+                                                    progress,
+                                                )
+                                            }
+                                            Some(advhd_probe::ScenePhaseTransition::Masked {
+                                                progress,
+                                            }) => {
+                                                let (effect, previous, _, mask) =
                                                 masked_transition.as_ref().expect(
                                                     "animation boundary requires masked transition",
                                                 );
-                                            previous.compose_masked_transition(
-                                                &target_frame,
-                                                mask,
-                                                *effect,
-                                                progress,
-                                            )
+                                                previous.compose_masked_transition(
+                                                    &target_frame,
+                                                    mask,
+                                                    *effect,
+                                                    progress,
+                                                )
+                                            }
                                         }
-                                    }
-                                },
-                                finish_render,
-                            );
-                            let sent = events.send((animation_event, Some(frame))).is_ok();
+                                    },
+                                    finish_render,
+                                ))
+                            };
+                            let sent = events.send((animation_event, frame)).is_ok();
                             if legacy_animation {
                                 let _ = events.send(("S\t-\tfalse\t".into(), None));
                             } else if (!journal_restore.get() && !replaying.get()) || target {
@@ -1223,7 +1318,7 @@ fn start(
                             let sent = events
                                 .send((
                                     format!("W\t{id}\t{clear_page}"),
-                                    Some(staged_frame.unwrap_or_else(render)),
+                                    staged_frame.or_else(|| events.presentation_frame(render)),
                                 ))
                                 .is_ok();
                             if fingerprinted.get()
@@ -1377,7 +1472,7 @@ fn start(
                                         "B\t{script}\t{pc}\t{}\t{ordinal}{boundary}",
                                         enabled && !restored && !journal_restore.get()
                                     ),
-                                    Some(render()),
+                                    events.presentation_frame(render),
                                 ))
                                 .is_ok();
                             if target {

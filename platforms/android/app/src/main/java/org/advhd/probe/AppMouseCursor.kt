@@ -82,6 +82,16 @@ internal class AppMouseCursor(private val activity: Activity, private val autoMo
     }
 
     fun show() { visible = true; invalidate() }
+    fun focusMenu(window: Window, target: OriginalMenu, action: Int) {
+        target.post {
+            if (!active || !autoMove() || !target.isAttachedToWindow) return@post
+            returnPoints.putIfAbsent(window, PointF(x, y))
+            val origin = IntArray(2)
+            target.getLocationOnScreen(origin)
+            val center = target.actionCenter(action)
+            warp(origin[0] + center.x, origin[1] + center.y, 250)
+        }
+    }
     fun hide() { visible = false; invalidate() }
     fun close() { cancelMove(); surfaces.clear(); returnPoints.clear() }
 

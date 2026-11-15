@@ -2,7 +2,7 @@
 
 mod character;
 mod parse;
-pub use character::CharacterImageError;
+pub use character::{CharacterImageError, CharacterPartCache};
 mod png_decode;
 
 pub use png_decode::{

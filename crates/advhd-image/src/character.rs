@@ -1,4 +1,5 @@
 use crate::{decode_png_rgba8, DecodedImage, Pna, PngDecodeError, PngDecodeLimits};
+use std::rc::Rc;
 
 #[derive(Debug)]
 pub enum CharacterImageError {
@@ -6,6 +7,21 @@ pub enum CharacterImageError {
     Record { index: i16 },
     UnsupportedPart { index: i16 },
     Decode { index: i16, source: PngDecodeError },
+}
+
+/// A session cache must return only images decoded successfully from this
+/// immutable PNA and under the exact supplied PNG limits. Record/layout and
+/// decoded dimensions are still checked by the compositor on every use.
+pub trait CharacterPartCache {
+    fn lookup(&mut self, index: i16, limits: PngDecodeLimits) -> Option<Rc<DecodedImage>>;
+    fn store(&mut self, index: i16, limits: PngDecodeLimits, image: Rc<DecodedImage>);
+}
+struct UncachedParts;
+impl CharacterPartCache for UncachedParts {
+    fn lookup(&mut self, _: i16, _: PngDecodeLimits) -> Option<Rc<DecodedImage>> {
+        None
+    }
+    fn store(&mut self, _: i16, _: PngDecodeLimits, _: Rc<DecodedImage>) {}
 }
 
 impl Pna<'_> {
@@ -16,6 +32,17 @@ impl Pna<'_> {
         &self,
         selected: &[i16],
         limits: PngDecodeLimits,
+    ) -> Result<DecodedImage, CharacterImageError> {
+        self.composite_character_with_cache(selected, limits, &mut UncachedParts)
+    }
+
+    /// The same selection, validation, ordering and blending as the uncached
+    /// compositor; only successful embedded PNG results may be reused.
+    pub fn composite_character_with_cache(
+        &self,
+        selected: &[i16],
+        limits: PngDecodeLimits,
+        cache: &mut impl CharacterPartCache,
     ) -> Result<DecodedImage, CharacterImageError> {
         let (width, height) = self.canvas_size();
         let bytes = usize::try_from(u64::from(width) * u64::from(height))
@@ -39,10 +66,20 @@ impl Pna<'_> {
             {
                 return Err(CharacterImageError::UnsupportedPart { index });
             }
-            let image = decode_png_rgba8(part.payload(), limits)
-                .map_err(|source| CharacterImageError::Decode { index, source })?;
+            let cached = cache.lookup(index, limits);
+            let missing = cached.is_none();
+            let image = match cached {
+                Some(image) => image,
+                None => Rc::new(
+                    decode_png_rgba8(part.payload(), limits)
+                        .map_err(|source| CharacterImageError::Decode { index, source })?,
+                ),
+            };
             if (image.width(), image.height()) != (part.width(), part.height()) {
                 return Err(CharacterImageError::UnsupportedPart { index });
+            }
+            if missing {
+                cache.store(index, limits, image.clone());
             }
             for y in 0..image.height() {
                 let dest_y = i64::from(part.y()) + i64::from(y);

@@ -23,6 +23,8 @@ public final class SaveRotationInstrumentation extends Instrumentation {
     @Override public void onCreate(Bundle arguments) { super.onCreate(arguments); this.arguments = arguments; start(); }
 
     @Override public void onStart() {
+        if (arguments != null && arguments.containsKey("original_confirmation")) { ConfirmationScenario.run(this, arguments); return; }
+        if (arguments != null && arguments.containsKey("engine_startup")) { EngineStartupScenario.run(this, arguments); return; }
         if (arguments != null && arguments.containsKey("phase_session_isolation")) { PhaseSessionIsolationScenario.run(this, arguments); return; }
         if (arguments != null && arguments.containsKey("audio_lifecycle")) { AudioLifecycleScenario.run(this, arguments); return; }
         if (arguments != null && arguments.containsKey("storage_atomicity")) { StorageAtomicityScenario.run(this, arguments); return; }

@@ -260,25 +260,7 @@ final class SceneReplayScenario {
     }
 
     private static void clickConfirmation(Instrumentation t, Activity a, int buttonId) throws Exception {
-        View[] button = {null};
-        await(() -> (Boolean)main(t, () -> {
-            for (Object surface : ((Map<?, ?>)get(get(a, "virtualMouse"), "surfaces")).keySet()) {
-                View candidate = ((Window)surface).getDecorView().findViewById(buttonId);
-                if (candidate != null && candidate.isShown()) { button[0] = candidate; return true; }
-            }
-            return false;
-        }), 10000);
-        float[] point = (float[])main(t, () -> {
-            int[] origin = new int[2]; button[0].getLocationOnScreen(origin);
-            return new float[]{origin[0] + button[0].getWidth() / 2f, origin[1] + button[0].getHeight() / 2f};
-        });
-        long time = SystemClock.uptimeMillis();
-        for (int action : new int[]{MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
-            MotionEvent event = MotionEvent.obtain(time, time, action, point[0], point[1], 0);
-            t.sendPointerSync(event); event.recycle();
-        }
-        t.waitForIdleSync();
-        await(() -> (Boolean)main(t, () -> !button[0].isShown()), 10000);
+        ConfirmationScenario.action(t, a, buttonId == android.R.id.button1 ? 1 : 2);
     }
 
     private static void verifyReturnedMusic(Instrumentation t, Activity a, int music, JSONArray log) throws Exception {

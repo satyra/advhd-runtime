@@ -879,6 +879,8 @@ fn opening_state_trace(
     assert!(advhd_probe::run_opening_probe(
         &advhd_probe::OpeningFiles::from_env(),
         advhd_probe::ProbeScope {
+            session_resource_cache: true,
+            resource_cache_diagnostics: false,
             include_transition,
             include_next_layer,
             include_bgm,
