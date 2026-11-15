@@ -126,6 +126,30 @@ pub(crate) fn diagnostic_call(name: &str) -> Result<&'static str, String> {
         .ok_or_else(|| format!("unknown snapshot diagnostic call {name}"))
 }
 
+/// Restore-only measurements, using one origin before core initialization.
+pub(crate) fn profile(started: Option<std::time::Instant>, stage: &str) {
+    #[cfg(target_os = "android")]
+    if let Some(started) = started {
+        unsafe extern "C" {
+            fn __android_log_write(
+                priority: i32,
+                tag: *const std::ffi::c_char,
+                text: *const std::ffi::c_char,
+            ) -> i32;
+        }
+        let message = std::ffi::CString::new(format!(
+            "RESTORE_PROFILE_CORE stage={stage} elapsed_us={}",
+            started.elapsed().as_micros()
+        ))
+        .unwrap();
+        unsafe {
+            __android_log_write(3, c"AdvHDCore".as_ptr(), message.as_ptr());
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (started, stage);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

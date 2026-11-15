@@ -182,8 +182,10 @@ class MainActivity : Activity() {
     private var nativeSessionId = 0L
 
     private fun stopOwnedSession() {
+        poll.resetBatch()
         if (restorePc != null) currentPc = null
         discardRestore()
+        finishRestoreProfile("discarded")
         if (ownsNativeSession) {
             ownsNativeSession = false
             nativeSessionId = 0L
@@ -215,6 +217,24 @@ class MainActivity : Activity() {
 
     private var gesturesDisabled = false
     private var restorePc: Int? = null
+    private class RestoreProfile(val slot: Int, val startedNs: Long) {
+        val events = linkedMapOf<String, Int>()
+        var framesApplied = 0
+        var targetTextReceived = false
+    }
+    private var restoreProfile: RestoreProfile? = null
+
+    private fun profileRestoreStage(stage: String, detail: String = "") {
+        val profile = restoreProfile ?: return
+        val elapsedUs = (System.nanoTime() - profile.startedNs) / 1_000L
+        android.util.Log.d("AdvHDRestore", "RESTORE_PROFILE_ANDROID slot=${profile.slot} stage=$stage elapsed_us=$elapsedUs $detail")
+    }
+
+    private fun finishRestoreProfile(stage: String) {
+        val profile = restoreProfile ?: return
+        profileRestoreStage(stage, "frames_applied=${profile.framesApplied} events=${profile.events.entries.joinToString(",") { "${it.key}:${it.value}" }}")
+        restoreProfile = null
+    }
     private var restoreMarker = 0
     private val pendingRestoreGalleryFlags = mutableSetOf<String>()
     private val pendingRestoreSeenPages = mutableSetOf<String>()
@@ -1191,11 +1211,15 @@ class MainActivity : Activity() {
     }
 
     private fun finishRestore() {
+        profileRestoreStage("finish_restore_begin")
         // The replay endpoint can arrive before the saved audio identities are validated.
         playRestoredSounds()
+        profileRestoreStage("audio_restored")
         val flags = pendingRestoreGalleryFlags.takeIf { it.isNotEmpty() }?.let(::updatedGalleryFlags)
         val pages = if (pendingRestoreSeenPages.isEmpty()) null else seenPages + pendingRestoreSeenPages
-        if (flags != null || pages != null) {
+        val commitProgress = flags != null || pages != null
+        profileRestoreStage("preferences_begin", "commit=$commitProgress")
+        if (commitProgress) {
             val edit = settings.edit()
             if (flags != null) edit.putStringSet("gallery_flags_v1", flags)
             if (pages != null) edit.putString("seen_identity", seenIdentity).putStringSet("seen_pages", pages)
@@ -1203,7 +1227,9 @@ class MainActivity : Activity() {
             if (pages != null) seenPages.addAll(pendingRestoreSeenPages)
             if (flags != null) android.util.Log.d("AdvHDGallery", "Progress persisted flags=${flags.size}")
         }
+        profileRestoreStage("preferences_complete", "committed=$commitProgress")
         discardRestore()
+        finishRestoreProfile("complete")
     }
 
     private fun discardRestore() {
@@ -1351,8 +1377,11 @@ class MainActivity : Activity() {
     }
 
     private fun loadCheckpoint(slot: Int) {
+        val restoreStartedNs = System.nanoTime()
         if (dataActionsDisabled) return
         val pc = checkpointPc(slot) ?: return
+        restoreProfile = RestoreProfile(slot, restoreStartedNs)
+        profileRestoreStage("load_checkpoint_begin")
         val script = saves.getString(checkpointKey(slot, "script"), "CO_01") ?: "CO_01"
         val savedSample = saves.getString(checkpointKey(slot, "sample"), null)
         val entry = saves.getString(checkpointKey(slot, "entry"), "S1:opening")!!
@@ -1363,6 +1392,7 @@ class MainActivity : Activity() {
         // can change their timestamps without changing the saved game.
         if (entry == "S1:opening" && journal.isEmpty() && savedSample != sampleIdentity(pc, script) && !matchesAddedRouteArchive) {
             status.text = "游戏资源与存档记录不匹配"
+            finishRestoreProfile("resource_mismatch")
             return
         }
         try {
@@ -1373,8 +1403,10 @@ class MainActivity : Activity() {
                 if (entry == "S1:opening") "" else savedSample!!, null, gain, checkpointCacheIdentity(slot))
             playSystemCue("qload")
         } catch (e: IllegalStateException) {
+            finishRestoreProfile("load_failed")
             status.text = "读档失败：${e.message}"
         } catch (e: NumberFormatException) {
+            finishRestoreProfile("load_failed")
             status.text = "读档失败：音量存档数字格式错误"
         }
     }
@@ -1518,7 +1550,11 @@ class MainActivity : Activity() {
     private fun startStory(target: Int?, script: String, choices: String, marker: Int, journal: String, entry: String,
                            expectedResources: String, preservedAudio: AudioVoice?,
                            gain: AudioSceneCheckpoint? = null, cacheRecord: String = "") {
+        if (target == null) finishRestoreProfile("replaced_by_story_start")
+        val startingRestoreProfile = restoreProfile
+        restoreProfile = null
         clearOpeningKeeping(preservedAudio)
+        restoreProfile = startingRestoreProfile
         snapshotEvents.clear()
         pruneSnapshotCache()
         storyEntry = entry
@@ -1534,7 +1570,9 @@ class MainActivity : Activity() {
         }
         nativeEffectSpeed(settings.getInt("effect_speed", 0))
         nativeClickVoice(settings.getBoolean("click_voice", false))
+        profileRestoreStage("native_start_begin")
         nativeSessionId = nativeStart(gameRoot.absolutePath, script, target ?: 0, marker, choices, foreground, journal, File(filesDir, "movie-checkpoints").absolutePath, entry, expectedResources, cacheRecord)
+        profileRestoreStage("native_start_returned", "session=$nativeSessionId")
         ownsNativeSession = true
         restoredAudio = gain
         restoringJournal = journal.isNotEmpty()
@@ -1999,6 +2037,7 @@ class MainActivity : Activity() {
         } else {
             background.setImageDrawable(SceneFrameDrawable(resources, pixels))
         }
+        restoreProfile?.let { it.framesApplied++ }
         return pixels
     }
 
@@ -2080,393 +2119,441 @@ class MainActivity : Activity() {
     }
 
     private val poll = object : Runnable {
+        private var batch: String? = null
+        private var batchCursor = 0
+
+        fun resetBatch() {
+            batch = null
+            batchCursor = 0
+        }
+
+        private fun nextEvent(): String {
+            if (batch == null) {
+                val event = nativePoll()
+                if (!event.startsWith("EVENT_BATCH\t")) return event
+                batch = event
+                batchCursor = "EVENT_BATCH\t".length
+            }
+            val payload = checkNotNull(batch)
+            val separator = payload.indexOf(':', batchCursor)
+            check(separator >= batchCursor) { "Invalid native event batch length" }
+            val length = payload.substring(batchCursor, separator).toInt()
+            check(length > 0 && length <= payload.length - separator - 1) { "Invalid native event batch payload" }
+            val start = separator + 1
+            batchCursor = start + length
+            val event = payload.substring(start, batchCursor)
+            if (batchCursor == payload.length) resetBatch()
+            return event
+        }
+
         override fun run() {
             if (!running) return
             var hadEvent = false
             try {
                 if (restorePc == null && bgmDuck.active && registeredVoiceSlots.isEmpty()) setBgmDuck(false)
-                val event = nativePoll()
-                hadEvent = event.isNotEmpty()
-                if (hadEvent) {
-                    when (event.substringBefore('\t')) {
-                        "CACHE_READY", "CACHE_ERROR", "SNAPSHOT_HIT", "SNAPSHOT_MISS", "CACHE_PRUNED" -> {
-                            if (snapshotEvents.size == 256) snapshotEvents.removeAt(0)
-                            snapshotEvents.add(event)
-                            android.util.Log.d("AdvHDSnapshot", event)
-                            if (event.startsWith("CACHE_READY\t")) pruneSnapshotCache()
+                // A restore batch shares the exact live event handler. Yield
+                // between events after 4 ms so input/cancellation stays responsive.
+                val batchDeadline = android.os.SystemClock.elapsedRealtimeNanos() + 4_000_000L
+                do {
+                    val event = nextEvent()
+                    hadEvent = event.isNotEmpty()
+                    if (hadEvent) {
+                        restoreProfile?.let { profile ->
+                            val type = event.substringBefore('\t')
+                            profile.events[type] = (profile.events[type] ?: 0) + 1
                         }
-                        "WF" -> {
-                            val values = event.split('\t')
-                            windowEffectOpen = values[1].toBooleanStrict()
-                            windowEffectActive = values[2].toBooleanStrict()
-                            for (i in 0..4) windowEffectAlphas[i] = values[4 + i].toFloat()
-                            messageBackground.alpha = settings.getInt("dialogue_alpha", 204) / 255f * windowEffectAlphas[0]
-                            messageMenu.alpha = windowEffectAlphas[1]
-                            messageMenu.isEnabled = windowEffectOpen
-                            subtitle.alpha = windowEffectAlphas[2]
-                            speaker.alpha = windowEffectAlphas[3]
-                            if (!dialogueHidden) {
-                                showMessageBackground(true)
-                                subtitle.visibility = android.view.View.VISIBLE
+                        when (event.substringBefore('\t')) {
+                            "CACHE_READY", "CACHE_ERROR", "SNAPSHOT_HIT", "SNAPSHOT_MISS", "CACHE_PRUNED" -> {
+                                if (snapshotEvents.size == 256) snapshotEvents.removeAt(0)
+                                snapshotEvents.add(event)
+                                android.util.Log.d("AdvHDSnapshot", event)
+                                if (event.startsWith("CACHE_READY\t")) pruneSnapshotCache()
                             }
-                            if (values[3].toBooleanStrict()) speaker.visibility = android.view.View.INVISIBLE
-                            android.util.Log.d("AdvHDWindow", event)
-                        }
-                        "A" -> playScriptAudio(event)
-                        "AV" -> updateAudioGain(event)
-                        "P" -> updateAudioPan(event)
-                        "N" -> {
-                            currentSpeaker = event.substringAfter('\t')
-                            speaker.alpha = 1f
-                            if (restorePc == null) {
-                                speaker.text = currentSpeaker
-                                speaker.visibility = if (dialogueHidden || currentSpeaker.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+                            "WF" -> {
+                                val values = event.split('\t')
+                                windowEffectOpen = values[1].toBooleanStrict()
+                                windowEffectActive = values[2].toBooleanStrict()
+                                for (i in 0..4) windowEffectAlphas[i] = values[4 + i].toFloat()
+                                messageBackground.alpha = settings.getInt("dialogue_alpha", 204) / 255f * windowEffectAlphas[0]
+                                messageMenu.alpha = windowEffectAlphas[1]
+                                messageMenu.isEnabled = windowEffectOpen
+                                subtitle.alpha = windowEffectAlphas[2]
+                                speaker.alpha = windowEffectAlphas[3]
+                                if (!dialogueHidden) {
+                                    showMessageBackground(true)
+                                    subtitle.visibility = android.view.View.VISIBLE
+                                }
+                                if (values[3].toBooleanStrict()) speaker.visibility = android.view.View.INVISIBLE
+                                android.util.Log.d("AdvHDWindow", event)
                             }
-                        }
-                        "F" -> stopAudio(event)
-                        "H" -> dialogueHistory.add(event.substringAfter('\t'))
-                        "VC" -> {
-                            lastVoiceEvent = null
-                            messageMenu.invalidate()
-                        }
-                        "I" -> {
-                            dialogueHistory.clear()
-                            currentSpeaker = ""
-                        }
-                        "J" -> {
-                            finishTextReveal()
-                            subtitle.text = ""
-                        }
-                        "B" -> {
-                            val fields = event.split('\t')
-                            val script = fields[1]
-                            val pc = fields[2].toInt()
-                            val autosave = fields[3].toBooleanStrict()
-                            val marker = fields[4].toInt()
-                            clearCrossfade()
-                            applyNativeFrame()
-                            checkpointMarkerIdentity = ""
-                            if (fields.size == 7) {
-                                sessionRequiresJournal = fields[5].toBooleanStrict()
-                                checkpointJournal = fields[6]
-                                checkpointMarkerIdentity = "$script:$pc:${fields[4]}"
+                            "A" -> playScriptAudio(event)
+                            "AV" -> updateAudioGain(event)
+                            "P" -> updateAudioPan(event)
+                            "N" -> {
+                                currentSpeaker = event.substringAfter('\t')
+                                speaker.alpha = 1f
+                                if (restorePc == null) {
+                                    speaker.text = currentSpeaker
+                                    speaker.visibility = if (dialogueHidden || currentSpeaker.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+                                }
+                            }
+                            "F" -> stopAudio(event)
+                            "H" -> dialogueHistory.add(event.substringAfter('\t'))
+                            "VC" -> {
+                                lastVoiceEvent = null
+                                messageMenu.invalidate()
+                            }
+                            "I" -> {
+                                dialogueHistory.clear()
+                                currentSpeaker = ""
+                            }
+                            "J" -> {
+                                finishTextReveal()
+                                subtitle.text = ""
+                            }
+                            "B" -> {
+                                val fields = event.split('\t')
+                                val script = fields[1]
+                                val pc = fields[2].toInt()
+                                val autosave = fields[3].toBooleanStrict()
+                                val marker = fields[4].toInt()
+                                clearCrossfade()
+                                applyNativeFrame()
+                                checkpointMarkerIdentity = ""
+                                if (fields.size == 7) {
+                                    sessionRequiresJournal = fields[5].toBooleanStrict()
+                                    checkpointJournal = fields[6]
+                                    checkpointMarkerIdentity = "$script:$pc:${fields[4]}"
+                                    checkpointImage = if (checkpointRequiresJournal && checkpointJournal.isNotEmpty())
+                                        (background.drawable as BitmapDrawable).bitmap.copy(Bitmap.Config.ARGB_8888, false) else null
+                                    callbackCheckpointBlocked = checkpointRequiresJournal && checkpointJournal.isEmpty()
+                                }
+                                if (!restoringJournal && restoreMarker == marker && restorePc == pc && restoreScript == script) {
+                                    finishRestore()
+                                }
+                                if (autosave) {
+                                    writeCheckpoint(201, pc, script, "自动存档 · $script PC$pc", automatic = true, marker = marker)
+                                }
+                                android.util.Log.d("AdvHDSave", "Automatic marker script=$script pc=$pc save=${fields[3]}")
+                            }
+                            "K" -> showStoryChoices(event)
+                            "C" -> capturedFrame = nativeBitmap(nativeTakeFrame())
+                            "VCANCEL" -> {
+                                clearCrossfade()
+                                capturedFrame = null
+                            }
+                            "M" -> {
+                                val fields = event.split('\t')
+                                val pc = fields[1]
+                                val started = android.os.SystemClock.elapsedRealtimeNanos()
+                                // Motion hashes are diagnostic only; avoid a full-frame scan
+                                // on every UI update. Published picture/text boundaries retain hashes.
+                                applyNativeFrame()
+                                android.util.Log.d("AdvHDFrame", "motion pc=$pc")
+                                if (fields.size >= 3) {
+                                    val applyUs = (android.os.SystemClock.elapsedRealtimeNanos() - started) / 1000
+                                    val logicalTime = if (fields.size == 4) " logical_ms=${fields[3]}" else ""
+                                    android.util.Log.d("AdvHDPerf", "pc=$pc render_us=${fields[2]} apply_us=$applyUs$logicalTime")
+                                }
+                                val label = "演出 · PC $pc"
+                                if (waitId == null && status.text != label) status.text = label
+                            }
+                            "V" -> {
+                                val fields = event.split('\t')
+                                clearCrossfade()
+                                val pixels = applyNativeFrame().contentHashCode()
+                                android.util.Log.d("AdvHDFrame", "picture pc=${fields[1]} pixels=$pixels")
+                                val duration = fields[2].toLong()
+                                if (duration != 0L) startCrossfade(nativeEffectDuration(duration), nativeEffectDuration(fields[3].toLong()))
+                                if (!parallelTextDisplayed || waitId == null) {
+                                    finishTextReveal()
+                                    subtitle.text = ""
+                                    subtitle.visibility = android.view.View.INVISIBLE
+                                    showMessageBackground(false)
+                                    speaker.visibility = android.view.View.GONE
+                                }
+                                status.text = "演出 · PC ${fields[1]}"
+                            }
+                            "T" -> {
+                                consumedPhaseWaitId = null
+                                consumedPhaseEpoch = null
+                                animationWait = false
+                                animationWaitLegacy = false
+                                invalidateJournalBoundary()
+                                val fields = event.split('\t', limit = 8)
+                                val pc = fields[2].toInt()
+                                dialogueHistory.add(if (currentSpeaker.isEmpty()) fields[7] else "$currentSpeaker\n${fields[7]}")
+                                val script = fields[4]
+                                val target = restorePc
+                                val profile = restoreProfile
+                                val profileTargetText = target != null && pc == target && script == restoreScript && restoreMarker == 0 &&
+                                    profile?.targetTextReceived == false
+                                if (profileTargetText) {
+                                    profile?.targetTextReceived = true
+                                    profileRestoreStage("target_t_received", "script=$script pc=$pc")
+                                }
+                                if (!restoringJournal && target != null && (restoreMarker != 0 || pc != target || script != restoreScript)) {
+                                    check(fields[3].toBooleanStrict()) { "存档位置与当前脚本不匹配" }
+                                    nativeAdvance(fields[1].toLong())
+                                    handler.post(this)
+                                    return
+                                }
+                                if (speaker.text.toString() != currentSpeaker) speaker.text = currentSpeaker
+                                currentPc = pc
+                                currentScript = script
+                                noteDisplayedPage(pc)
+                                applyDialogueSettings()
+                                clearCrossfade()
+                                val pixels = applyNativeFrame()
+                                if (profileTargetText) profileRestoreStage("target_frame_applied", "actual_display=false")
+                                val pixelHash = pixels.contentHashCode()
+                                android.util.Log.d("AdvHDFrame", "pc=$pc pixels=$pixelHash script=$script")
+                                showDialogueText(styleDialogueText(fields[7], fields[6]), target != null)
+                                subtitle.visibility = if (dialogueHidden) android.view.View.INVISIBLE else android.view.View.VISIBLE
+                                showMessageBackground(!dialogueHidden)
+                                speaker.visibility = if (dialogueHidden || speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+                                waitId = if (fields[3].toBooleanStrict()) fields[1].toLong() else null
+                                status.text = "真实脚本 · PC ${fields[2]} · " +
+                                    (if (script != "CO_01") "$script · " else "") +
+                                    if (waitId != null) "点击字幕继续" else "当前片段已结束"
+                                subtitle.isClickable = waitId != null
+                                parallelTextDisplayed = fields[5].toBooleanStrict()
+                                saveButton.isEnabled = !dataActionsDisabled && !parallelCheckpointBlocked && !callbackCheckpointBlocked
+                                messageMenu.invalidate()
+                                if (!restoringJournal && target != null) finishRestore()
+                                scheduleAutomaticAdvance()
+                            }
+                            "G" -> {
+                                val fields = event.split('\t')
+                                gesturesDisabled = fields[1].toBooleanStrict()
+                                dataActionsDisabled = fields[2].toBooleanStrict()
+                                saveButton.isEnabled = !dataActionsDisabled && waitId != null && !parallelCheckpointBlocked && !callbackCheckpointBlocked
+                                loadButton.isEnabled = !dataActionsDisabled
+                                messageMenu.invalidate()
+                            }
+                            "L" -> {
+                                callbackRequiresJournal = !event.substringAfter('\t').toBooleanStrict()
+                                callbackCheckpointBlocked = checkpointRequiresJournal && checkpointJournal.isEmpty()
+                                saveButton.isEnabled = !dataActionsDisabled && waitId != null && !parallelCheckpointBlocked && !callbackCheckpointBlocked
+                                messageMenu.invalidate()
+                            }
+                            "W" -> {
+                                consumedPhaseWaitId = null
+                                consumedPhaseEpoch = null
+                                animationWait = false
+                                animationWaitLegacy = false
+                                invalidateJournalBoundary()
+                                applyNativeFrame()
+                                val fields = event.split('\t')
+                                finishTextReveal()
+                                if (fields[2].toBooleanStrict()) subtitle.text = ""
+                                waitId = fields[1].toLong()
+                                subtitle.visibility = if (dialogueHidden) android.view.View.INVISIBLE else android.view.View.VISIBLE
+                                subtitle.isClickable = true
+                                saveButton.isEnabled = !dataActionsDisabled && !parallelCheckpointBlocked && !callbackCheckpointBlocked
+                                status.text = "真实脚本 · PC $currentPc · 点击字幕继续"
+                                messageMenu.invalidate()
+                                scheduleAutomaticAdvance()
+                            }
+                            "Z" -> {
+                                consumedPhaseWaitId = null
+                                consumedPhaseEpoch = null
+                                val fields = event.split('\t')
+                                animationWait = true
+                                animationWaitLegacy = !fields[4].toBooleanStrict()
+                                invalidateJournalBoundary()
+                                finishTextReveal()
+                                clearCrossfade()
+                                applyNativeFrame()
+                                waitId = fields[1].toLong()
+                                currentPc = fields[2].toInt()
+                                currentScript = fields[3]
+                                parallelTextDisplayed = false
+                                subtitle.text = ""
+                                subtitle.visibility = android.view.View.INVISIBLE
+                                subtitle.isClickable = false
+                                speaker.visibility = android.view.View.GONE
+                                showMessageBackground(false)
+                                handler.removeCallbacks(automaticAdvance)
+                                saveButton.isEnabled = false
+                                status.text = "动画等待 · PC $currentPc · 点击画面继续" +
+                                    if (animationWaitLegacy) "（旧版存档路径，此处不可存档）" else ""
+                                messageMenu.invalidate()
+                            }
+                            "Z-" -> {
+                                val id = event.substringAfter('\t').toLong()
+                                if (animationWait && waitId == id) {
+                                    animationWait = false
+                                    animationWaitLegacy = false
+                                    waitId = null
+                                    invalidateJournalBoundary()
+                                    saveButton.isEnabled = false
+                                    messageMenu.invalidate()
+                                    status.text = "正在继续演出…"
+                                }
+                            }
+                            "RESOURCE" -> storyResources = event.substringAfter('\t')
+                            "GAL" -> recordGalleryFlags(event.substringAfter('\t').split(',').filter { it.isNotEmpty() })
+                            "Y" -> {
+                                status.text = "正在校验游戏资源… ${event.substringAfter('\t')}%"
+                            }
+                            "RP" -> if (restorePc != null) {
+                                status.text = "正在恢复存档… 已重建 ${event.substringAfter('\t')} 页剧情"
+                            }
+                            "S" -> {
+                                checkpointMarkerIdentity = ""
+                                val fields = event.split('\t', limit = 4)
+                                sessionRequiresJournal = fields[2].toBooleanStrict()
+                                checkpointJournal = fields[3]
                                 checkpointImage = if (checkpointRequiresJournal && checkpointJournal.isNotEmpty())
                                     (background.drawable as BitmapDrawable).bitmap.copy(Bitmap.Config.ARGB_8888, false) else null
                                 callbackCheckpointBlocked = checkpointRequiresJournal && checkpointJournal.isEmpty()
+                                saveButton.isEnabled = waitId != null && !dataActionsDisabled && !parallelCheckpointBlocked && !callbackCheckpointBlocked
+                                messageMenu.invalidate()
                             }
-                            if (!restoringJournal && restoreMarker == marker && restorePc == pc && restoreScript == script) {
+                            "PS" -> {
+                                val fields = event.split('\t')
+                                val id = fields[1].toLong()
+                                val available = fields[2].toBooleanStrict()
+                                val epoch = if (available) fields[3].toLong() else null
+                                if (acceptPhasePublication(waitId, phaseCheckpointEpoch,
+                                        consumedPhaseWaitId, consumedPhaseEpoch, id, epoch)) {
+                                    check(checkpointRequiresJournal && checkpointJournal.isNotEmpty() && checkpointImage != null) { "并行存档缺少完整发布状态" }
+                                    parallelCheckpointPublished = true
+                                    parallelPhaseAvailable = available
+                                    phaseCheckpointEpoch = epoch
+                                    saveButton.isEnabled = !dataActionsDisabled && !callbackCheckpointBlocked
+                                    messageMenu.invalidate()
+                                } else {
+                                    android.util.Log.d("AdvHDInput", "Expired phase publication ignored id=$id epoch=$epoch after consumed wait")
+                                }
+                            }
+                            "PE" -> {
+                                val id = event.substringAfter('\t').toLong()
+                                if (!animationWait && waitId == id) {
+                                    invalidateJournalBoundary()
+                                    callbackCheckpointBlocked = true
+                                    saveButton.isEnabled = false
+                                    messageMenu.invalidate()
+                                }
+                            }
+                            "PF" -> {
+                                val fields = event.split('\t', limit = 5)
+                                val id = fields[1].toLong()
+                                val slot = fields[2].toInt()
+                                val epoch = fields[3].toLong()
+                                check(waitId == id) { "演出存档与当前等待不匹配" }
+                                applyNativeFrame()
+                                checkpointMarkerIdentity = ""
+                                checkpointJournal = fields[4]
+                                sessionRequiresJournal = true
+                                checkpointImage = (background.drawable as BitmapDrawable).bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                                callbackCheckpointBlocked = false
+                                parallelCheckpointPublished = true
+                                parallelPhaseAvailable = true
+                                phaseCheckpointEpoch = epoch
+                                if (slot >= 0) {
+                                    val request = checkNotNull(pendingPhaseSave) { "演出存档缺少对应请求" }
+                                    check(request.id == id && request.epoch == epoch && request.slot == slot && request.pc == currentPc && request.script == currentScript) { "演出存档请求身份不匹配" }
+                                    pendingPhaseSave = null
+                                    writeCheckpoint(slot, request.pc, request.script, request.preview, automatic = false)
+                                    refreshSettingsData?.invoke()
+                                }
+                                saveButton.isEnabled = !dataActionsDisabled && waitId != null
+                                messageMenu.invalidate()
+                                postPhaseAdvance(id, epoch)
+                            }
+                            "PX" -> {
+                                val fields = event.split('\t')
+                                val slot = fields[1].toInt()
+                                val epoch = fields[2].toLong()
+                                val request = pendingPhaseSave
+                                if (request?.slot == slot && request.epoch == epoch) {
+                                    pendingPhaseSave = null
+                                    status.text = "当前演出状态无法保存，请稍后重试"
+                                    saveButton.isEnabled = waitId != null && !dataActionsDisabled && !parallelCheckpointBlocked && !callbackCheckpointBlocked
+                                    postPhaseAdvance(request.id, request.epoch)
+                                }
+                            }
+                            "O" -> {
                                 finishRestore()
+                                scheduleAutomaticAdvance()
                             }
-                            if (autosave) {
-                                writeCheckpoint(201, pc, script, "自动存档 · $script PC$pc", automatic = true, marker = marker)
+                            "Q" -> {
+                                try {
+                                    val player = MoviePlayback(handler)
+                                    player.foreground = foreground
+                                    player.prepare(File(gameRoot, event.substringAfter('\t')))
+                                    player.volume = movieVolume()
+                                    movie = player
+                                    nativeMovieResult(null, null)
+                                } catch (error: Exception) {
+                                    nativeMovieResult(null, error.message ?: "影片准备失败")
+                                } catch (error: UnsatisfiedLinkError) {
+                                    nativeMovieResult(null, "当前 APK 缺少影片解码器")
+                                }
                             }
-                            android.util.Log.d("AdvHDSave", "Automatic marker script=$script pc=$pc save=${fields[3]}")
-                        }
-                        "K" -> showStoryChoices(event)
-                        "C" -> capturedFrame = nativeBitmap(nativeTakeFrame())
-                        "VCANCEL" -> {
-                            clearCrossfade()
-                            capturedFrame = null
-                        }
-                        "M" -> {
-                            val fields = event.split('\t')
-                            val pc = fields[1]
-                            val started = android.os.SystemClock.elapsedRealtimeNanos()
-                            // Motion hashes are diagnostic only; avoid a full-frame scan
-                            // on every UI update. Published picture/text boundaries retain hashes.
-                            applyNativeFrame()
-                            android.util.Log.d("AdvHDFrame", "motion pc=$pc")
-                            if (fields.size >= 3) {
-                                val applyUs = (android.os.SystemClock.elapsedRealtimeNanos() - started) / 1000
-                                val logicalTime = if (fields.size == 4) " logical_ms=${fields[3]}" else ""
-                                android.util.Log.d("AdvHDPerf", "pc=$pc render_us=${fields[2]} apply_us=$applyUs$logicalTime")
-                            }
-                            val label = "演出 · PC $pc"
-                            if (waitId == null && status.text != label) status.text = label
-                        }
-                        "V" -> {
-                            val fields = event.split('\t')
-                            clearCrossfade()
-                            val pixels = applyNativeFrame().contentHashCode()
-                            android.util.Log.d("AdvHDFrame", "picture pc=${fields[1]} pixels=$pixels")
-                            val duration = fields[2].toLong()
-                            if (duration != 0L) startCrossfade(nativeEffectDuration(duration), nativeEffectDuration(fields[3].toLong()))
-                            if (!parallelTextDisplayed || waitId == null) {
-                                finishTextReveal()
-                                subtitle.text = ""
+                            "U" -> {
+                                val fields = event.split('\t')
+                                val presentMovie = !fields[3].toBooleanStrict()
+                                clearCrossfade()
                                 subtitle.visibility = android.view.View.INVISIBLE
-                                showMessageBackground(false)
                                 speaker.visibility = android.view.View.GONE
+                                showMessageBackground(false)
+                                saveButton.isEnabled = false
+                                loadButton.isEnabled = false
+                                if (presentMovie) status.text = "影片播放 · PC ${fields[1]}"
+                                checkNotNull(movie).start(presentMovie,
+                                    { bitmap -> background.setImageBitmap(bitmap) },
+                                    { pixels, error ->
+                                        movie = null
+                                        loadButton.isEnabled = !dataActionsDisabled
+                                        nativeMovieResult(pixels, error)
+                                    }
+                                )
                             }
-                            status.text = "演出 · PC ${fields[1]}"
-                        }
-                        "T" -> {
-                            consumedPhaseWaitId = null
-                            consumedPhaseEpoch = null
-                            animationWait = false
-                            animationWaitLegacy = false
-                            invalidateJournalBoundary()
-                            val fields = event.split('\t', limit = 8)
-                            val pc = fields[2].toInt()
-                            dialogueHistory.add(if (currentSpeaker.isEmpty()) fields[7] else "$currentSpeaker\n${fields[7]}")
-                            val script = fields[4]
-                            val target = restorePc
-                            if (!restoringJournal && target != null && (restoreMarker != 0 || pc != target || script != restoreScript)) {
-                                check(fields[3].toBooleanStrict()) { "存档位置与当前脚本不匹配" }
-                                nativeAdvance(fields[1].toLong())
-                                handler.post(this)
+                            "RG" -> {
+                                check(restorePc == null) { "读档未到达存档位置即返回场景回想" }
+                                val returnedTitle = nativeBitmap(nativeTakeFrame())
+                                clearOpening()
+                                titleBackground = returnedTitle
+                                showTitleWithMusic(false)
+                                showGallery(true)
+                                status.text = "AdvHD · 场景回想"
                                 return
                             }
-                            if (speaker.text.toString() != currentSpeaker) speaker.text = currentSpeaker
-                            currentPc = pc
-                            currentScript = script
-                            noteDisplayedPage(pc)
-                            applyDialogueSettings()
-                            clearCrossfade()
-                            val pixelHash = applyNativeFrame().contentHashCode()
-                            android.util.Log.d("AdvHDFrame", "pc=$pc pixels=$pixelHash script=$script")
-                            showDialogueText(styleDialogueText(fields[7], fields[6]), target != null)
-                            subtitle.visibility = if (dialogueHidden) android.view.View.INVISIBLE else android.view.View.VISIBLE
-                            showMessageBackground(!dialogueHidden)
-                            speaker.visibility = if (dialogueHidden || speaker.text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
-                            waitId = if (fields[3].toBooleanStrict()) fields[1].toLong() else null
-                            status.text = "真实脚本 · PC ${fields[2]} · " +
-                                (if (script != "CO_01") "$script · " else "") +
-                                if (waitId != null) "点击字幕继续" else "当前片段已结束"
-                            subtitle.isClickable = waitId != null
-                            parallelTextDisplayed = fields[5].toBooleanStrict()
-                            saveButton.isEnabled = !dataActionsDisabled && !parallelCheckpointBlocked && !callbackCheckpointBlocked
-                            messageMenu.invalidate()
-                            if (!restoringJournal && target != null) finishRestore()
-                            scheduleAutomaticAdvance()
-                        }
-                        "G" -> {
-                            val fields = event.split('\t')
-                            gesturesDisabled = fields[1].toBooleanStrict()
-                            dataActionsDisabled = fields[2].toBooleanStrict()
-                            saveButton.isEnabled = !dataActionsDisabled && waitId != null && !parallelCheckpointBlocked && !callbackCheckpointBlocked
-                            loadButton.isEnabled = !dataActionsDisabled
-                            messageMenu.invalidate()
-                        }
-                        "L" -> {
-                            callbackRequiresJournal = !event.substringAfter('\t').toBooleanStrict()
-                            callbackCheckpointBlocked = checkpointRequiresJournal && checkpointJournal.isEmpty()
-                            saveButton.isEnabled = !dataActionsDisabled && waitId != null && !parallelCheckpointBlocked && !callbackCheckpointBlocked
-                            messageMenu.invalidate()
-                        }
-                        "W" -> {
-                            consumedPhaseWaitId = null
-                            consumedPhaseEpoch = null
-                            animationWait = false
-                            animationWaitLegacy = false
-                            invalidateJournalBoundary()
-                            applyNativeFrame()
-                            val fields = event.split('\t')
-                            finishTextReveal()
-                            if (fields[2].toBooleanStrict()) subtitle.text = ""
-                            waitId = fields[1].toLong()
-                            subtitle.visibility = if (dialogueHidden) android.view.View.INVISIBLE else android.view.View.VISIBLE
-                            subtitle.isClickable = true
-                            saveButton.isEnabled = !dataActionsDisabled && !parallelCheckpointBlocked && !callbackCheckpointBlocked
-                            status.text = "真实脚本 · PC $currentPc · 点击字幕继续"
-                            messageMenu.invalidate()
-                            scheduleAutomaticAdvance()
-                        }
-                        "Z" -> {
-                            consumedPhaseWaitId = null
-                            consumedPhaseEpoch = null
-                            val fields = event.split('\t')
-                            animationWait = true
-                            animationWaitLegacy = !fields[4].toBooleanStrict()
-                            invalidateJournalBoundary()
-                            finishTextReveal()
-                            clearCrossfade()
-                            applyNativeFrame()
-                            waitId = fields[1].toLong()
-                            currentPc = fields[2].toInt()
-                            currentScript = fields[3]
-                            parallelTextDisplayed = false
-                            subtitle.text = ""
-                            subtitle.visibility = android.view.View.INVISIBLE
-                            subtitle.isClickable = false
-                            speaker.visibility = android.view.View.GONE
-                            showMessageBackground(false)
-                            handler.removeCallbacks(automaticAdvance)
-                            saveButton.isEnabled = false
-                            status.text = "动画等待 · PC $currentPc · 点击画面继续" +
-                                if (animationWaitLegacy) "（旧版存档路径，此处不可存档）" else ""
-                            messageMenu.invalidate()
-                        }
-                        "Z-" -> {
-                            val id = event.substringAfter('\t').toLong()
-                            if (animationWait && waitId == id) {
-                                animationWait = false
-                                animationWaitLegacy = false
-                                waitId = null
-                                invalidateJournalBoundary()
-                                saveButton.isEnabled = false
-                                messageMenu.invalidate()
-                                status.text = "正在继续演出…"
+                            "R" -> {
+                                check(restorePc == null) { "读档未到达存档位置即返回标题" }
+                                val returnedTitle = nativeBitmap(nativeTakeFrame())
+                                val annaCompleted = event.substringAfter('\t').toBooleanStrict()
+                                if (annaCompleted) saves.edit().putBoolean(annaCompletionKey(), true).apply()
+                                clearOpening()
+                                titleBackground = returnedTitle
+                                showTitle()
+                                status.text = "AdvHD · 标题"
+                                return
                             }
-                        }
-                        "RESOURCE" -> storyResources = event.substringAfter('\t')
-                        "GAL" -> recordGalleryFlags(event.substringAfter('\t').split(',').filter { it.isNotEmpty() })
-                        "Y" -> {
-                            status.text = "正在校验游戏资源… ${event.substringAfter('\t')}%"
-                        }
-                        "RP" -> if (restorePc != null) {
-                            status.text = "正在恢复存档… 已重建 ${event.substringAfter('\t')} 页剧情"
-                        }
-                        "S" -> {
-                            checkpointMarkerIdentity = ""
-                            val fields = event.split('\t', limit = 4)
-                            sessionRequiresJournal = fields[2].toBooleanStrict()
-                            checkpointJournal = fields[3]
-                            checkpointImage = if (checkpointRequiresJournal && checkpointJournal.isNotEmpty())
-                                (background.drawable as BitmapDrawable).bitmap.copy(Bitmap.Config.ARGB_8888, false) else null
-                            callbackCheckpointBlocked = checkpointRequiresJournal && checkpointJournal.isEmpty()
-                            saveButton.isEnabled = waitId != null && !dataActionsDisabled && !parallelCheckpointBlocked && !callbackCheckpointBlocked
-                            messageMenu.invalidate()
-                        }
-                        "PS" -> {
-                            val fields = event.split('\t')
-                            val id = fields[1].toLong()
-                            val available = fields[2].toBooleanStrict()
-                            val epoch = if (available) fields[3].toLong() else null
-                            if (acceptPhasePublication(waitId, phaseCheckpointEpoch,
-                                    consumedPhaseWaitId, consumedPhaseEpoch, id, epoch)) {
-                                check(checkpointRequiresJournal && checkpointJournal.isNotEmpty() && checkpointImage != null) { "并行存档缺少完整发布状态" }
-                                parallelCheckpointPublished = true
-                                parallelPhaseAvailable = available
-                                phaseCheckpointEpoch = epoch
-                                saveButton.isEnabled = !dataActionsDisabled && !callbackCheckpointBlocked
-                                messageMenu.invalidate()
-                            } else {
-                                android.util.Log.d("AdvHDInput", "Expired phase publication ignored id=$id epoch=$epoch after consumed wait")
-                            }
-                        }
-                        "PE" -> {
-                            val id = event.substringAfter('\t').toLong()
-                            if (!animationWait && waitId == id) {
-                                invalidateJournalBoundary()
-                                callbackCheckpointBlocked = true
-                                saveButton.isEnabled = false
-                                messageMenu.invalidate()
-                            }
-                        }
-                        "PF" -> {
-                            val fields = event.split('\t', limit = 5)
-                            val id = fields[1].toLong()
-                            val slot = fields[2].toInt()
-                            val epoch = fields[3].toLong()
-                            check(waitId == id) { "演出存档与当前等待不匹配" }
-                            applyNativeFrame()
-                            checkpointMarkerIdentity = ""
-                            checkpointJournal = fields[4]
-                            sessionRequiresJournal = true
-                            checkpointImage = (background.drawable as BitmapDrawable).bitmap.copy(Bitmap.Config.ARGB_8888, false)
-                            callbackCheckpointBlocked = false
-                            parallelCheckpointPublished = true
-                            parallelPhaseAvailable = true
-                            phaseCheckpointEpoch = epoch
-                            if (slot >= 0) {
-                                val request = checkNotNull(pendingPhaseSave) { "演出存档缺少对应请求" }
-                                check(request.id == id && request.epoch == epoch && request.slot == slot && request.pc == currentPc && request.script == currentScript) { "演出存档请求身份不匹配" }
-                                pendingPhaseSave = null
-                                writeCheckpoint(slot, request.pc, request.script, request.preview, automatic = false)
-                                refreshSettingsData?.invoke()
-                            }
-                            saveButton.isEnabled = !dataActionsDisabled && waitId != null
-                            messageMenu.invalidate()
-                            postPhaseAdvance(id, epoch)
-                        }
-                        "PX" -> {
-                            val fields = event.split('\t')
-                            val slot = fields[1].toInt()
-                            val epoch = fields[2].toLong()
-                            val request = pendingPhaseSave
-                            if (request?.slot == slot && request.epoch == epoch) {
-                                pendingPhaseSave = null
-                                status.text = "当前演出状态无法保存，请稍后重试"
-                                saveButton.isEnabled = waitId != null && !dataActionsDisabled && !parallelCheckpointBlocked && !callbackCheckpointBlocked
-                                postPhaseAdvance(request.id, request.epoch)
-                            }
-                        }
-                        "O" -> {
-                            finishRestore()
-                            scheduleAutomaticAdvance()
-                        }
-                        "Q" -> {
-                            try {
-                                val player = MoviePlayback(handler)
-                                player.foreground = foreground
-                                player.prepare(File(gameRoot, event.substringAfter('\t')))
-                                player.volume = movieVolume()
-                                movie = player
-                                nativeMovieResult(null, null)
-                            } catch (error: Exception) {
-                                nativeMovieResult(null, error.message ?: "影片准备失败")
-                            } catch (error: UnsatisfiedLinkError) {
-                                nativeMovieResult(null, "当前 APK 缺少影片解码器")
-                            }
-                        }
-                        "U" -> {
-                            val fields = event.split('\t')
-                            val presentMovie = !fields[3].toBooleanStrict()
-                            clearCrossfade()
-                            subtitle.visibility = android.view.View.INVISIBLE
-                            speaker.visibility = android.view.View.GONE
-                            showMessageBackground(false)
-                            saveButton.isEnabled = false
-                            loadButton.isEnabled = false
-                            if (presentMovie) status.text = "影片播放 · PC ${fields[1]}"
-                            checkNotNull(movie).start(presentMovie,
-                                { bitmap -> background.setImageBitmap(bitmap) },
-                                { pixels, error ->
-                                    movie = null
-                                    loadButton.isEnabled = !dataActionsDisabled
-                                    nativeMovieResult(pixels, error)
+                            "D", "E" -> {
+                                finishRestoreProfile("native_terminated")
+                                val failedRestore = restorePc != null
+                                if (event.startsWith("E") || failedRestore) releaseAudio()
+                                if (failedRestore) {
+                                    saveButton.isEnabled = false
+                                    stopOwnedSession()
                                 }
-                            )
-                        }
-                        "RG" -> {
-                            check(restorePc == null) { "读档未到达存档位置即返回场景回想" }
-                            val returnedTitle = nativeBitmap(nativeTakeFrame())
-                            clearOpening()
-                            titleBackground = returnedTitle
-                            showTitleWithMusic(false)
-                            showGallery(true)
-                            status.text = "AdvHD · 场景回想"
-                            return
-                        }
-                        "R" -> {
-                            check(restorePc == null) { "读档未到达存档位置即返回标题" }
-                            val returnedTitle = nativeBitmap(nativeTakeFrame())
-                            val annaCompleted = event.substringAfter('\t').toBooleanStrict()
-                            if (annaCompleted) saves.edit().putBoolean(annaCompletionKey(), true).apply()
-                            clearOpening()
-                            titleBackground = returnedTitle
-                            showTitle()
-                            status.text = "AdvHD · 标题"
-                            return
-                        }
-                        "D", "E" -> {
-                            val failedRestore = restorePc != null
-                            if (event.startsWith("E") || failedRestore) releaseAudio()
-                            if (failedRestore) {
-                                saveButton.isEnabled = false
-                                stopOwnedSession()
+                                val message = event.substringAfter('\t')
+                                status.text = if (failedRestore && event.startsWith("D")) "读档未到达存档位置：$message" else message
+                                running = false
+                                waitId = null
+                                subtitle.isClickable = false
                             }
-                            val message = event.substringAfter('\t')
-                            status.text = if (failedRestore && event.startsWith("D")) "读档未到达存档位置：$message" else message
-                            running = false
-                            waitId = null
-                            subtitle.isClickable = false
+                            else -> error("Unknown native event")
                         }
-                        else -> error("Unknown native event")
                     }
-                }
+                } while (batch != null && android.os.SystemClock.elapsedRealtimeNanos() < batchDeadline)
             } catch (e: Exception) {
+                resetBatch()
+                finishRestoreProfile("poll_failed")
                 status.text = "运行失败：${e.message}"
                 saveButton.isEnabled = false
                 running = false

@@ -11,6 +11,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Mutex, OnceLock,
     },
+    time::Instant,
 };
 
 static NEXT_WRITE: AtomicU64 = AtomicU64::new(1);
@@ -148,10 +149,41 @@ pub(crate) struct Snapshot {
     pub anchor_script: String,
     pub anchor_pc: usize,
     pub anchor_next_pc: usize,
+    #[serde(deserialize_with = "deserialize_core_bytes")]
     pub core: Vec<u8>,
     pub host: HostAnchor,
     pub journal: crate::replay_journal::JournalPrefix,
     pub events: Vec<String>,
+}
+fn deserialize_core_bytes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<u8>, D::Error> {
+    struct CoreBytes;
+    impl<'de> serde::de::Visitor<'de> for CoreBytes {
+        type Value = Vec<u8>;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("core snapshot bytes")
+        }
+        fn visit_byte_buf<E: serde::de::Error>(self, bytes: Vec<u8>) -> Result<Self::Value, E> {
+            Ok(bytes)
+        }
+        fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+            Ok(bytes.to_vec())
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut sequence: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut bytes = Vec::new();
+            while let Some(byte) = sequence.next_element()? {
+                bytes.push(byte);
+            }
+            Ok(bytes)
+        }
+    }
+    // The v3 fixed-integer Vec<u8> encoding already has this byte-buffer
+    // layout. Retain its serializer and let bincode copy the core in bulk.
+    deserializer.deserialize_byte_buf(CoreBytes)
 }
 pub(crate) fn capture_location_matches(
     restoring: bool,
@@ -180,7 +212,16 @@ fn cache_path(root: &Path, target: &Target) -> Result<PathBuf, String> {
         Sha256::digest(encoded)
     )))
 }
+#[cfg(test)]
 pub(crate) fn load(root: &Path, target: &Target) -> Result<Option<Snapshot>, String> {
+    load_profiled(root, target, |_, _, _| {})
+}
+pub(crate) fn load_profiled(
+    root: &Path,
+    target: &Target,
+    mut profile: impl FnMut(&str, u128, u64),
+) -> Result<Option<Snapshot>, String> {
+    let read_started = Instant::now();
     let path = cache_path(root, target)?;
     let mut file = match File::open(&path) {
         Ok(file) => file,
@@ -204,12 +245,22 @@ pub(crate) fn load(root: &Path, target: &Target) -> Result<Option<Snapshot>, Str
     file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    if Sha256::digest(&bytes).as_slice() != &header[16..] {
+    profile("snapshot_read", read_started.elapsed().as_micros(), size);
+    let hash_started = Instant::now();
+    let digest = Sha256::digest(&bytes);
+    profile("snapshot_hash", hash_started.elapsed().as_micros(), length);
+    if digest.as_slice() != &header[16..] {
         return Err("snapshot checksum mismatch".into());
     }
+    let decode_started = Instant::now();
     let snapshot: Snapshot = codec()
         .deserialize(&bytes)
         .map_err(|e| format!("snapshot decode: {e}"))?;
+    profile(
+        "snapshot_decode",
+        decode_started.elapsed().as_micros(),
+        length,
+    );
     if snapshot.format != FORMAT || snapshot.target != *target {
         return Err("snapshot identity mismatch".into());
     }
@@ -248,6 +299,81 @@ pub(crate) fn store(root: &Path, snapshot: &Snapshot) -> Result<String, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[derive(Serialize, Deserialize)]
+    struct LegacySnapshot {
+        format: u32,
+        target: Target,
+        anchor_script: String,
+        anchor_pc: usize,
+        anchor_next_pc: usize,
+        core: Vec<u8>,
+        host: HostAnchor,
+        journal: crate::replay_journal::JournalPrefix,
+        events: Vec<String>,
+    }
+
+    #[test]
+    fn core_bytes_keep_the_complete_v3_legacy_layout() {
+        let mut snapshot = example();
+        snapshot.core = (0..28 * 1024 * 1024)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let bytes = codec().serialize(&snapshot).unwrap();
+        let legacy: LegacySnapshot = codec().deserialize(&bytes).unwrap();
+        assert_eq!(legacy.core, snapshot.core);
+        assert_eq!(codec().serialize(&legacy).unwrap(), bytes);
+        let restored: Snapshot = codec()
+            .deserialize(&codec().serialize(&legacy).unwrap())
+            .unwrap();
+        assert_eq!(restored.core, snapshot.core);
+        assert_eq!(restored.target, snapshot.target);
+        assert_eq!(restored.events, snapshot.events);
+        assert_eq!(codec().serialize(&restored).unwrap(), bytes);
+    }
+
+    #[test]
+    fn core_bytes_reject_truncation_bad_lengths_and_preserve_512_mib_limit() {
+        let snapshot = example();
+        let bytes = codec().serialize(&snapshot).unwrap();
+        let core_offset = codec()
+            .serialized_size(&(
+                snapshot.format,
+                &snapshot.target,
+                &snapshot.anchor_script,
+                snapshot.anchor_pc,
+                snapshot.anchor_next_pc,
+            ))
+            .unwrap() as usize;
+        for length in 0..bytes.len() {
+            assert!(codec().deserialize::<Snapshot>(&bytes[..length]).is_err());
+        }
+        for length in [0, 2, 4, u64::MAX] {
+            let mut malformed = bytes.clone();
+            malformed[core_offset..core_offset + 8].copy_from_slice(&length.to_le_bytes());
+            assert!(codec().deserialize::<Snapshot>(&malformed).is_err());
+        }
+        for length in [MAX_BYTES, MAX_BYTES + 1] {
+            let mut malformed = bytes.clone();
+            malformed[core_offset..core_offset + 8].copy_from_slice(&length.to_le_bytes());
+            assert!(codec().deserialize::<Snapshot>(&malformed).is_err());
+            let error = codec()
+                .deserialize_from::<_, Snapshot>(malformed.as_slice())
+                .err()
+                .unwrap();
+            assert!(matches!(*error, bincode::ErrorKind::SizeLimit));
+        }
+        assert!(codec()
+            .with_limit(bytes.len() as u64)
+            .deserialize_from::<_, Snapshot>(bytes.as_slice())
+            .is_ok());
+        let error = codec()
+            .with_limit(bytes.len() as u64 - 1)
+            .deserialize_from::<_, Snapshot>(bytes.as_slice())
+            .err()
+            .unwrap();
+        assert!(matches!(*error, bincode::ErrorKind::SizeLimit));
+    }
+
     fn example() -> Snapshot {
         Snapshot {
             format: FORMAT,
@@ -359,7 +485,22 @@ mod tests {
         let snapshot = example();
         store(&root, &snapshot).unwrap();
         let path = cache_path(&root, &snapshot.target).unwrap();
-        let restored = load(&root, &snapshot.target).unwrap().unwrap();
+        let mut stages = Vec::new();
+        let restored = load_profiled(&root, &snapshot.target, |stage, _, bytes| {
+            stages.push((stage.to_owned(), bytes));
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            stages
+                .iter()
+                .map(|(stage, _)| stage.as_str())
+                .collect::<Vec<_>>(),
+            ["snapshot_read", "snapshot_hash", "snapshot_decode"]
+        );
+        assert_eq!(stages[0].1, fs::metadata(&path).unwrap().len());
+        assert_eq!(stages[1].1, stages[0].1 - 48);
+        assert_eq!(stages[2].1, stages[1].1);
         assert_eq!(restored.target, snapshot.target);
         assert_eq!(restored.core, snapshot.core);
         assert_eq!(restored.events, snapshot.events);
@@ -377,6 +518,19 @@ mod tests {
             .err()
             .unwrap()
             .contains("length"));
+        // Bincode 1.3's slice decoder does not apply its configured size
+        // limit. The file boundary therefore rejects oversized payloads
+        // before reading or allocating them, independently of the visitor.
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_BYTES + 49)
+            .unwrap();
+        assert!(load(&root, &snapshot.target)
+            .err()
+            .unwrap()
+            .contains("outside supported bounds"));
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
     }

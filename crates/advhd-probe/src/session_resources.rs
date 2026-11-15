@@ -270,17 +270,18 @@ impl SessionResources {
         let bytes = self.payload(path, name)?;
         self.decode_png(key, &bytes)
     }
-    pub fn png_bytes(
+    pub fn png_lazy(
         &mut self,
         path: &Path,
         name: &str,
-        bytes: &[u8],
+        payload: impl FnOnce() -> Result<Vec<u8>, String>,
     ) -> Result<Rc<advhd_image::DecodedImage>, String> {
         let key = ImageKey::Png(ResourceKey::new(path, name));
         if let Some(image) = self.image(&key) {
             return Ok(image);
         }
-        self.decode_png(key, bytes)
+        let bytes = payload()?;
+        self.decode_png(key, &bytes)
     }
     fn image(&mut self, key: &ImageKey) -> Option<Rc<advhd_image::DecodedImage>> {
         let image = self.images.get(key)?;
@@ -368,6 +369,36 @@ mod tests {
         255, 255, 127, 6, 6, 0, 17, 247, 3, 253, 191, 193, 40, 184, 0, 0, 0, 0, 73, 69, 78, 68,
         174, 66, 96, 130,
     ];
+    #[test]
+    fn lazy_png_reads_only_on_cache_miss_and_propagates_payload_errors() {
+        let mut resources = SessionResources::new(true, false);
+        let path = Path::new("default.arc");
+        let first = resources
+            .png_lazy(path, "same.png", || Ok(PNG.to_vec()))
+            .unwrap();
+        let second = resources
+            .png_lazy(path, "SAME.PNG", || {
+                panic!("cached image must not reread payload")
+            })
+            .unwrap();
+        assert!(Rc::ptr_eq(&first, &second));
+        assert_eq!(resources.stats().png_decodes, 1);
+        assert_eq!(resources.stats().image_hits, 1);
+        let error = resources
+            .png_lazy(path, "missing.png", || Err("read failed".into()))
+            .unwrap_err();
+        assert_eq!(error, "read failed");
+        let mut uncached = SessionResources::new(false, false);
+        uncached
+            .png_lazy(path, "same.png", || Ok(PNG.to_vec()))
+            .unwrap();
+        assert_eq!(
+            uncached
+                .png_lazy(path, "same.png", || Err("not cached".into()))
+                .unwrap_err(),
+            "not cached"
+        );
+    }
     fn archive(items: &[(&str, &[u8])]) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "advhd-session-assets-{}-{}.arc",

@@ -227,6 +227,7 @@ fn start(
     entry: advhd_probe::StoryEntry,
     expected_resources: String,
     record_id: String,
+    restore_started: Instant,
 ) -> Result<u64, String> {
     if restore_to < 0 || restore_marker < 0 {
         return Err("Negative checkpoint PC or marker ordinal".into());
@@ -241,6 +242,7 @@ fn start(
         journal: journal.clone(),
         record_id,
     };
+    let journal_started = Instant::now();
     let replay_choices = parse_replay_choices(&choices)?;
     let journal = Journal::new_session(&journal, restore_to > 0)?;
     journal.validate_restore_target(&restore_script, restore_to as usize, restore_marker as u32)?;
@@ -251,6 +253,11 @@ fn start(
     } else {
         None
     };
+    restore_profile(
+        restore_started,
+        "journal_validate",
+        &format!("duration_us={}", journal_started.elapsed().as_micros()),
+    );
     entry.validate()?;
     let entry_token = entry.encode();
     let gallery_entry = entry != advhd_probe::StoryEntry::Opening;
@@ -283,7 +290,18 @@ fn start(
     let worker_parallel_skip = Arc::clone(&parallel_skip);
     let canceled = Arc::new(AtomicBool::new(false));
     let worker_canceled = Arc::clone(&canceled);
+    let spawn_started = Instant::now();
+    restore_profile(restore_started, "worker_spawn", &format!("session={id}"));
     std::thread::spawn(move || {
+        restore_profile(
+            restore_started,
+            "worker_started",
+            &format!(
+                "session={id} dispatch_us={}",
+                spawn_started.elapsed().as_micros()
+            ),
+        );
+        let first_target_text_sent = Cell::new(false);
         // Assertions belong to the shared regression probe. Catch only at this
         // development worker boundary, and expose failures to the UI explicitly.
         // Android restores via script replay and does not retain decoded scenes in history.
@@ -486,10 +504,20 @@ fn start(
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut resumed = None;
             if restore_to > 0 && !original_target.record_id.is_empty() {
+                let fingerprint_started = Instant::now();
                 let fingerprint = snapshot_resource_identity(
                     Path::new(&root),
                     Path::new(&checkpoint_root),
                     &events,
+                );
+                restore_profile(
+                    restore_started,
+                    "resource_fingerprint",
+                    &format!(
+                        "duration_us={} ok={}",
+                        fingerprint_started.elapsed().as_micros(),
+                        fingerprint.is_ok()
+                    ),
                 );
                 match fingerprint.and_then(|fingerprint| {
                     *resource_identity.borrow_mut() = fingerprint.clone();
@@ -503,14 +531,41 @@ fn start(
                         );
                     }
                     target.resources = fingerprint;
-                    snapshot_cache::load(&snapshot_root, &target)
+                    snapshot_cache::load_profiled(
+                        &snapshot_root,
+                        &target,
+                        |stage, duration_us, bytes| {
+                            restore_profile(
+                                restore_started,
+                                stage,
+                                &format!("duration_us={duration_us} bytes={bytes}"),
+                            );
+                        },
+                    )
                 }) {
                     Ok(Some(snapshot)) => {
+                        let candidate_started = Instant::now();
                         let mut candidate =
                             Journal::new_session(&original_target.journal, restore_to > 0)
                                 .expect("validated target journal");
-                        let validated = candidate
-                            .resume_prefix(&snapshot.journal)
+                        restore_profile(
+                            restore_started,
+                            "journal_candidate",
+                            &format!("duration_us={}", candidate_started.elapsed().as_micros()),
+                        );
+                        let prefix_started = Instant::now();
+                        let prefix_result = candidate.resume_prefix(&snapshot.journal);
+                        restore_profile(
+                            restore_started,
+                            "journal_prefix",
+                            &format!(
+                                "duration_us={} ok={}",
+                                prefix_started.elapsed().as_micros(),
+                                prefix_result.is_ok()
+                            ),
+                        );
+                        let validate_started = Instant::now();
+                        let validated = prefix_result
                             .and_then(|_| {
                                 validate_snapshot_choices(
                                     &original_target,
@@ -524,6 +579,16 @@ fn start(
                                     &snapshot.core,
                                 )
                             });
+                        restore_profile(
+                            restore_started,
+                            "snapshot_validate",
+                            &format!(
+                                "duration_us={} core_bytes={} ok={}",
+                                validate_started.elapsed().as_micros(),
+                                snapshot.core.len(),
+                                validated.is_ok()
+                            ),
+                        );
                         match validated {
                             Ok(()) => {
                                 scope = scope_with_journal(scope, &candidate);
@@ -554,6 +619,7 @@ fn start(
                 }
             }
             if let Some(snapshot) = &resumed {
+                let host_started = Instant::now();
                 let host = &snapshot.host;
                 *window_command.borrow_mut() = host.window.clone();
                 *last_text.borrow_mut() = host.last_text.clone();
@@ -579,11 +645,46 @@ fn start(
                         replay_choices.borrow_mut().pop_front();
                     }
                 }
+                restore_profile(
+                    restore_started,
+                    "host_restore",
+                    &format!("duration_us={}", host_started.elapsed().as_micros()),
+                );
+                let count_started = Instant::now();
+                let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+                let mut event_bytes = 0usize;
                 for event in &snapshot.events {
-                    if events.send((event.clone(), None)).is_err() {
-                        return false;
-                    }
+                    *counts.entry(event.split('\t').next().unwrap()).or_default() += 1;
+                    event_bytes += event.len();
                 }
+                let counts = counts
+                    .iter()
+                    .map(|(kind, count)| format!("{kind}:{count}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                restore_profile(
+                    restore_started,
+                    "host_prefix_begin",
+                    &format!(
+                        "count={} bytes={event_bytes} kinds={counts} count_us={} quiet={}",
+                        snapshot.events.len(),
+                        count_started.elapsed().as_micros(),
+                        events.quiet.get()
+                    ),
+                );
+                let prefix_started = Instant::now();
+                if events.send_prefix(&snapshot.events).is_err() {
+                    return false;
+                }
+                restore_profile(
+                    restore_started,
+                    "host_prefix_end",
+                    &format!(
+                        "duration_us={} count={}",
+                        prefix_started.elapsed().as_micros(),
+                        snapshot.events.len()
+                    ),
+                );
                 let hit = format!(
                     "SNAPSHOT_HIT\t{}\t{}\t{}",
                     snapshot.anchor_script, snapshot.anchor_pc, snapshot.anchor_next_pc
@@ -605,6 +706,15 @@ fn start(
                 "probe enter journal_restore={}",
                 journal_restore.get()
             ));
+            restore_profile(
+                restore_started,
+                "probe_enter",
+                &format!(
+                    "snapshot={} journal_restore={}",
+                    resumed.is_some(),
+                    journal_restore.get()
+                ),
+            );
             let completed = advhd_probe::run_scene_probe_with_state(
                 &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
                 scope,
@@ -653,6 +763,16 @@ fn start(
                         wait.id,
                         journal_restore.get()
                     ));
+                    if restore_to > 0
+                        && (target || restored_pc_target)
+                        && !first_target_text_sent.get()
+                    {
+                        restore_profile(
+                            restore_started,
+                            "target_reached",
+                            &format!("script={script} pc={} id={}", wait.next_pc, wait.id),
+                        );
+                    }
                     if (target || restored_pc_target)
                         && events
                             .publish_restore_boundary(window_command.borrow().as_deref())
@@ -742,18 +862,48 @@ fn start(
                         }
                     }
                     *last_text.borrow_mut() = Some(text_event.clone());
-                    if events
-                        .send((
-                            text_event,
-                            if replaying.get() {
-                                None
-                            } else {
-                                phase_frame.or_else(|| events.presentation_frame(render))
-                            },
-                        ))
-                        .is_err()
-                    {
+                    let profile_target = restore_to > 0
+                        && (target || restored_pc_target)
+                        && !first_target_text_sent.get();
+                    let text_send_started = Instant::now();
+                    if profile_target {
+                        restore_profile(
+                            restore_started,
+                            "target_text_begin",
+                            &format!("script={script} pc={} id={}", wait.next_pc, wait.id),
+                        );
+                    }
+                    let presentation_frame = if replaying.get() {
+                        None
+                    } else {
+                        phase_frame.or_else(|| events.presentation_frame(render))
+                    };
+                    let has_frame = presentation_frame.is_some();
+                    if profile_target {
+                        restore_profile(
+                            restore_started,
+                            "target_frame_ready",
+                            &format!(
+                                "render_us={} has_frame={has_frame}",
+                                text_send_started.elapsed().as_micros()
+                            ),
+                        );
+                    }
+                    if events.send((text_event, presentation_frame)).is_err() {
                         return false;
+                    }
+                    if profile_target {
+                        first_target_text_sent.set(true);
+                        restore_profile(
+                            restore_started,
+                            "target_text_sent",
+                            &format!(
+                                "duration_us={} has_frame={has_frame} script={script} pc={} id={}",
+                                text_send_started.elapsed().as_micros(),
+                                wait.next_pc,
+                                wait.id
+                            ),
+                        );
                     }
                     if fingerprinted.get()
                         && ((!journal_restore.get() && !replaying.get()) || target)
@@ -2183,6 +2333,13 @@ extern "C" {
         text: *const std::ffi::c_char,
     ) -> std::ffi::c_int;
 }
+fn restore_profile(started: Instant, stage: &str, details: &str) {
+    native_progress(&format!(
+        "RESTORE_PROFILE stage={stage} elapsed_us={} {details}",
+        started.elapsed().as_micros()
+    ));
+}
+
 pub(crate) fn native_progress(message: &str) {
     let message = std::ffi::CString::new(message).expect("native progress log contains NUL");
     unsafe {
@@ -2732,6 +2889,12 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
     expected_resources: JString,
     record_id: JString,
 ) -> jlong {
+    let restore_started = Instant::now();
+    restore_profile(
+        restore_started,
+        "native_start",
+        &format!("pc={restore_to} marker={restore_marker}"),
+    );
     native_progress("nativeStart entered");
     let result = (|| -> Result<u64, String> {
         let root = String::from(env.get_string(&root).map_err(|e| e.to_string())?);
@@ -2766,6 +2929,7 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
             entry,
             expected_resources,
             record_id,
+            restore_started,
         )
     })();
     match result {

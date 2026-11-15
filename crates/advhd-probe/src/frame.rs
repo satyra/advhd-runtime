@@ -1008,6 +1008,24 @@ impl Frame {
 
     fn draw_layer<const CLIP_BOUNDS: bool, const FAST_TRANSLATION: bool>(
         &mut self,
+        source: ([u32; 2], &[u8]),
+        transform: LayerTransform,
+        paint: LayerPaint,
+        effects: &[advhd_vm::LayerEffect],
+        mask: Mask<'_>,
+        cache: Option<(&std::rc::Rc<Image>, &mut LayerFilterCache)>,
+    ) {
+        self.draw_layer_impl::<CLIP_BOUNDS, FAST_TRANSLATION, true>(
+            source, transform, paint, effects, mask, cache,
+        );
+    }
+
+    fn draw_layer_impl<
+        const CLIP_BOUNDS: bool,
+        const FAST_TRANSLATION: bool,
+        const EXACT_FAST_PATHS: bool,
+    >(
+        &mut self,
         (size, rgba): ([u32; 2], &[u8]),
         transform: LayerTransform,
         paint: LayerPaint,
@@ -1126,6 +1144,16 @@ impl Frame {
         if preparing && !postprocess {
             return;
         }
+        // The generic alpha-zero blend only forces destination alpha to 255.
+        // A canvas already opaque everywhere therefore remains byte-identical;
+        // nonopaque externally supplied frames must still take the normal path.
+        if EXACT_FAST_PATHS
+            && color[3] == 0.0
+            && !postprocess
+            && self.argb.iter().all(|&pixel| pixel as u32 >> 24 == 255)
+        {
+            return;
+        }
         let [mask_target_width, mask_target_height] = if postprocess {
             [self.width, self.height]
         } else {
@@ -1231,13 +1259,20 @@ impl Frame {
                     let y1 = (y0 + 1).min(h as usize - 1);
                     let fx = sx.fract();
                     let fy = sy.fract();
-                    interpolated = std::array::from_fn::<_, 4, _>(|channel| {
-                        let at = |x, y| f32::from(rgba[(y * w as usize + x) * 4 + channel]);
-                        let a = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * fx;
-                        let b = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx;
-                        (a + (b - a) * fy).round() as u8
-                    });
-                    &interpolated[..]
+                    if EXACT_FAST_PATHS && fx == 0.0 && fy == 0.0 {
+                        // u8 values and their differences are exactly representable
+                        // in f32. Both zero-weight interpolations return this texel
+                        // exactly, including CLAMP edges and signed zero fractions.
+                        &rgba[((y0 * w as usize + x0) * 4)..][..4]
+                    } else {
+                        interpolated = std::array::from_fn::<_, 4, _>(|channel| {
+                            let at = |x, y| f32::from(rgba[(y * w as usize + x) * 4 + channel]);
+                            let a = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * fx;
+                            let b = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx;
+                            (a + (b - a) * fy).round() as u8
+                        });
+                        &interpolated[..]
+                    }
                 } else {
                     &rgba[((sy as usize * w as usize + sx as usize) * 4)..][..4]
                 };
@@ -1549,6 +1584,250 @@ mod tests {
                 .map(|v| (0xff000000 | u32::from_str_radix(v, 16).unwrap()) as i32)
                 .collect();
             assert_eq!(frame.argb, expected, "native GPU case {parameters}");
+        }
+    }
+
+    #[test]
+    fn axis_linear_matches_reference_matrix_and_random_pixels() {
+        fn compare(
+            size: [u32; 2],
+            rgba: &[u8],
+            transform: LayerTransform,
+            paint: LayerPaint,
+            effects: &[advhd_vm::LayerEffect],
+            mask: Mask<'_>,
+        ) {
+            let mut optimized = Frame::black(37, 19);
+            for (i, pixel) in optimized.argb.iter_mut().enumerate() {
+                *pixel = (i as u32).wrapping_mul(0x71935743) as i32;
+            }
+            let mut reference = optimized.clone();
+            optimized.draw_layer_impl::<true, false, true>(
+                (size, rgba),
+                transform,
+                paint,
+                effects,
+                mask,
+                None,
+            );
+            reference.draw_layer_impl::<true, false, false>(
+                (size, rgba),
+                transform,
+                paint,
+                effects,
+                mask,
+                None,
+            );
+            assert_eq!(
+                optimized.argb,
+                reference.argb,
+                "size={size:?} position={:?} scale={:?} rotation={} effects={effects:?} mask={}",
+                transform.position,
+                transform.scale,
+                transform.z_degrees,
+                mask.is_some()
+            );
+        }
+        let size = [256, 3];
+        let rgba: Vec<u8> = (0..size[0] * size[1])
+            .flat_map(|i| [(i * 73) as u8, (i * 151) as u8, (i * 43) as u8, i as u8])
+            .collect();
+        let mask: Image = crate::state_codec::decode(
+            &crate::state_codec::encode(&(
+                3u32,
+                2u32,
+                vec![
+                    0u8, 0, 0, 255, 128, 0, 0, 255, 255, 0, 0, 255, 43, 0, 0, 255, 179, 0, 0, 255,
+                    233, 0, 0, 255,
+                ],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let scales = [-2.0, -1.0, -0.3, 0.0, 0.3, 0.5, 1.0, 1.7, 2.0];
+        for position in [
+            [0., 0.],
+            [-128., -1.],
+            [-127.5, 0.5],
+            [-255.75, 2.25],
+            [36.5, 18.5],
+            [-300., -30.],
+        ] {
+            for sx in scales {
+                for sy in scales {
+                    for color in [[1.; 4], [0.37, 1.5, 0.82, 0.63], [1., 1., 1., 0.]] {
+                        for source_rect in [None, Some([0.5, 0.25, 189.75, 2.5])] {
+                            for (effects, mask, additive) in [
+                                (vec![], None, false),
+                                (vec![], None, true),
+                                (vec![], Some((&mask, [0.3, -0.6])), false),
+                                (
+                                    vec![advhd_vm::LayerEffect::Monochrome],
+                                    Some((&mask, [-0.1, 0.2])),
+                                    false,
+                                ),
+                                (
+                                    vec![advhd_vm::LayerEffect::Inverse],
+                                    Some((&mask, [0.0; 2])),
+                                    false,
+                                ),
+                            ] {
+                                compare(
+                                    size,
+                                    &rgba,
+                                    LayerTransform {
+                                        position,
+                                        scale: [sx, sy],
+                                        z_degrees: 0.0,
+                                    },
+                                    LayerPaint {
+                                        linear_sampling: true,
+                                        color,
+                                        source_rect,
+                                        additive,
+                                    },
+                                    &effects,
+                                    mask,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut seed = 0x8173a423u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for case in 0..1024 {
+            let size = [1 + random() % 41, 1 + random() % 23];
+            let rgba: Vec<u8> = (0..size[0] * size[1] * 4)
+                .map(|_| (random() >> 24) as u8)
+                .collect();
+            let position = std::array::from_fn(|_| (random() % 800) as f32 / 16.0 - 25.0);
+            let scale = std::array::from_fn(|_| (random() % 128) as f32 / 32.0 - 2.0);
+            let color = std::array::from_fn(|_| (random() % 384) as f32 / 256.0);
+            compare(
+                size,
+                &rgba,
+                LayerTransform {
+                    position,
+                    scale,
+                    z_degrees: if case % 8 == 0 { 37.0 } else { 0.0 },
+                },
+                LayerPaint {
+                    linear_sampling: case % 7 != 0,
+                    color,
+                    additive: case % 2 == 0,
+                    source_rect: (case % 3 == 0).then_some([
+                        0.25,
+                        0.5,
+                        size[0] as f32 * 0.8,
+                        size[1] as f32 * 0.7,
+                    ]),
+                },
+                &[],
+                None,
+            );
+        }
+    }
+
+    #[test]
+    fn portable_slot_zero_transform_and_transparent_layers_match_reference() {
+        let size = [2560u32, 1440];
+        let rgba: Vec<u8> = (0..size[0] * size[1] * 4)
+            .map(|i| i.wrapping_mul(73).wrapping_add(i / 237) as u8)
+            .collect();
+        let transform = LayerTransform {
+            position: [-300., -41.708954],
+            scale: [1.3; 2],
+            z_degrees: 0.,
+        };
+        for alpha in [1., 0.] {
+            for opaque in [true, false] {
+                let mut optimized = Frame::black(1280, 720);
+                if !opaque {
+                    for (i, pixel) in optimized.argb.iter_mut().enumerate() {
+                        *pixel = (i as u32).wrapping_mul(0x71935743) as i32;
+                    }
+                }
+                let mut reference = optimized.clone();
+                let paint = LayerPaint {
+                    linear_sampling: true,
+                    color: [1., 1., 1., alpha],
+                    additive: false,
+                    source_rect: None,
+                };
+                optimized.draw_layer_impl::<true, false, true>(
+                    (size, &rgba),
+                    transform,
+                    paint,
+                    &[],
+                    None,
+                    None,
+                );
+                reference.draw_layer_impl::<true, false, false>(
+                    (size, &rgba),
+                    transform,
+                    paint,
+                    &[],
+                    None,
+                    None,
+                );
+                assert_eq!(
+                    optimized.argb, reference.argb,
+                    "alpha={alpha} opaque={opaque}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release-only axis LINEAR composition benchmark"]
+    fn benchmark_axis_linear() {
+        use std::{hint::black_box, time::Instant};
+        fn measure<const OPTIMIZED: bool>(
+            size: [u32; 2],
+            rgba: &[u8],
+            transform: LayerTransform,
+        ) -> f64 {
+            let mut frame = Frame::black(1280, 720);
+            let start = Instant::now();
+            for _ in 0..8 {
+                frame.draw_layer_impl::<true, false, OPTIMIZED>(
+                    (size, black_box(rgba)),
+                    transform,
+                    LayerPaint {
+                        linear_sampling: true,
+                        color: [1.; 4],
+                        additive: false,
+                        source_rect: None,
+                    },
+                    &[],
+                    None,
+                    None,
+                );
+                black_box(&frame);
+            }
+            start.elapsed().as_secs_f64() * 1000.0 / 8.0
+        }
+        for (size, scale, position) in [
+            ([2560, 1440], [0.5; 2], [-640., -360.]),
+            ([1280, 720], [1.; 2], [0.25, -0.25]),
+            ([1280, 720], [1.1; 2], [0.; 2]),
+        ] {
+            let rgba: Vec<u8> = (0u32..size[0] * size[1] * 4)
+                .map(|i| i.wrapping_mul(73) as u8)
+                .collect();
+            let transform = LayerTransform {
+                position,
+                scale,
+                z_degrees: 0.0,
+            };
+            let reference = measure::<false>(size, &rgba, transform);
+            let optimized = measure::<true>(size, &rgba, transform);
+            println!("AXIS_LINEAR_BENCH size={size:?} scale={scale:?} position={position:?} reference_ms={reference:.3} optimized_ms={optimized:.3} speedup={:.3}", reference / optimized);
         }
     }
 

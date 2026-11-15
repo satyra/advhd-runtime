@@ -42,6 +42,7 @@ impl<'de> serde::Deserialize<'de> for DecodedImage {
         struct Stored {
             width: u32,
             height: u32,
+            #[serde(deserialize_with = "deserialize_rgba_bytes")]
             rgba: Vec<u8>,
         }
         let image = <Stored as serde::Deserialize>::deserialize(deserializer)?;
@@ -61,6 +62,44 @@ impl<'de> serde::Deserialize<'de> for DecodedImage {
             rgba: image.rgba,
         })
     }
+}
+
+fn deserialize_rgba_bytes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<u8>, D::Error> {
+    struct RgbaBytes;
+
+    impl<'de> serde::de::Visitor<'de> for RgbaBytes {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("RGBA bytes")
+        }
+
+        fn visit_byte_buf<E: serde::de::Error>(self, bytes: Vec<u8>) -> Result<Self::Value, E> {
+            Ok(bytes)
+        }
+
+        fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+            Ok(bytes.to_vec())
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut sequence: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut bytes = Vec::new();
+            while let Some(byte) = sequence.next_element()? {
+                bytes.push(byte);
+            }
+            Ok(bytes)
+        }
+    }
+
+    // Bincode's fixed-integer Vec<u8> layout is the same length plus payload
+    // as a byte buffer. Keep the existing serializer and copy the payload in
+    // one operation instead of deserializing every pixel channel separately.
+    deserializer.deserialize_byte_buf(RgbaBytes)
 }
 
 impl DecodedImage {
@@ -352,5 +391,81 @@ fn expand_to_rgba8(rgba: &mut [u8], color: ColorType) {
         };
         let target = index * RGBA_BYTES_PER_PIXEL;
         rgba[target..target + RGBA_BYTES_PER_PIXEL].copy_from_slice(&pixel);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::{DecodedImage, DEFAULT_LIMIT_BYTES};
+    use bincode::Options;
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct LegacyImage {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    }
+
+    fn codec() -> impl Options {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+    }
+
+    #[test]
+    fn legacy_vec_encoding_decodes_and_stays_identical() {
+        let legacy = LegacyImage {
+            width: 1280,
+            height: 720,
+            rgba: (0..1280 * 720 * 4)
+                .map(|index| (index % 251) as u8)
+                .collect(),
+        };
+        let bytes = codec().serialize(&legacy).unwrap();
+        let image: DecodedImage = codec().deserialize(&bytes).unwrap();
+        assert_eq!(image.width, legacy.width);
+        assert_eq!(image.height, legacy.height);
+        assert_eq!(image.rgba, legacy.rgba);
+        assert_eq!(codec().serialize(&image).unwrap(), bytes);
+        let roundtrip: LegacyImage = codec()
+            .deserialize(&codec().serialize(&image).unwrap())
+            .unwrap();
+        assert_eq!(roundtrip.rgba, legacy.rgba);
+    }
+
+    #[test]
+    fn snapshot_rejects_truncation_and_invalid_dimensions() {
+        let valid = codec()
+            .serialize(&LegacyImage {
+                width: 1,
+                height: 1,
+                rgba: vec![1, 2, 3, 4],
+            })
+            .unwrap();
+        for length in 0..valid.len() {
+            assert!(codec()
+                .deserialize::<DecodedImage>(&valid[..length])
+                .is_err());
+        }
+        for (width, height, rgba) in [
+            (0, 1, vec![]),
+            (1, 0, vec![]),
+            (1, 1, vec![1, 2, 3]),
+            (1, 1, vec![1, 2, 3, 4, 5]),
+            ((DEFAULT_LIMIT_BYTES / 4 + 1) as u32, 1, vec![]),
+            (u32::MAX, u32::MAX, vec![]),
+        ] {
+            let bytes = codec()
+                .serialize(&LegacyImage {
+                    width,
+                    height,
+                    rgba,
+                })
+                .unwrap();
+            assert!(codec().deserialize::<DecodedImage>(&bytes).is_err());
+        }
+        let mut trailing = valid;
+        trailing.push(0);
+        assert!(codec().deserialize::<DecodedImage>(&trailing).is_err());
     }
 }

@@ -1,8 +1,8 @@
 # AdvHD Runtime
 
-[round122 引擎快照与深层读档](docs/ENGINE_SNAPSHOT_VALIDATION_20261115.md) · [round121 启动与呈现适配](docs/ENGINE_ADAPTATION_VALIDATION_20261115.md) · [round118 依夜主线覆盖](docs/IYO_MAINLINE_VALIDATION.md)
+[round123 引擎恢复性能与快照验收](docs/ENGINE_SNAPSHOT_VALIDATION_20261115.md) · [round121 启动与呈现适配](docs/ENGINE_ADAPTATION_VALIDATION_20261115.md) · [round118 依夜主线覆盖](docs/IYO_MAINLINE_VALIDATION.md)
 
-最新进展（round122）：接入完整引擎状态快照，兼容原存档。专用模拟器深层槽6从首次重建278.6秒降为快照冷读3.9秒；原9个存档冷读、继续后再存读、覆盖轮转及损坏重建通过。553项工作区测试、62项Lua核心测试及真实脚本确定性回归通过。格式、原版证据和验收边界见本轮记录。
+最新进展（round123）：测量并优化快照恢复传输、字节解码和归档按需读取。专用模拟器深层档进程冷恢复中位数约1.41秒，常规档约0.52秒；九个原存档冻结帧逐字节一致，新旧档及真实剧情续行回归通过。保留完整校验和原版已证实语义；精确计时口径、原版对照限制及验收记录见上方链接。
 
 历史进展（round118）：依夜真实主线4,566页在专用Android模拟器完整通过，含四处跨进程冷读、ED_02自然结束和通关返回标题。支持范围见对应验收记录。
 

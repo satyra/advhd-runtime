@@ -17,6 +17,7 @@ pub mod gallery_animation;
 pub mod gallery_runtime;
 #[cfg(feature = "lua-menu")]
 pub mod gallery_screen;
+mod indexed_archive;
 #[cfg(feature = "lua-menu")]
 pub mod lua_confirm;
 #[cfg(feature = "lua-menu")]
@@ -1020,6 +1021,7 @@ fn run_scene_probe_impl(
     mut on_audio: impl FnMut(AudioEvent),
     mut update: impl FnMut(SceneUpdate<'_>) -> bool,
 ) -> bool {
+    let restore_started = resume.map(|_| std::time::Instant::now());
     entry.validate().expect("valid story entry");
     let is_opening = matches!(entry, StoryEntry::Opening);
     #[cfg(feature = "lua-menu")]
@@ -1184,9 +1186,13 @@ fn run_scene_probe_impl(
     fn render_scene(
         scene: &SceneState<StandardGraphic<ImagePayload>, ()>,
         noise_effects: &noise::NamedEffects,
-        host: &Host<'_>,
+        host: &Host,
         pc: usize,
     ) -> Frame {
+        let profile = host
+            .profile_first_render
+            .replace(false)
+            .then(std::time::Instant::now);
         // Logical canvas is this sample's verified game configuration, not
         // the device's screen size. Android scales the completed canvas.
         let mut frame = Frame::black(1280, 720);
@@ -1207,6 +1213,7 @@ fn run_scene_probe_impl(
                 continue;
             }
             assert_eq!(&g.vectors[1][..2], &[0.0; 2], "3D rotation unsupported");
+            let layer_started = profile.map(|_| std::time::Instant::now());
             let (size, rgba, origin) = match &g.payload {
                 ImagePayload::Standard(image)
                 | ImagePayload::PnaCharacter {
@@ -1275,6 +1282,9 @@ fn run_scene_probe_impl(
                 source_rect: g.source_rect,
                 additive: g.kind == GraphicKind::Standard && g.option == 6,
             };
+            if layer_started.is_some() {
+                state_codec::profile(layer_started, &format!("image_ready layer={} size={size:?} option={} effects={:?} position={:?} scale={:?} z={} color={:?}", String::from_utf16_lossy(name), g.option, g.effects, transform.position, transform.scale, transform.z_degrees, g.color));
+            }
             if let ImagePayload::Standard(image) = &g.payload {
                 frame.standard_cached(
                     image,
@@ -1286,6 +1296,12 @@ fn run_scene_probe_impl(
                 );
             } else {
                 frame.standard_transformed(size, rgba, transform, paint, &g.effects, mask);
+            }
+            if layer_started.is_some() {
+                state_codec::profile(
+                    layer_started,
+                    &format!("layer_drawn layer={}", String::from_utf16_lossy(name)),
+                );
             }
             for effect in noise_effects.effects().values() {
                 match effect {
@@ -1302,7 +1318,9 @@ fn run_scene_probe_impl(
                 }
             }
         }
+        state_codec::profile(profile, "layers_drawn");
         frame.scene_effects(scene.effects());
+        state_codec::profile(profile, "scene_effects");
         for (rain, attachment) in rain_layers {
             if attachment.is_none() {
                 frame.rain(rain);
@@ -1320,10 +1338,11 @@ fn run_scene_probe_impl(
         }
         frame
     }
-    struct Host<'a> {
+    struct Host {
+        profile_first_render: std::cell::Cell<bool>,
         resources: Rc<std::cell::RefCell<session_resources::SessionResources>>,
         graphics_path: PathBuf,
-        archive: WillV2Archive<'a>,
+        archive: indexed_archive::IndexedArchive,
         archive_name: Vec<u16>,
         notices: Vec<bool>,
         scene_snapshot: Vec<GraphicIdentity>,
@@ -1345,7 +1364,7 @@ fn run_scene_probe_impl(
         mask: Option<Rc<advhd_image::DecodedImage>>,
         unverified_layer_draws: BTreeMap<Vec<u16>, Vec<LayerDrawInstruction>>,
     }
-    impl Host<'_> {
+    impl Host {
         fn record_layer_draws(
             &mut self,
             scene: &SceneState<StandardGraphic<ImagePayload>, ()>,
@@ -1413,7 +1432,7 @@ fn run_scene_probe_impl(
             Err("unconfigured graphics archive".into())
         }
     }
-    impl GraphicsHost for Host<'_> {
+    impl GraphicsHost for Host {
         type Payload = ImagePayload;
         type Error = String;
         fn decode_layer_name(&mut self, name: &[u8]) -> Result<Vec<u16>, String> {
@@ -1525,23 +1544,18 @@ fn run_scene_probe_impl(
                 let image = self.resources.borrow_mut().png(&path, &name)?;
                 return Ok(ImagePayload::Standard(image));
             }
-            let matches: Vec<_> = self
-                .archive
-                .entries()
-                .iter()
-                .filter(|e| e.name().eq_ignore_ascii_case(&name))
-                .collect();
-            if matches.len() != 1 {
-                return Err(format!(
-                    "expected unique graphics entry, got {}",
-                    matches.len()
-                ));
+            let count = self.archive.matching_count(&name);
+            if count != 1 {
+                return Err(format!("expected unique graphics entry, got {count}"));
             }
-            let image = self.resources.borrow_mut().png_bytes(
-                &self.graphics_path,
-                &name,
-                matches[0].raw_payload(),
-            )?;
+            let image = self
+                .resources
+                .borrow_mut()
+                .png_lazy(&self.graphics_path, &name, || {
+                    self.archive
+                        .unique_payload(&name)
+                        .map_err(|error| error.to_string())
+                })?;
             Ok(ImagePayload::Standard(image))
         }
         fn has_mos(&mut self, id: &GraphicIdentity) -> Result<bool, String> {
@@ -1553,17 +1567,13 @@ fn run_scene_probe_impl(
                 let path = self.external_archive(id)?.to_owned();
                 return self.resources.borrow_mut().has_resource(&path, &companion);
             }
-            Ok(self
-                .archive
-                .entries()
-                .iter()
-                .any(|e| e.name().eq_ignore_ascii_case(&companion)))
+            Ok(self.archive.matching_count(&companion) != 0)
         }
         fn notify_mos(&mut self, present: bool) {
             self.notices.push(present);
         }
     }
-    impl PnaGraphicsHost for Host<'_> {
+    impl PnaGraphicsHost for Host {
         fn resolve_pna(
             &mut self,
             _layer: &[u16],
@@ -1606,17 +1616,14 @@ fn run_scene_probe_impl(
                     composite: None,
                 });
             }
-            let entries: Vec<_> = self
-                .archive
-                .entries()
-                .iter()
-                .filter(|e| e.name().eq_ignore_ascii_case(&name))
-                .collect();
-            if id.archive != self.archive_name || entries.len() != 1 {
+            if self.archive.matching_count(&name) != 1 {
                 return Err("PNA archive identity mismatch".into());
             }
-            let pna =
-                advhd_image::Pna::parse(entries[0].raw_payload()).map_err(|e| e.to_string())?;
+            let payload = self
+                .archive
+                .unique_payload(&name)
+                .map_err(|error| error.to_string())?;
+            let pna = advhd_image::Pna::parse(&payload).map_err(|e| e.to_string())?;
             let mut images = Vec::new();
             for record in pna.records() {
                 if record.raw_record()[..4] != [0; 4] {
@@ -1635,7 +1642,7 @@ fn run_scene_probe_impl(
             })
         }
     }
-    impl FaceHost for Host<'_> {
+    impl FaceHost for Host {
         type Error = String;
 
         fn apply_face(&mut self, resource: Option<&str>) -> Result<(), String> {
@@ -1651,7 +1658,7 @@ fn run_scene_probe_impl(
             Ok(())
         }
     }
-    impl PnaCharacterHost for Host<'_> {
+    impl PnaCharacterHost for Host {
         fn prepare_character_parts(
             &mut self,
             id: &GraphicIdentity,
@@ -1674,7 +1681,7 @@ fn run_scene_probe_impl(
             })
         }
     }
-    impl PnaAnimationHost for Host<'_> {
+    impl PnaAnimationHost for Host {
         fn prepare_pna_frames(
             &mut self,
             payload: &mut Self::Payload,
@@ -1704,7 +1711,7 @@ fn run_scene_probe_impl(
     }
     // This is a prepared-resource fixture for VM state tracing, not a renderer.
     // The actual prefetch loop and image capture are not simulated as supported.
-    impl TransitionCompletionHost for Host<'_> {
+    impl TransitionCompletionHost for Host {
         fn clear_transition_capture(&mut self) {
             self.mask = None; // native 499120 releases component+224
             self.injected_capture = false;
@@ -1725,7 +1732,7 @@ fn run_scene_probe_impl(
             self.special_resets += 1;
         }
     }
-    impl TransitionHost for Host<'_> {
+    impl TransitionHost for Host {
         type Error = String;
         fn prepare_transition_resources(&mut self) -> Result<(), String> {
             if self.scene_snapshot.is_empty() {
@@ -1778,7 +1785,7 @@ fn run_scene_probe_impl(
             self.injected_capture = false;
         }
     }
-    impl TransitionMaskHost for Host<'_> {
+    impl TransitionMaskHost for Host {
         type Error = String;
         fn load_transition_mask(&mut self, resource: &[u8]) -> Result<(), String> {
             // Actual ArcFileName Lua routes efmsk_ to Chip1.arc.
@@ -1817,7 +1824,7 @@ fn run_scene_probe_impl(
 
     fn advance_scene_transition(
         vm: &mut NativeScriptVm<'_, '_>,
-        host: &mut Host<'_>,
+        host: &mut Host,
         scene: &SceneState<StandardGraphic<ImagePayload>, ()>,
         noise: &noise::NamedEffects,
         pending: &mut Option<AsyncSceneTransition>,
@@ -1873,6 +1880,7 @@ fn run_scene_probe_impl(
         true
     }
 
+    state_codec::profile(restore_started, "setup");
     let opening_path = files.opening.clone();
     let graphics_path = files.graphics.clone();
     let calls_path = files.calls.clone();
@@ -1882,7 +1890,9 @@ fn run_scene_probe_impl(
     } else {
         calls_path.with_file_name("Rio1.arc")
     };
-    let opening_bytes = read_archive(&root_path).unwrap();
+    let mut root_archive = indexed_archive::IndexedArchive::open(&root_path).unwrap();
+    let root_payloads = root_archive.script_payloads().unwrap();
+    state_codec::profile(restore_started, "root_archive_read");
     let initial_bytes = (!is_opening).then(|| read_archive(&calls_path).unwrap());
     let initial_archive = initial_bytes
         .as_ref()
@@ -1892,22 +1902,44 @@ fn run_scene_probe_impl(
     } else {
         "mainmenu.ws2".into()
     };
-    let opening = WillV2Archive::parse(&opening_bytes).unwrap();
-    let entries: Vec<_> = initial_archive
-        .as_ref()
-        .unwrap_or(&opening)
-        .entries()
-        .iter()
-        .filter(|e| e.name().eq_ignore_ascii_case(&reference))
-        .collect();
-    assert_eq!(entries.len(), 1);
-    let body: Vec<_> = Footer8Envelope::split_raw(entries[0].raw_payload())
+    let (initial_name, initial_payload): (String, std::borrow::Cow<'_, [u8]>) =
+        if let Some(archive) = initial_archive.as_ref() {
+            let entries: Vec<_> = archive
+                .entries()
+                .iter()
+                .filter(|entry| entry.name().eq_ignore_ascii_case(&reference))
+                .collect();
+            assert_eq!(entries.len(), 1);
+            (
+                entries[0].name().to_owned(),
+                std::borrow::Cow::Borrowed(entries[0].raw_payload()),
+            )
+        } else {
+            assert_eq!(root_archive.matching_count(&reference), 1);
+            let name = root_archive
+                .entries
+                .iter()
+                .find(|entry| entry.name.eq_ignore_ascii_case(&reference))
+                .unwrap()
+                .name
+                .clone();
+            let payload = if let Some((_, payload)) = root_payloads
+                .iter()
+                .find(|(entry_name, _)| *entry_name == name)
+            {
+                std::borrow::Cow::Borrowed(payload.as_slice())
+            } else {
+                std::borrow::Cow::Owned(root_archive.unique_payload(&name).unwrap())
+            };
+            (name, payload)
+        };
+    let body: Vec<_> = Footer8Envelope::split_raw(&initial_payload)
         .unwrap()
         .encoded_body
         .iter()
         .map(|b| b.rotate_right(2))
         .collect();
-    let mut script_identity = Path::new(entries[0].name())
+    let mut script_identity = Path::new(&initial_name)
         .file_stem()
         .unwrap()
         .to_str()
@@ -1922,10 +1954,18 @@ fn run_scene_probe_impl(
         programs: BTreeMap<Vec<u8>, std::cell::OnceCell<NativeProgram<'body>>>,
     }
     impl<'data, 'body> ScriptArchive<'data, 'body> {
-        fn new(archive: &WillV2Archive<'data>) -> Self {
+        fn new(archive: &'data WillV2Archive<'data>) -> Self {
+            Self::from_entries(
+                archive
+                    .entries()
+                    .iter()
+                    .map(|entry| (entry.name(), entry.raw_payload())),
+            )
+        }
+        fn from_entries(entries: impl IntoIterator<Item = (&'data str, &'data [u8])>) -> Self {
             let mut payloads = BTreeMap::new();
-            for entry in archive.entries() {
-                let path = Path::new(entry.name());
+            for (name, payload) in entries {
+                let path = Path::new(name);
                 let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
                     continue;
                 };
@@ -1935,7 +1975,7 @@ fn run_scene_probe_impl(
                 {
                     payloads
                         .entry(stem.as_bytes().to_ascii_uppercase())
-                        .or_insert(entry.raw_payload());
+                        .or_insert(payload);
                 }
             }
             let bodies = payloads
@@ -1993,7 +2033,11 @@ fn run_scene_probe_impl(
     if let Some(limit) = transferred_text_limit {
         assert!(limit > 0);
     }
-    let root_scripts = ScriptArchive::new(&opening);
+    let root_scripts = ScriptArchive::from_entries(
+        root_payloads
+            .iter()
+            .map(|(name, payload)| (name.as_str(), payload.as_slice())),
+    );
     let mut decoder = Decoder::new(&body, Profile::AdvHd19910Candidate);
     let call_name = if !is_opening {
         b"LAYER_ORDER".to_vec()
@@ -2047,6 +2091,7 @@ fn run_scene_probe_impl(
             }
         }
     }
+    state_codec::profile(restore_started, "initial_program_ready");
     let calls_bytes = read_archive(&calls_path).unwrap();
     let calls = WillV2Archive::parse(&calls_bytes).unwrap();
     let call_scripts = ScriptArchive::new(&calls);
@@ -2086,7 +2131,9 @@ fn run_scene_probe_impl(
         }
     };
 
-    let graphics_bytes = read_archive(&graphics_path).unwrap();
+    state_codec::profile(restore_started, "script_archives_ready");
+    let graphics_archive = indexed_archive::IndexedArchive::open(&graphics_path).unwrap();
+    state_codec::profile(restore_started, "graphics_archive_read");
     let resources = Rc::new(std::cell::RefCell::new(
         session_resources::SessionResources::new(
             session_resource_cache,
@@ -2094,9 +2141,10 @@ fn run_scene_probe_impl(
         ),
     ));
     let mut host = Host {
+        profile_first_render: std::cell::Cell::new(resume.is_some()),
         resources: resources.clone(),
         graphics_path: graphics_path.clone(),
-        archive: WillV2Archive::parse(&graphics_bytes).unwrap(),
+        archive: graphics_archive,
         archive_name: graphics_path
             .file_name()
             .unwrap()
@@ -2288,7 +2336,7 @@ fn run_scene_probe_impl(
         scene: &'a SceneState<StandardGraphic<ImagePayload>, ()>,
         audio: &'a mut OpeningAudioFixture,
         name: &'a NameFixture,
-        graphics: &'a Host<'a>,
+        graphics: &'a Host,
         component: &'a mut MessageComponent,
         calls: &'a mut Vec<&'static str>,
     }
@@ -2609,10 +2657,12 @@ fn run_scene_probe_impl(
             _ => None,
         }
     };
+    state_codec::profile(restore_started, "initialized");
     let mut resume_pretext = resume.is_some();
     if let Some(bytes) = resume {
         validate_scene_snapshot(scope, entry, bytes).expect("validated core snapshot header");
         let saved: SavedCore = state_codec::decode(bytes).expect("valid core snapshot body");
+        state_codec::profile(restore_started, "decoded");
         vm = saved
             .vm
             .restore(resolve_program)
@@ -2622,6 +2672,7 @@ fn run_scene_probe_impl(
             Some(0x14),
             "snapshot continuation is not a text dispatch"
         );
+        state_codec::profile(restore_started, "vm_restored");
         scene = saved.scene;
         text_state = saved.text_state.map_checkpoints(|_| None);
         audio = saved.audio;
@@ -2713,6 +2764,7 @@ fn run_scene_probe_impl(
             opening_instructions.insert(instruction.pc, *instruction);
         }
     }
+    state_codec::profile(restore_started, "installed");
     while resume_pretext || execution_passes < execution_budget {
         let phase_transition = async_scene_transition.as_ref().map(|transition| {
             let progress = vm

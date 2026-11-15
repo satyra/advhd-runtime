@@ -3,6 +3,8 @@ use std::{
     sync::mpsc,
 };
 
+const PREFIX_MAX_EVENTS: usize = 1024;
+
 pub(crate) struct QuietEvents {
     pub(crate) inner: mpsc::SyncSender<(String, Option<advhd_probe::Frame>)>,
     pub(crate) quiet: Cell<bool>,
@@ -53,11 +55,62 @@ impl QuietEvents {
         &self,
         event: (String, Option<advhd_probe::Frame>),
     ) -> Result<(), mpsc::SendError<(String, Option<advhd_probe::Frame>)>> {
-        let kind = event.0.split('\t').next().unwrap();
+        if !self.prepare(&event.0) {
+            return Ok(());
+        }
+        #[cfg(target_os = "android")]
+        let kind = event.0.split('\t').next().unwrap().to_owned();
+        let result = self.inner.send(event);
+        #[cfg(target_os = "android")]
+        if result.is_err() {
+            crate::bridge::native_progress(&format!(
+                "event send failed kind={kind} quiet={} thread={:?}",
+                self.quiet.get(),
+                std::thread::current().id()
+            ));
+        }
+        result
+    }
+
+    /// Restore transport only: preserve each event and its order, bounding both
+    /// the queue memory and the amount of work exposed to one Android poll.
+    pub(crate) fn send_prefix(
+        &self,
+        prefix: &[String],
+    ) -> Result<(), mpsc::SendError<(String, Option<advhd_probe::Frame>)>> {
+        let mut batch = String::from("EVENT_BATCH\t");
+        let mut count = 0;
+        let mut units = 0;
+        for event in prefix {
+            if !self.prepare(event) {
+                continue;
+            }
+            let length = event.encode_utf16().count();
+            if count > 0 && (count == PREFIX_MAX_EVENTS || units + length > 65536) {
+                self.inner.send((batch, None))?;
+                batch = String::from("EVENT_BATCH\t");
+                count = 0;
+                units = 0;
+            }
+            use std::fmt::Write;
+            write!(batch, "{length}:").unwrap();
+            batch.push_str(event);
+            count += 1;
+            units += length;
+        }
+        if count > 0 {
+            self.inner.send((batch, None))?;
+        }
+        Ok(())
+    }
+
+    /// Identical bookkeeping and quiet filtering for single and batched events.
+    fn prepare(&self, event: &str) -> bool {
+        let kind = event.split('\t').next().unwrap();
+
         match kind {
             "N" => {
                 *self.history_speaker.borrow_mut() = event
-                    .0
                     .strip_prefix("N\t")
                     .expect("speaker event has a payload")
                     .to_owned()
@@ -69,11 +122,11 @@ impl QuietEvents {
             kind,
             "A" | "AV" | "P" | "F" | "H" | "N" | "I" | "G" | "L" | "GAL" | "RESOURCE"
         ) {
-            self.state_events.borrow_mut().push(event.0.clone());
+            self.state_events.borrow_mut().push(event.to_owned());
         }
         if self.quiet.get()
             && matches!(
-                event.0.split('\t').next().unwrap(),
+                event.split('\t').next().unwrap(),
                 "PS" | "PF"
                     | "PE"
                     | "WF"
@@ -93,14 +146,13 @@ impl QuietEvents {
                     | "VC"
             )
         {
-            return Ok(());
+            return false;
         }
         // Android appends every delivered T to dialogueHistory. Retain its
         // exact H projection for future anchors without sending a second H now.
         // Quiet T was returned above; its history is supplied by journal H.
         if kind == "T" {
             let body = event
-                .0
                 .splitn(8, '\t')
                 .nth(7)
                 .expect("text event has eight fields");
@@ -112,23 +164,177 @@ impl QuietEvents {
             };
             self.state_events.borrow_mut().push(format!("H\t{history}"));
         }
-        #[cfg(target_os = "android")]
-        let kind = kind.to_owned();
-        let result = self.inner.send(event);
-        #[cfg(target_os = "android")]
-        if result.is_err() {
-            crate::bridge::native_progress(&format!(
-                "event send failed kind={kind} quiet={} thread={:?}",
-                self.quiet.get(),
-                std::thread::current().id()
-            ));
-        }
-        result
+        true
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode_batch(batch: &str) -> Vec<String> {
+        let encoded: Vec<u16> = batch
+            .strip_prefix("EVENT_BATCH\t")
+            .unwrap()
+            .encode_utf16()
+            .collect();
+        let mut cursor = 0;
+        let mut events = Vec::new();
+        while cursor < encoded.len() {
+            let separator = cursor
+                + encoded[cursor..]
+                    .iter()
+                    .position(|unit| *unit == b':' as u16)
+                    .unwrap();
+            let length: usize = String::from_utf16(&encoded[cursor..separator])
+                .unwrap()
+                .parse()
+                .unwrap();
+            cursor = separator + 1;
+            events.push(String::from_utf16(&encoded[cursor..cursor + length]).unwrap());
+            cursor += length;
+        }
+        events
+    }
+
+    fn make_events(
+        capacity: usize,
+        quiet: bool,
+    ) -> (
+        QuietEvents,
+        mpsc::Receiver<(String, Option<advhd_probe::Frame>)>,
+    ) {
+        let (inner, receiver) = mpsc::sync_channel(capacity);
+        (
+            QuietEvents {
+                inner,
+                quiet: Cell::new(quiet),
+                state_events: RefCell::new(Vec::new()),
+                history_speaker: RefCell::new(String::new()),
+            },
+            receiver,
+        )
+    }
+
+    #[test]
+    fn batched_prefix_preserves_all_event_payloads_order_state_and_quiet_rules() {
+        let prefix: Vec<String> = [
+            "N\t名前😀",
+            "H\tline:42\tpart\nline\0tail",
+            "A\tbgm\ttrack",
+            "AV\tbgm\t0.5",
+            "P\tvoice\t-1",
+            "F\tvoice\t0",
+            "G\tflag",
+            "GAL\tone,two",
+            "L\tseen",
+            "RESOURCE\tfingerprint",
+            "WF\twindow",
+            "T\t1\t2\ttrue\tS\tfalse\t\ttext😀",
+            "I",
+            "N\tafter clear",
+            "H\tlast",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        for quiet in [false, true] {
+            let (single, single_rx) = make_events(32, quiet);
+            let (batched, batch_rx) = make_events(32, quiet);
+            for event in &prefix {
+                single.send((event.clone(), None)).unwrap();
+            }
+            batched.send_prefix(&prefix).unwrap();
+            let expected = single_rx
+                .try_iter()
+                .map(|event| event.0)
+                .collect::<Vec<_>>();
+            let actual = batch_rx
+                .try_iter()
+                .flat_map(|event| decode_batch(&event.0))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                *batched.state_events.borrow(),
+                *single.state_events.borrow()
+            );
+            assert_eq!(
+                *batched.history_speaker.borrow(),
+                *single.history_speaker.borrow()
+            );
+            assert_eq!(batched.history_speaker.borrow().as_str(), "after clear");
+        }
+    }
+
+    #[test]
+    fn deep_prefix_is_bounded_and_precedes_the_next_frame() {
+        let prefix: Vec<String> = (0..51425)
+            .map(|index| format!("H\t{index}:😀\ntext"))
+            .collect();
+        let (events, receiver) = make_events(256, true);
+        events.send_prefix(&prefix).unwrap();
+        events.quiet.set(false);
+        events
+            .send((
+                "T\t1\t2\ttrue\tS\tfalse\t\ttarget".into(),
+                Some(advhd_probe::Frame {
+                    width: 1,
+                    height: 1,
+                    argb: vec![42],
+                }),
+            ))
+            .unwrap();
+        let mut restored = Vec::new();
+        let mut batches = 0;
+        loop {
+            let (event, frame) = receiver.try_recv().unwrap();
+            if event.starts_with("T\t") {
+                assert_eq!(frame.unwrap().argb, [42]);
+                break;
+            }
+            assert!(frame.is_none());
+            let chunk = decode_batch(&event);
+            assert!(chunk.len() <= 1024);
+            assert!(
+                chunk
+                    .iter()
+                    .map(|event| event.encode_utf16().count())
+                    .sum::<usize>()
+                    <= 65536
+            );
+            restored.extend(chunk);
+            batches += 1;
+        }
+        assert_eq!(restored, prefix);
+        assert_eq!(batches, 51);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn prefix_byte_limit_handles_long_unicode_events_without_splitting_them() {
+        let prefix = vec![
+            format!("H\t{}", "😀".repeat(20000)),
+            format!("N\t{}", "名".repeat(70000)),
+            "I".into(),
+            "H\tfinal".into(),
+        ];
+        let (events, receiver) = make_events(8, true);
+        events.send_prefix(&prefix).unwrap();
+        let chunks = receiver
+            .try_iter()
+            .map(|event| decode_batch(&event.0))
+            .collect::<Vec<_>>();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks.into_iter().flatten().collect::<Vec<_>>(), prefix);
+    }
+
+    #[test]
+    fn disconnected_prefix_send_returns_error_instead_of_skipping_events() {
+        let (events, receiver) = make_events(1, true);
+        drop(receiver);
+        assert!(events.send_prefix(&["H\tpage".into()]).is_err());
+        assert!(events.send_prefix(&[]).is_ok());
+    }
 
     #[test]
     fn live_text_history_replays_as_h_then_next_text_once_without_exposing_prior_t() {
