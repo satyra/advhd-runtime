@@ -107,6 +107,8 @@ pub struct ProbeScope {
     /// The device host consumes AudioPlayback and owns decoding and playback.
     pub delegate_audio_playback: bool,
     pub transferred_text_limit: Option<usize>,
+    /// Follow root-script transfers without imposing a diagnostic page limit.
+    pub follow_script_transfers: bool,
     /// New input-timer selection is disabled when replaying J1/J2 sessions.
     pub timer_input_enabled: bool,
     /// Empty-callback PNA input selection is enabled only for new J4 sessions.
@@ -336,6 +338,7 @@ impl ProbeScope {
             retain_history_checkpoints: true,
             delegate_audio_playback: false,
             transferred_text_limit: None,
+            follow_script_transfers: false,
             timer_input_enabled: true,
             pna_input_enabled: true,
             window_effects_enabled: false,
@@ -465,6 +468,11 @@ pub enum AudioEvent {
     Play(AudioPlayback),
     Stop {
         slot: String,
+        fade_ticks: u32,
+    },
+    Volume {
+        slot: String,
+        base_volume: u16,
         fade_ticks: u32,
     },
     Speaker {
@@ -963,6 +971,7 @@ pub fn run_scene_probe_with_lazy_frames(
         retain_history_checkpoints,
         delegate_audio_playback,
         transferred_text_limit,
+        follow_script_transfers,
         timer_input_enabled,
         pna_input_enabled,
         window_effects_enabled,
@@ -3087,7 +3096,8 @@ pub fn run_scene_probe_with_lazy_frames(
         }
         if include_next_layer
             && !transferred
-            && (location.opcode != Some(0x07) || transferred_text_limit.is_none())
+            && (location.opcode != Some(0x07)
+                || !(follow_script_transfers || transferred_text_limit.is_some()))
             && location.pc
                 == if include_layer_order {
                     extended_stop
@@ -3106,7 +3116,7 @@ pub fn run_scene_probe_with_lazy_frames(
             break;
         }
         if matches!(location.opcode, Some(0x07 | 0x0f))
-            && (transferred_text_limit.is_some() || !is_opening)
+            && (follow_script_transfers || transferred_text_limit.is_some() || !is_opening)
         {
             let target = if location.opcode == Some(0x07) {
                 let operands = vm.active_instruction().unwrap().unwrap().operands;
@@ -3705,7 +3715,7 @@ pub fn run_scene_probe_with_lazy_frames(
                 |resource, _| {
                     let resource =
                         String::from_utf16(resource).map_err(|error| error.to_string())?;
-                    if !matches!(resource.as_str(), "OP.cmv" | "ED_01.cmv") {
+                    if !matches!(resource.as_str(), "OP.cmv" | "ED_01.cmv" | "ED_02.cmv") {
                         return Err(format!("unverified movie resource {resource:?}"));
                     }
                     if !update(SceneUpdate::MoviePrepare {
@@ -3999,6 +4009,22 @@ pub fn run_scene_probe_with_lazy_frames(
                 on_audio(event);
             }
             executed.push(0x28);
+            continue;
+        }
+        if (include_bgm && location.opcode == Some(0x20))
+            || (include_sound && location.opcode == Some(0x2a))
+        {
+            let audio = audio.as_mut().unwrap();
+            vm.step_audio_volume(audio).unwrap_or_else(|error| {
+                panic!(
+                    "audio volume at {location:?} operands={:02x?}: {error:?}",
+                    vm.active_instruction().unwrap().unwrap().operands
+                )
+            });
+            for event in audio.playback.drain(..) {
+                on_audio(event);
+            }
+            executed.push(location.opcode.unwrap());
             continue;
         }
         if include_bgm && location.opcode == Some(0x1e) {
@@ -4311,6 +4337,7 @@ pub fn run_scene_probe_with_lazy_frames(
                                     captured_effect,
                                     Some(
                                         CapturedTransition::RadialBlur
+                                            | CapturedTransition::RotationTrail
                                             | CapturedTransition::VerticalCrop
                                             | CapturedTransition::HorizontalCrop
                                             | CapturedTransition::ReverseVerticalCrop
@@ -5197,8 +5224,8 @@ pub fn run_scene_probe_with_lazy_frames(
     }
     if include_bgm {
         expected.extend([0x1e, 0x0b]);
-        let (_, _, voice) = audio.as_mut().unwrap().voice.as_mut().unwrap();
-        let voice = voice.as_mut().expect("CPU regression PCM");
+        let voice = audio.as_mut().unwrap().voice.as_mut().unwrap();
+        let voice = voice.pcm.as_mut().expect("CPU regression PCM");
         assert_eq!(voice.clip().frames(), 4_874_210);
         assert_eq!(voice.position_frames(), 0);
         assert_eq!(voice.read_into(&mut [0; 2048]).unwrap(), 2048);
@@ -5265,7 +5292,14 @@ pub fn run_scene_probe_with_lazy_frames(
         assert!(pcm.finished());
         assert!(sound.associated_name.is_empty());
         assert_eq!((sound.associated_context, sound.associated_value), (0, 0.0));
-        assert!(!audio.voice.as_ref().unwrap().2.as_ref().unwrap().finished());
+        assert!(!audio
+            .voice
+            .as_ref()
+            .unwrap()
+            .pcm
+            .as_ref()
+            .unwrap()
+            .finished());
         println!("OPENING_SOUND resource=original pcm_frames={sound_frames} separate_bgm_retained=true offline_pull=true device_output=false completion_injected=false");
     }
     if include_pna {
@@ -5475,10 +5509,10 @@ pub fn run_scene_probe_with_lazy_frames(
             .voice
             .as_ref()
             .unwrap()
-            .2
+            .pcm
             .as_ref()
             .unwrap();
-        let saved_voice = saved_audio.voice.as_mut().unwrap().2.as_mut().unwrap();
+        let saved_voice = saved_audio.voice.as_mut().unwrap().pcm.as_mut().unwrap();
         assert_eq!(
             saved_voice.position_frames(),
             original_voice.position_frames()
@@ -5707,7 +5741,7 @@ fn read_streamed_resource(path: &Path, name: &str) -> io::Result<(Vec<u8>, u64)>
 struct OpeningAudioFixture {
     playback: Vec<AudioEvent>,
     archive: PathBuf,
-    voice: Option<(Vec<u16>, Vec<u16>, Option<advhd_audio::PcmVoice>)>,
+    voice: Option<FixtureBgm>,
     se_archive: Option<PathBuf>,
     sounds: BTreeMap<Vec<u16>, FixtureSound>,
     voice_key: Vec<u16>,
@@ -5726,6 +5760,15 @@ struct OpeningAudioFixture {
     detached_sounds: Vec<(FixtureSound, Option<advhd_audio::FadeOut>)>,
     detached_bgm: Vec<(advhd_audio::PcmVoice, Option<advhd_audio::FadeOut>)>,
 }
+
+#[derive(Clone)]
+struct FixtureBgm {
+    slot: Vec<u16>,
+    resource: Vec<u16>,
+    pcm: Option<advhd_audio::PcmVoice>,
+    volume_target: Option<u16>,
+}
+
 impl advhd_vm::BgmHost for OpeningAudioFixture {
     type Error = String;
     fn decode_slot(&mut self, bytes: &[u8]) -> Result<Vec<u16>, String> {
@@ -5747,7 +5790,7 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
         Ok(self
             .voice
             .as_ref()
-            .is_some_and(|(s, r, _)| s == slot && r == resource))
+            .is_some_and(|voice| voice.slot == slot && voice.resource == resource))
     }
     fn resolve_archive(&mut self, slot: &[u16], _: &[u16]) -> Result<Vec<u16>, String> {
         let slot = String::from_utf16(slot).map_err(|e| e.to_string())?;
@@ -5766,9 +5809,23 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
         };
         Ok(archive.encode_utf16().collect())
     }
-    fn update_volume(&mut self, _: &[u16], volume: i32, level: i16) -> Result<(), String> {
+    fn update_volume(&mut self, slot: &[u16], volume: i32, level: i16) -> Result<(), String> {
         if volume != 1000 || level != 10 {
-            return Err("fixture only supports unchanged unity volume".into());
+            return Err("fixture only supports unity BGM reuse volume".into());
+        }
+        // The same-resource 1E path uses 4EB5B0 with duration zero.
+        let voice = self
+            .voice
+            .as_mut()
+            .expect("BGM reuse matched an active slot");
+        if voice.volume_target.is_some() {
+            let slot = String::from_utf16(slot).map_err(|error| error.to_string())?;
+            voice.volume_target = None;
+            self.playback.push(AudioEvent::Volume {
+                slot,
+                base_volume: 1000,
+                fade_ticks: 0,
+            });
         }
         Ok(())
     }
@@ -5812,7 +5869,12 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
                 advhd_audio::PcmVoice::new(clip, p.control_i16).map_err(|e| format!("{e:?}"))
             })
             .transpose()?;
-        self.voice = Some((slot.to_vec(), resource.to_vec(), voice));
+        self.voice = Some(FixtureBgm {
+            slot: slot.to_vec(),
+            resource: resource.to_vec(),
+            pcm: voice,
+            volume_target: None,
+        });
         self.playback.push(AudioEvent::Play(AudioPlayback {
             slot: "bgm01".into(),
             archive: "Bgm.arc",
@@ -5833,6 +5895,7 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
 #[derive(Clone)]
 struct FixtureSound {
     base_volume: u16,
+    repeats: i16,
     voice: Option<advhd_audio::PcmVoice>,
     associated_name: Vec<u16>,
     associated_context: i32,
@@ -5977,18 +6040,17 @@ impl OpeningAudioFixture {
 #[cfg(test)]
 mod sound_pan_tests {
     use super::*;
-    #[test]
-    fn movement_updates_pan_and_removed_layer_cannot_rebind_an_old_voice() {
-        let key: Vec<u16> = "actor".encode_utf16().collect();
-        let slot: Vec<u16> = "charHIN".encode_utf16().collect();
-        let mut audio = OpeningAudioFixture {
+    use advhd_vm::{AudioVolumeHost, AudioVolumeKind, BgmHost};
+
+    fn fixture_audio() -> OpeningAudioFixture {
+        OpeningAudioFixture {
             playback: Vec::new(),
             archive: PathBuf::new(),
             voice: None,
             se_archive: None,
             sounds: BTreeMap::new(),
             voice_key: Vec::new(),
-            other_voice_key: Vec::new(),
+            other_voice_key: "bgv".encode_utf16().collect(),
             bgm_cut: 100,
             skip: false,
             mute: false,
@@ -6000,11 +6062,112 @@ mod sound_pan_tests {
             retain_detached_pcm: false,
             detached_sounds: Vec::new(),
             detached_bgm: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn volume_changes_preserve_sound_slot_and_pan() {
+        let mut audio = fixture_audio();
+        let slot: Vec<u16> = "se01".encode_utf16().collect();
+        audio.sounds.insert(
+            slot.clone(),
+            FixtureSound {
+                base_volume: 1000,
+                repeats: -1,
+                voice: None,
+                associated_name: Vec::new(),
+                associated_context: 0,
+                associated_value: 0.0,
+                pan: 60,
+                associated_identity: None,
+            },
+        );
+        for base_volume in [600, 400, 200] {
+            audio
+                .set_audio_volume(AudioVolumeKind::Sound, &slot, base_volume, 1000)
+                .unwrap();
+        }
+        let missing: Vec<u16> = "se02".encode_utf16().collect();
+        audio
+            .set_audio_volume(AudioVolumeKind::Sound, &missing, 400, 1000)
+            .unwrap();
+        assert_eq!(
+            audio.playback,
+            [600, 400, 200].map(|base_volume| AudioEvent::Volume {
+                slot: "se01".into(),
+                base_volume,
+                fade_ticks: 1000,
+            })
+        );
+        assert_eq!(audio.sounds.len(), 1);
+        let sound = &audio.sounds[&slot];
+        assert_eq!((sound.base_volume, sound.pan), (200, 60));
+        audio.sounds.get_mut(&slot).unwrap().repeats = 0;
+        audio.playback.clear();
+        assert_eq!(
+            audio.set_audio_volume(AudioVolumeKind::Sound, &slot, 400, 1000),
+            Err("2A requires an indefinitely looping sound slot, observed repeats=0".into())
+        );
+        assert_eq!(audio.sounds[&slot].base_volume, 200);
+        assert!(audio.playback.is_empty());
+    }
+
+    #[test]
+    fn bgm_volume_changes_preserve_the_exact_slot_and_resource() {
+        let mut audio = fixture_audio();
+        let slot: Vec<u16> = "bgm01".encode_utf16().collect();
+        let resource: Vec<u16> = "BGM03.OGG".encode_utf16().collect();
+        audio.voice = Some(FixtureBgm {
+            slot: slot.clone(),
+            resource: resource.clone(),
+            pcm: None,
+            volume_target: None,
+        });
+        audio.update_volume(&slot, 1000, 10).unwrap();
+        assert!(audio.playback.is_empty());
+        for base_volume in [0, 1000] {
+            audio
+                .set_audio_volume(AudioVolumeKind::Bgm, &slot, base_volume, 500)
+                .unwrap();
+        }
+        let missing: Vec<u16> = "bgm02".encode_utf16().collect();
+        audio
+            .set_audio_volume(AudioVolumeKind::Bgm, &missing, 400, 500)
+            .unwrap();
+        assert_eq!(
+            audio.playback,
+            [0, 1000].map(|base_volume| AudioEvent::Volume {
+                slot: "bgm01".into(),
+                base_volume,
+                fade_ticks: 500,
+            })
+        );
+        let voice = audio.voice.as_ref().unwrap();
+        assert_eq!(voice.slot, slot);
+        assert_eq!(voice.resource, resource);
+        assert_eq!(voice.volume_target, Some(1000));
+        audio.update_volume(&slot, 1000, 10).unwrap();
+        assert_eq!(
+            audio.playback.last().unwrap(),
+            &AudioEvent::Volume {
+                slot: "bgm01".into(),
+                base_volume: 1000,
+                fade_ticks: 0,
+            }
+        );
+        assert_eq!(audio.voice.as_ref().unwrap().volume_target, None);
+    }
+
+    #[test]
+    fn movement_updates_pan_and_removed_layer_cannot_rebind_an_old_voice() {
+        let key: Vec<u16> = "actor".encode_utf16().collect();
+        let slot: Vec<u16> = "charHIN".encode_utf16().collect();
+        let mut audio = fixture_audio();
         audio.sounds.insert(
             slot.clone(),
             FixtureSound {
                 base_volume: 800,
+                repeats: 0,
                 voice: None,
                 associated_name: key.clone(),
                 associated_context: 1,
@@ -6229,6 +6392,7 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
             slot.to_vec(),
             FixtureSound {
                 base_volume: envelope.base_volume(),
+                repeats: p.repeats,
                 voice,
                 associated_name,
                 associated_context: i32::from(p.associated_pan),
@@ -6258,19 +6422,83 @@ impl advhd_vm::SoundHost for OpeningAudioFixture {
     }
 }
 
+impl advhd_vm::AudioVolumeHost for OpeningAudioFixture {
+    type Error = String;
+
+    fn decode_volume_slot(&mut self, bytes: &[u8]) -> Result<Vec<u16>, String> {
+        <Self as advhd_vm::BgmHost>::decode_slot(self, bytes)
+    }
+
+    fn volume_configuration(
+        &mut self,
+        kind: advhd_vm::AudioVolumeKind,
+        slot: &[u16],
+    ) -> Result<i32, String> {
+        if kind == advhd_vm::AudioVolumeKind::Sound
+            && (self.other_voice_key.is_empty()
+                || slot
+                    .windows(self.other_voice_key.len())
+                    .any(|part| part == self.other_voice_key))
+        {
+            return Err("unverified BGV volume control".into());
+        }
+        <Self as advhd_vm::BgmHost>::configuration_volume(self, slot)
+    }
+
+    fn set_audio_volume(
+        &mut self,
+        kind: advhd_vm::AudioVolumeKind,
+        slot: &[u16],
+        base_volume: u16,
+        fade_ticks: u32,
+    ) -> Result<(), String> {
+        use advhd_vm::AudioVolumeKind;
+
+        let name = String::from_utf16(slot).map_err(|error| error.to_string())?;
+        match kind {
+            AudioVolumeKind::Bgm => {
+                let Some(voice) = self.voice.as_mut().filter(|voice| voice.slot == slot) else {
+                    return Ok(());
+                };
+                voice.volume_target = Some(base_volume);
+            }
+            AudioVolumeKind::Sound => {
+                let Some(sound) = self.sounds.get_mut(slot) else {
+                    return Ok(());
+                };
+                if sound.repeats != -1 {
+                    return Err(format!(
+                        "2A requires an indefinitely looping sound slot, observed repeats={}",
+                        sound.repeats
+                    ));
+                }
+                sound.base_volume = base_volume;
+            }
+        }
+        self.playback.push(AudioEvent::Volume {
+            slot: name,
+            base_volume,
+            fade_ticks,
+        });
+        Ok(())
+    }
+}
+
 impl advhd_vm::AudioStopHost for OpeningAudioFixture {
     type Error = String;
     fn decode_stop_pattern(&mut self, b: &[u8]) -> Result<Vec<u16>, String> {
         <Self as advhd_vm::BgmHost>::decode_slot(self, b)
     }
     fn fade_exact_slot(&mut self, slot: &[u16], ticks: u32) -> Result<(), String> {
+        let voice = self.voice.as_ref().filter(|voice| voice.slot == slot);
+        let volume = voice.and_then(|voice| voice.volume_target).unwrap_or(1000);
         let fade = std::num::NonZeroU32::new(ticks)
-            .map(|duration| advhd_audio::FadeOut::new(0, duration, 1000).unwrap());
-        if self.voice.as_ref().is_some_and(|(name, _, _)| name == slot) {
-            let (_, _, voice) = self.voice.take().unwrap();
+            .map(|duration| advhd_audio::FadeOut::new(0, duration, volume).unwrap());
+        if voice.is_some() {
+            let voice = self.voice.take().unwrap();
             if self.retain_detached_pcm {
                 self.detached_bgm
-                    .push((voice.expect("CPU checkpoint PCM"), fade));
+                    .push((voice.pcm.expect("CPU checkpoint PCM"), fade));
             }
             if ticks != 0 {
                 self.playback.push(AudioEvent::Stop {
@@ -6303,7 +6531,7 @@ impl advhd_vm::AudioStopHost for OpeningAudioFixture {
         if self
             .voice
             .as_ref()
-            .is_some_and(|(slot, _, _)| matches(slot))
+            .is_some_and(|voice| matches(&voice.slot))
         {
             if request != advhd_vm::AudioStop::Immediate {
                 return Err("BGM pattern fade is not implemented by this fixture".into());

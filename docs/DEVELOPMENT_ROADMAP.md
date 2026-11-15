@@ -1,10 +1,12 @@
 # AdvHD Cross-Platform Runtime 开发路线
 
-更新于 2026-11-14。Android 为首个交付平台，跨平台为核心架构约束。最小迁移的实施结果见 [迁移记录](MIGRATION_EXECUTION.md)。
+更新于 2026-11-15。Android 为首个交付平台，跨平台为核心架构约束。最小迁移的实施结果见 [迁移记录](MIGRATION_EXECUTION.md)。
 
 ## 1. 当前开发进度
 
-[round117 架构复审与修复](AUDIT_REVIEW_20261115_ROUND117.md) · [round116 架构审计修复与验收](AUDIT_REPAIRS_20261115.md)
+[round118 依夜主线覆盖](IYO_MAINLINE_VALIDATION.md) · [round117 架构复审与修复](AUDIT_REVIEW_20261115_ROUND117.md) · [round116 架构审计修复与验收](AUDIT_REPAIRS_20261115.md)
+
+round118：先以 `8cd6848` 固化 round116／117，再接通依夜主线。按原码确认 0x2A／0x20 音量坡度和 BGM 压低接续、效果 30 模式 0、片尾缩放提前输入及 ED_02；移除真实剧情的诊断页数上限，并以实际百万事件存档修复回放容量。主机共通＋依夜 9,514 页、专用 Android 依夜 4,566 页及四处冷读通过，影片自然 EOF、1009 完成位和标题冷启动通过。工作区 508 项、授权资源专项 51 项通过；不同构建阶段、严格影片末帧参考、原数据恢复及未扩大范围详见[依夜主线验收](IYO_MAINLINE_VALIDATION.md)。
 
 round114：按原处理器确认64 mode0在stage1捕获、活动65不重启旧时钟；新增J10，在已验证effect36中接通活动转场再次捕获、二次捕获与内层动画相位保存，旧J1–J9保留原契约。修复真实CO_01 PC10057在非阻塞转场期间点击timer被错误拒绝，以及T已点击后迟到PS通知误报。原未经改写开场已验证单次点击、T10116保存冷读和T10181继续；最终专用Android累计21阶段通过，15对新旧冷读完整journal/RGBA一致，含旧J8/J9直接冷读、原slot103及自动/快速轮转回归。执行中断与现场恢复见[本轮记录](TRANSITION_RECAPTURE_CHECKPOINTS.md)；不宣称任意效果重捕获或所有W交叉等待已验证，回想仍跳过。
 

@@ -121,6 +121,28 @@ pub struct PositionAnimationBank {
 }
 
 impl PositionAnimationBank {
+    /// Single ordinary scale segment observed in the additive-flash input case.
+    pub(crate) fn is_running_iyo_scale(&self, name: &[u16]) -> bool {
+        self.named.get(name).is_some_and(|animation| {
+            animation.running
+                && animation.remaining_replays == 0
+                && animation.channels.len() == 2
+                && [3, 4].into_iter().all(|channel| {
+                    animation.channels.get(&channel).is_some_and(|track| {
+                        matches!(
+                            track.segments.as_slice(),
+                            [ScalarSegment {
+                                displacement,
+                                curve: AnimationCurve::Decelerating,
+                                duration: 3000,
+                                delay: 0,
+                            }] if displacement.to_bits() == 0xbd4cccc0
+                        )
+                    })
+                })
+        })
+    }
+
     /// Native selected type-5 finishes one queued segment per frame through
     /// the current sequence, then restores normal timing for later replays.
     pub(crate) fn check_interrupt(&self, name: &[u16]) -> Result<(), PositionAnimationError> {

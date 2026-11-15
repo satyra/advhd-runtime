@@ -1,17 +1,19 @@
 # AdvHD Runtime
 
-[round117 架构复审与修复](docs/AUDIT_REVIEW_20261115_ROUND117.md) · [round116 架构审计修复与验收](docs/AUDIT_REPAIRS_20261115.md)
+[round118 依夜主线覆盖](docs/IYO_MAINLINE_VALIDATION.md) · [round117 架构复审与修复](docs/AUDIT_REVIEW_20261115_ROUND117.md) · [round116 架构审计修复与验收](docs/AUDIT_REPAIRS_20261115.md)
 
-当前进展（round48）：AdvHD 独立 Android 模拟器已通过十五次点击，推进至第十六句 PC8334。
-Android 开场已接入脚本驱动的 BGM 和音效。逐帧转场、具名语音、完整存档和后续剧情仍待接入。
+最新进展（round118）：两轮审阅基线已提交；依夜真实主线 4,566 页在专用 Android 模拟器完整通过，含四处跨进程冷读、ED_02 自然结束和通关返回标题。新增音量渐变、非阻塞效果及片尾输入均按原版证据限定；508 项工作区测试和 51 项授权资源专项通过。具体构建、资源条件和支持边界见本轮验收记录。
+
+历史进展（round48）：AdvHD 独立 Android 模拟器已通过十五次点击，推进至第十六句 PC8334。
+当时 Android 开场已接入脚本驱动的 BGM 和音效，逐帧转场、具名语音、存档和后续剧情尚待接入；后续支持范围以顶部最新验收记录为准。
 见[Android入口](platforms/android/README.md)及[十三句基线证据](docs/compatibility/otohime-ws2-round46.md)。
 
 
-最新进展（第四十三轮）：ARM64 Android字幕调试APK已显示真实开场首句，并由触摸输入驱动同一Rust VM到第二句（PC2278→2323）。普通测试226项、真实开场18项通过。当前限定两页、使用部分CPU宿主夹具，无背景演出或设备音频；见[验证报告](docs/compatibility/otohime-ws2-round43.md)与[Android构建说明](platforms/android/README.md)。
+历史进展（第四十三轮）：ARM64 Android字幕调试APK已显示真实开场首句，并由触摸输入驱动同一Rust VM到第二句（PC2278→2323）。普通测试226项、真实开场18项通过。当时限定两页、使用部分CPU宿主夹具，无背景演出或设备音频；见[验证报告](docs/compatibility/otohime-ws2-round43.md)与[Android构建说明](platforms/android/README.md)。
 
-最新里程碑（2026-11-10）：同一 Rust VM 已用真实开场及调用脚本从 PC0 执行至首个文本等待 **PC2278**，验证已读、历史和等待快照。工作区225项、真实开场17项测试通过。当前是无图形核心验证，部分宿主事件与配置仍由显式测试夹具提供，尚无实际字幕显示、设备音频或可玩 Android 客户端。见[第四十二轮报告](docs/compatibility/otohime-ws2-round42.md)。以下资源检查说明和早期范围记录保留为各阶段背景。
+历史里程碑（2026-11-10）：同一 Rust VM 已用真实开场及调用脚本从 PC0 执行至首个文本等待 **PC2278**，验证已读、历史和等待快照。工作区225项、真实开场17项测试通过。当时是无图形核心验证，部分宿主事件与配置仍由显式测试夹具提供，尚无实际字幕显示、设备音频或可玩 Android 客户端。见[第四十二轮报告](docs/compatibility/otohime-ws2-round42.md)。以下资源检查说明和早期范围记录保留为各阶段背景。
 
-当前增量提供只读资源检查。WillV2 ARC 和 PNAP 解析依据公开实现的格式调查。已有 1 个用户提供的游戏目录通过 ARC/PNAP 结构验证：20 个 ARC、133 个 PNAP；这不代表游戏可运行。具体样本和证据见[首个真实样本报告](docs/compatibility/otohime-20261109.md)，历史调查见[文件格式与指令调查](docs/AdvHD%20文件格式与指令调查.md)与 [Phase 1 实施范围](docs/Phase1%20首个实现增量.md)。
+早期增量提供只读资源检查。WillV2 ARC 和 PNAP 解析依据公开实现的格式调查。首个用户提供的游戏目录通过 ARC/PNAP 结构验证：20 个 ARC、133 个 PNAP；单独的结构检查不代表游戏可运行。具体样本和证据见[首个真实样本报告](docs/compatibility/otohime-20261109.md)，历史调查见[文件格式与指令调查](docs/AdvHD%20文件格式与指令调查.md)与 [Phase 1 实施范围](docs/Phase1%20首个实现增量.md)。
 
 ## 命令行
 

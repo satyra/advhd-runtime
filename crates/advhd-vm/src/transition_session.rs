@@ -11,6 +11,7 @@ pub(crate) struct TransitionSession {
     driver: OneShotTransitionDriver,
     pub(crate) waiting: bool,
     active: bool,
+    async_additive_flash: bool,
     completions_pending: usize,
 }
 
@@ -109,6 +110,14 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
                             ),
                             true,
                         );
+                        if started {
+                            self.transition.async_additive_flash = parameters.effective_index()
+                                == 22
+                                && parameters.style == 0
+                                && parameters.mode == 0
+                                && parameters.primary == 3.0
+                                && parameters.secondary == 0.0;
+                        }
                     }
                     // Original handler ignores the start result: a missing effect
                     // can leave a registered wait unresolved. Never auto-complete it.
@@ -166,6 +175,10 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
 
     pub fn transition_active(&self) -> bool {
         self.transition.active
+    }
+
+    pub(crate) fn async_additive_flash_running(&self) -> bool {
+        self.transition.async_additive_flash && self.transition.driver.clock().is_some()
     }
 
     pub fn transition_progress(&self) -> Option<f32> {

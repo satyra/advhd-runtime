@@ -103,3 +103,25 @@ impl<'a> AudioStopParameters<'a> {
         })
     }
 }
+
+/// 20/2A: an encoded slot name, f32 duration in seconds and signed i16 level.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioVolumeParameters<'a> {
+    pub slot: &'a [u8],
+    pub seconds: f32,
+    pub level: i16,
+}
+
+impl<'a> AudioVolumeParameters<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, AudioParameterError> {
+        let (slot, tail) = string(bytes)?;
+        if tail.len() != 6 {
+            return Err(AudioParameterError::InvalidTailLength);
+        }
+        Ok(Self {
+            slot,
+            seconds: f32::from_le_bytes(tail[..4].try_into().unwrap()),
+            level: i16::from_le_bytes(tail[4..].try_into().unwrap()),
+        })
+    }
+}

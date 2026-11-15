@@ -111,7 +111,8 @@ fn start(
             scene_phase_checkpoint_enabled: journal.scene_phase_checkpoint_enabled(),
             mixed_scene_phase_checkpoint_enabled: journal.mixed_scene_phase_checkpoint_enabled(),
             staged_scene_capture_enabled: journal.staged_scene_capture_enabled(),
-            transferred_text_limit: has_movie.then_some(8344),
+            follow_script_transfers: has_movie,
+            transferred_text_limit: None,
             extended_stop: if has_movie { 0x35b36 } else { 0x359d1 },
             ..advhd_probe::ProbeScope::through_composited_transitions()
         };
@@ -396,6 +397,11 @@ fn start(
                         advhd_probe::AudioEvent::Stop { slot, fade_ticks } => {
                             format!("F\t{slot}\t{fade_ticks}")
                         }
+                        advhd_probe::AudioEvent::Volume {
+                            slot,
+                            base_volume,
+                            fade_ticks,
+                        } => format!("AV\t{slot}\t{base_volume}\t{fade_ticks}"),
                         advhd_probe::AudioEvent::ArchivedText { text } => format!("H\t{text}"),
                         advhd_probe::AudioEvent::Speaker { name } => {
                             *current_speaker.borrow_mut() = name.clone();

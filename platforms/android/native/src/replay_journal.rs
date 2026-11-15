@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-const MAX_EVENTS: usize = 1_000_000;
+const MAX_EVENTS: usize = 2_000_000;
 const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Versioned host decisions, cut only at a published text/wait/animation/marker boundary.
@@ -1170,14 +1170,63 @@ mod tests {
         assert!(replay.snapshot().is_none());
     }
     #[test]
-    fn bounds_expansion_and_live_recording() {
-        assert!(Journal::new("J1;1000001,p:1=false|tick:16=;1,T:a=").is_err());
-        assert!(Journal::new("J1;18446744073709551615,a=|b=;1,T:a=").is_err());
+    fn long_j11_route_crosses_the_former_event_limit_and_replays() {
         let mut journal = Journal::new("").unwrap();
-        journal.recorded_events = MAX_EVENTS;
+        for _ in 0..500_000 {
+            assert_eq!(journal.exchange("p:23", "false"), "false");
+            journal.observe("tick:16");
+        }
+        journal.observe("T:IYO_12:110237:23");
+        assert_eq!(journal.recorded_events, 1_000_001);
+        let encoded = journal.snapshot().expect("long route checkpoint");
+        assert_eq!(
+            encoded,
+            "J11;500000,p:23=false|tick:16=;1,T:IYO_12:110237:23="
+        );
+        drop(journal);
+
+        let mut restored = Journal::new(&encoded).unwrap();
+        for _ in 0..500_000 {
+            assert_eq!(restored.exchange("p:23", "true"), "false");
+            restored.observe("tick:16");
+        }
+        assert!(!restored.at_target());
+        restored.observe("T:IYO_12:110237:23");
+        assert!(restored.at_target());
+        restored.finish_restore();
+        assert_eq!(restored.snapshot().as_deref(), Some(encoded.as_str()));
+    }
+
+    #[test]
+    fn bounds_expansion_and_live_recording() {
+        let too_many_events = format!("J11;{MAX_EVENTS},tick:16=;1,T:a=");
+        assert_eq!(
+            Journal::new(&too_many_events).err().as_deref(),
+            Some("Journal exceeds supported replay limit")
+        );
+        let token = format!("p:23={}", "x".repeat(64));
+        let count = MAX_DECODED_BYTES / token.len() + 1;
+        assert!(count < MAX_EVENTS);
+        let too_many_bytes = format!("J11;{count},{token};1,T:a=");
+        assert_eq!(
+            Journal::new(&too_many_bytes).err().as_deref(),
+            Some("Journal exceeds supported replay limit")
+        );
+        assert!(Journal::new("J1;18446744073709551615,a=|b=;1,T:a=").is_err());
+
+        let mut journal = Journal::new("").unwrap();
+        journal.mark_timed_text();
+        for _ in 1..MAX_EVENTS {
+            journal.observe("tick:16");
+        }
+        journal.observe("T:a");
+        let encoded = journal.snapshot().expect("last available checkpoint");
+        assert!(Journal::new(&encoded).is_ok());
         journal.observe("tick:16");
+        assert!(!journal.available());
         assert!(journal.snapshot().is_none());
         assert!(journal.runs.is_empty());
+        assert_eq!(journal.snapshot_event("T"), "S\t-\ttrue\t");
     }
     #[test]
     fn rejects_versions_runs_and_nonboundary_endpoints() {

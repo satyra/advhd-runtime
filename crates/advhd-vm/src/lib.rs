@@ -543,6 +543,8 @@ pub use layer_order::LayerOrderError;
 
 mod audio_stop;
 pub use audio_stop::{AudioStop, AudioStopError, AudioStopHost};
+mod audio_volume;
+pub use audio_volume::{AudioVolumeError, AudioVolumeHost, AudioVolumeKind};
 
 mod scene_shake;
 pub use scene_shake::{SceneShake, SceneShakeFrame, ShakeError, ShakeValueError};

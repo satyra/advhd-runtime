@@ -31,6 +31,7 @@ pub enum RuntimeRequirement {
     BgmHost,
     SoundHost,
     AudioStopHost,
+    AudioVolumeHost,
     FaceHost,
     SpeakerHost,
     TextHost,
@@ -46,6 +47,7 @@ pub enum RuntimeRequirement {
     RootChoiceResolver,
     NamedStringState,
     UnsupportedSoundWait,
+    UnsupportedAudioVolumeParameters,
     UnsupportedAnimationParameters,
     UnsupportedFaceParameters,
     UnsupportedPnaKeyParameters,
@@ -146,6 +148,19 @@ impl NativeProgram<'_> {
                 }
                 0x1e => BgmHost,
                 0x1f | 0x29 | 0x2e => AudioStopHost,
+                0x20 | 0x2a => {
+                    let parameters = advhd_script::native_audio::AudioVolumeParameters::parse(
+                        instruction.operands,
+                    )
+                    .unwrap();
+                    if crate::audio_volume::validate_audio_volume::<()>(&parameters, instruction.pc)
+                        .is_ok()
+                    {
+                        AudioVolumeHost
+                    } else {
+                        UnsupportedAudioVolumeParameters
+                    }
+                }
                 0x6e | 0x71 => NamedStringState,
                 0x28 => {
                     let p =

@@ -888,6 +888,7 @@ fn opening_state_trace(
             extended_stop,
             retain_history_checkpoints: true,
             delegate_audio_playback: false,
+            follow_script_transfers: false,
             transferred_text_limit: None,
             timer_input_enabled: true,
             pna_input_enabled: true,

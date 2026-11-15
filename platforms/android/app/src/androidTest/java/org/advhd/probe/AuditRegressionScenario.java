@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import org.json.JSONObject;
 
 /** Two-process replay of constructed instructions in isolated copies of licensed archives. */
 final class AuditRegressionScenario {
@@ -36,6 +37,10 @@ final class AuditRegressionScenario {
 
     static void run(Instrumentation test, Bundle args) {
         String name = args.getString("audit_name", "");
+        if ("iyo-rotation".equals(name)) {
+            runRotation(test, args);
+            return;
+        }
         String stage = args.getString("stage", "prepare");
         boolean prepare = "prepare".equals(stage);
         boolean skip = Boolean.parseBoolean(args.getString("skip", "false"));
@@ -161,6 +166,104 @@ final class AuditRegressionScenario {
                 if (prepare && !success) AutoSaveMarkerScenario.restore(saves, oldSaves);
                 if (ownsFixture && (!prepare || !success)) remove(root);
             } catch (Exception error) {
+                result.putString("error", error.toString());
+                result.putString("stream", result.getString("stream", "") + "CLEANUP FAILED: " + error + "\n");
+            }
+        }
+        test.finish(result.containsKey("error") ? Activity.RESULT_CANCELED : Activity.RESULT_OK, result);
+    }
+
+    private static void runRotation(Instrumentation test, Bundle args) {
+        String prefix = "round118-iyo-effect30";
+        File root = new File(test.getTargetContext().getFilesDir(), prefix + "-root");
+        File output = test.getTargetContext().getExternalFilesDir(null);
+        SharedPreferences settings = test.getTargetContext().getSharedPreferences("player_settings", 0);
+        SharedPreferences saves = test.getTargetContext().getSharedPreferences("opening_checkpoint_v1", 0);
+        Map<String, ?> oldSettings = new HashMap<>(settings.getAll());
+        Map<String, ?> oldSaves = new HashMap<>(saves.getAll());
+        Activity activity = null;
+        boolean ownsFixture = false;
+        Bundle result = new Bundle();
+        Bitmap[] frames = new Bitmap[3];
+        try {
+            require("prepare".equals(args.getString("stage", "prepare")), "Rotation audit is a single live fixture");
+            Files.createDirectory(root.toPath());
+            ownsFixture = true;
+            Files.write(new File(root, ".owner").toPath(), prefix.getBytes(StandardCharsets.UTF_8));
+            require(settings.edit().putInt("message_speed", 100).putInt("effect_speed", 0)
+                    .putBoolean("click_voice", false).commit(), "Cannot configure the original rotation rate");
+            activity = launch(test);
+            Activity current = activity;
+            File original = args.containsKey("audit_resource_root") ? new File(args.getString("audit_resource_root"))
+                    : (File) get(current, "gameRoot");
+            require(original.isDirectory(), "Rotation fixture resource root is missing");
+            populate(root, original, args);
+            field("gameRoot").set(current, root);
+            start(test, current);
+            await(test, current, () -> atText(current, "CO_01", 2278), 180_000);
+            long began = (Long) AfterScenario.main(test, () -> {
+                require(Long.valueOf(300).equals(invoke(current, "nativeEffectDuration", new Class<?>[]{long.class}, 300L)),
+                        "Effect 30 is not running at normal speed");
+                frames[0] = live(current).copy(Bitmap.Config.ARGB_8888, false);
+                long now = SystemClock.uptimeMillis();
+                require(((TextView) get(current, "subtitle")).performClick(), "Opening fixture text did not advance");
+                return now;
+            });
+
+            long[] sampled = new long[2];
+            long[] wait = {-1};
+            await(test, current, () -> {
+                if (!atText(current, COMPLETE_SCRIPT, 47) || !"During rotation".equals(text(current, "subtitle"))) return false;
+                Bitmap frame = live(current);
+                // The fixture makes no scene mutation across 64/65. Both endpoints
+                // are the opening picture. The active rotation is the only pixel change.
+                if (frame.sameAs(frames[0])) return false;
+                frames[1] = frame.copy(Bitmap.Config.ARGB_8888, false);
+                sampled[0] = SystemClock.uptimeMillis() - began;
+                wait[0] = waitId(current);
+                return true;
+            }, 60_000);
+            await(test, current, () -> {
+                require(atText(current, COMPLETE_SCRIPT, 47) && waitId(current) == wait[0]
+                        && "During rotation".equals(text(current, "subtitle")), "Rotation consumed its text input");
+                Bitmap frame = live(current);
+                if (!frame.sameAs(frames[0])) return false;
+                frames[2] = frame.copy(Bitmap.Config.ARGB_8888, false);
+                sampled[1] = SystemClock.uptimeMillis() - began;
+                return true;
+            }, 30_000);
+            clickText(test, current);
+            await(test, current, () -> atText(current, COMPLETE_SCRIPT, 116)
+                    && COMPLETE.equals(text(current, "subtitle")) && waitId(current) != wait[0], 30_000);
+            require((Boolean) AfterScenario.main(test, () -> live(current).sameAs(frames[2])),
+                    "The continued text did not retain the completed rotation target");
+            String[] labels = {"target-reference", "during-text", "settled"};
+            JSONObject evidence = new JSONObject().put("scope", "constructed fixture in copies of licensed archives")
+                    .put("capture_mode", 0).put("capture_pc", 0).put("effect_pc", 2)
+                    .put("effect", 30).put("effect_style", 0).put("effect_duration_ms", 300)
+                    .put("effect_secondary_ms", 0).put("effect_mode", 0).put("effect_callback", "")
+                    .put("during_script", COMPLETE_SCRIPT).put("during_resume_pc", 47).put("during_wait_id", wait[0])
+                    .put("intermediate_at_ms", sampled[0]).put("settled_at_ms", sampled[1])
+                    .put("continued_resume_pc", 116).put("final_matches_fixture_target", true);
+            for (int i = 0; i < labels.length; i++) {
+                evidence.put(labels[i] + "_hash", hash(frames[i]));
+                try (FileOutputStream stream = new FileOutputStream(new File(output, prefix + "-" + labels[i] + ".png"))) {
+                    require(frames[i].compress(Bitmap.CompressFormat.PNG, 100, stream), "Cannot write rotation frame");
+                }
+            }
+            Files.write(new File(output, prefix + ".json").toPath(), evidence.toString(2).getBytes(StandardCharsets.UTF_8));
+            result.putString("stream", "AUDIT iyo-rotation observed active text, an intermediate frame, completion and next text.\n");
+        } catch (Throwable error) {
+            result.putString("error", error.toString());
+            result.putString("stream", "FAILED: " + android.util.Log.getStackTraceString(error) + "\n");
+        } finally {
+            try {
+                for (Bitmap frame : frames) if (frame != null) frame.recycle();
+                if (activity != null) finish(test, activity);
+                AutoSaveMarkerScenario.restore(settings, oldSettings);
+                AutoSaveMarkerScenario.restore(saves, oldSaves);
+                if (ownsFixture) remove(root);
+            } catch (Throwable error) {
                 result.putString("error", error.toString());
                 result.putString("stream", result.getString("stream", "") + "CLEANUP FAILED: " + error + "\n");
             }

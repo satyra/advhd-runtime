@@ -571,3 +571,128 @@ fn movie_preparation_cancel_is_a_normal_stop() {
     ));
     assert!(canceled.get());
 }
+
+#[test]
+#[ignore = "requires licensed original archives; constructed long story"]
+fn unbounded_story_crosses_the_old_route_page_limit() {
+    let mut body = Vec::new();
+    for line in 0..8345 {
+        body.extend(text(line, "Story page"));
+    }
+    let f = fixture("long-story", body, None);
+    run(
+        &f,
+        ProbeScope {
+            extended_stop: 3301,
+            transferred_text_limit: None,
+            follow_script_transfers: true,
+            ..scope()
+        },
+        |_| {},
+        false,
+    );
+}
+
+#[test]
+#[ignore = "requires licensed original archives; original IYO movie operands"]
+fn iyo_movie_reaches_the_host_with_original_parameters() {
+    let f = fixture(
+        "iyo-movie",
+        b"\x35movie\0ED_02.cmv\0\x01\x01\x01\x3amovie\0\x00\x02".to_vec(),
+        None,
+    );
+    let prepared = Cell::new(false);
+    let played = Cell::new(false);
+    run(
+        &f,
+        scope(),
+        |e| match e {
+            SceneUpdate::MoviePrepare { resource } => {
+                assert_eq!(resource, "ED_02.cmv");
+                prepared.set(true);
+            }
+            SceneUpdate::MoviePlay { mode, last, .. } => {
+                assert!(prepared.get());
+                assert_eq!(mode, 2);
+                *last = Some(advhd_probe::Frame {
+                    width: 1280,
+                    height: 720,
+                    argb: vec![0xff102030_u32 as i32; 1280 * 720],
+                });
+                played.set(true);
+            }
+            _ => {}
+        },
+        false,
+    );
+    assert!(played.get());
+}
+
+#[test]
+#[ignore = "requires licensed original archives; original IYO asynchronous rotation operands"]
+fn iyo_rotation_continues_text_before_its_transition_finishes() {
+    let mut rotation = transition(0.3, 0);
+    rotation[1..3].copy_from_slice(&30_i16.to_le_bytes());
+    let f = fixture(
+        "iyo-rotation",
+        [
+            vec![0x64, 0],
+            rotation,
+            text(1, "During rotation"),
+            timer(b"after_rotation", 0.5),
+        ]
+        .concat(),
+        None,
+    );
+    let started = Cell::new(false);
+    let complete = Cell::new(false);
+    let during = Cell::new(false);
+    let samples = Cell::new(0);
+    let done = Cell::new(false);
+    assert!(!advhd_probe::run_opening_scene_probe_with_lazy_frames(
+        &f.files,
+        ProbeScope {
+            scene_phase_checkpoint_enabled: true,
+            ..scope()
+        },
+        |text, _, can_continue, _| {
+            let message = String::from_utf16(&text.markup.text).unwrap();
+            if message == "During rotation" {
+                assert!(started.get() && !complete.get() && can_continue);
+                during.set(true);
+            }
+            if message == "Audit complete" {
+                assert!(complete.get());
+                done.set(true);
+                return false;
+            }
+            true
+        },
+        |_| {},
+        |event| {
+            match event {
+                SceneUpdate::CapturedTransitionStart { effect, .. } => {
+                    assert!(matches!(
+                        effect,
+                        advhd_probe::CapturedTransition::RotationTrail
+                    ));
+                    started.set(true);
+                }
+                SceneUpdate::CapturedTransitionProgress {
+                    complete: finished,
+                    progress,
+                    ..
+                } => {
+                    if progress > 0.0 && progress < 1.0 {
+                        samples.set(samples.get() + 1);
+                    }
+                    complete.set(finished);
+                }
+                SceneUpdate::PollParallelText { advance, .. } => *advance = true,
+                _ => {}
+            }
+            true
+        },
+    ));
+    assert!(during.get() && done.get() && samples.get() > 0);
+}

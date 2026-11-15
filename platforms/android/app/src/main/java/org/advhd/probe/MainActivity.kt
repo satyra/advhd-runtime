@@ -190,6 +190,9 @@ class MainActivity : Activity() {
     private val dialogueHistory = mutableListOf<String>()
     private var currentSpeaker = ""
     private val restoredSounds = mutableMapOf<String, String>()
+    private val loopOrdinals = mutableMapOf<String, Int>()
+    private val replayedGainBases = mutableMapOf<String, Int>()
+    private var restoredAudio: AudioSceneCheckpoint? = null
     private val saves by lazy { getSharedPreferences("opening_checkpoint_v1", MODE_PRIVATE) }
     private fun annaCompletionKey() = "anna_completed:${sampleIdentity(0, "ANNA_1_11")}"
 
@@ -420,6 +423,7 @@ class MainActivity : Activity() {
                             if (key.startsWith("voice_character_")) edit.remove(key)
                         }
                         edit.apply()
+                        if (action == 318) refreshBgmCut()
                         audioVoices.filter { it.ready }.forEach(::applyVolume)
                         movie?.volume = movieVolume()
                         android.util.Log.d("AdvHDMenu", "Original P3 volume action=$action value=$volume")
@@ -538,7 +542,7 @@ class MainActivity : Activity() {
                                 val deleted = nativeDeleteAction(root, page, dataPage, 498, dataEditing, marked)
                                 val edit = saves.edit()
                                 for (index in deleted) {
-                                    for (field in listOf("pc", "script", "choices", "sample", "date", "preview", "thumbnail", "marker", "journal", "entry")) {
+                                    for (field in listOf("pc", "script", "choices", "sample", "date", "preview", "thumbnail", "marker", "journal", "entry", "gain_state")) {
                                         edit.remove(checkpointKey(index, field))
                                     }
                                 }
@@ -1043,6 +1047,16 @@ class MainActivity : Activity() {
             android.util.Log.d("AdvHDSave", "Checkpoint unavailable while callback replay is unsupported: slot=$slot script=$script pc=$pc")
             return
         }
+        val failedGainSlot = failedAudioLoops.entries.firstOrNull { it.value }?.key
+        if (failedGainSlot != null) {
+            status.text = "音源播放失败，无法保存音量状态：$failedGainSlot"
+            return
+        }
+        if (audioSlots.values.any { it.volumeAdjusted && it.starting }) {
+            status.text = "音源淡入期间的音量状态暂不可存档"
+            return
+        }
+        val gainState = captureAudioGain()
         val frame = if (checkpointRequiresJournal) checkNotNull(checkpointImage) else (background.drawable as BitmapDrawable).bitmap
         val thumbnail = Bitmap.createScaledBitmap(frame, 160, 90, true)
         val jpeg = ByteArrayOutputStream()
@@ -1064,7 +1078,7 @@ class MainActivity : Activity() {
             edit.putInt(checkpointKey(destination, "pc"), previousPc)
             edit.putLong(checkpointKey(destination, "date"), saves.getLong(checkpointKey(source, "date"), 0L))
             edit.putInt(checkpointKey(destination, "marker"), saves.getInt(checkpointKey(source, "marker"), 0))
-            for (field in listOf("script", "choices", "sample", "preview", "thumbnail", "journal", "entry")) {
+            for (field in listOf("script", "choices", "sample", "preview", "thumbnail", "journal", "entry", "gain_state")) {
                 edit.putString(checkpointKey(destination, field), saves.getString(checkpointKey(source, field), null))
             }
         }
@@ -1075,6 +1089,7 @@ class MainActivity : Activity() {
             .putString(checkpointKey(slot, "entry"), storyEntry)
             .putString(checkpointKey(slot, "choices"), choiceHistory)
             .putString(checkpointKey(slot, "journal"), if (checkpointRequiresJournal) checkpointJournal else "")
+            .putString(checkpointKey(slot, "gain_state"), gainState)
             .putString(checkpointKey(slot, "sample"), if (storyEntry == "S1:opening") sampleIdentity(pc, script) else storyResources)
             .putLong(checkpointKey(slot, "date"), System.currentTimeMillis())
             .putString(checkpointKey(slot, "preview"), preview)
@@ -1106,10 +1121,14 @@ class MainActivity : Activity() {
         try {
             val choices = saves.getString(checkpointKey(slot, "choices"), "").orEmpty()
             if (entry != "S1:opening" && savedSample.isNullOrEmpty()) throw IllegalStateException("后日谈存档缺少资源指纹")
-            startStory(pc, script, choices, saves.getInt(checkpointKey(slot, "marker"), 0), journal, entry, if (entry == "S1:opening") "" else savedSample!!, null)
+            val gain = AudioSceneCheckpoint.decode(saves.getString(checkpointKey(slot, "gain_state"), null))
+            startStory(pc, script, choices, saves.getInt(checkpointKey(slot, "marker"), 0), journal, entry,
+                if (entry == "S1:opening") "" else savedSample!!, null, gain)
             playSystemCue("qload")
         } catch (e: IllegalStateException) {
             status.text = "读档失败：${e.message}"
+        } catch (e: NumberFormatException) {
+            status.text = "读档失败：音量存档数字格式错误"
         }
     }
 
@@ -1225,6 +1244,13 @@ class MainActivity : Activity() {
         restoreMarker = 0
         dialogueHistory.clear()
         restoredSounds.clear()
+        loopOrdinals.clear()
+        replayedGainBases.clear()
+        restoredAudio = null
+        failedAudioLoops.clear()
+        registeredVoiceSlots.clear()
+        voiceOrdinals.clear()
+        bgmDuck = BgmDuckState(false, volumeSetting(318))
         lastVoiceEvent = null
         subtitle.isClickable = false
         saveButton.isEnabled = false
@@ -1247,8 +1273,11 @@ class MainActivity : Activity() {
     private fun startOpening(target: Int?, script: String, choices: String, marker: Int, journal: String) =
         startStory(target, script, choices, marker, journal, "S1:opening", "", null)
 
-    private fun startStory(target: Int?, script: String, choices: String, marker: Int, journal: String, entry: String, expectedResources: String, preservedAudio: AudioVoice?) {
+    private fun startStory(target: Int?, script: String, choices: String, marker: Int, journal: String, entry: String,
+                           expectedResources: String, preservedAudio: AudioVoice?,
+                           gain: AudioSceneCheckpoint? = null) {
         clearOpeningKeeping(preservedAudio)
+        restoredAudio = gain
         storyEntry = entry
         storyResources = ""
         restoringJournal = journal.isNotEmpty()
@@ -1281,11 +1310,34 @@ class MainActivity : Activity() {
         var ready = false
         var started = false
         var gain = 1f
+        var scriptBase = 1000
+        var sourceBase = 1000
+        var bgmDuck: BgmDuckState? = null
+        var starting = false
+        var loopIdentity: AudioSourceIdentity? = null
+        var volumeAdjusted = false
+        var pendingSavedGain: AudioGainCheckpoint? = null
+        var gainRamp: AudioGainRamp? = null
         var fade: ValueAnimator? = null
     }
 
     private val audioSlots = mutableMapOf<String, AudioVoice>()
     private val audioVoices = mutableSetOf<AudioVoice>()
+    private val failedAudioLoops = mutableMapOf<String, Boolean>()
+    private val registeredVoiceSlots = mutableMapOf<String, AudioSourceIdentity>()
+    private val voiceOrdinals = mutableMapOf<String, Int>()
+    private var bgmDuck = BgmDuckState(false, 1000)
+    private val audioGainTick = object : Runnable {
+        override fun run() {
+            val now = android.os.SystemClock.elapsedRealtime()
+            for (voice in audioVoices) {
+                if (voice.gainRamp == null) continue
+                sampleAudioGain(voice, now)
+                if (voice.ready) applyVolume(voice)
+            }
+            if (foreground && audioVoices.any { it.gainRamp != null }) handler.postDelayed(this, 16L)
+        }
+    }
     private var foreground = false
     private var activityResumed = false
     private fun playInBackground() = settings.getBoolean("play_in_background", true)
@@ -1303,9 +1355,6 @@ class MainActivity : Activity() {
         settings.getInt("voice_character_$character", volumeSetting(316))
 
     private fun applyVolume(voice: AudioVoice) {
-        val duck = if (voice.channel == 310 && audioVoices.any { it.spoken && it.started }) {
-            volumeSetting(318) / 1000f
-        } else 1f
         val channelBase = when (voice.channel) {
             316, 326 -> 1000
             else -> defaultVolume(voice.channel)
@@ -1313,11 +1362,124 @@ class MainActivity : Activity() {
         val channelVolume = if (voice.character == 0) volumeSetting(voice.channel)
             else characterVolume(voice.character)
         val gain = (voice.gain * (volumeSetting(308) / 1000f) *
-            (channelVolume.toFloat() / channelBase) * duck).coerceIn(0f, 1f)
+            (channelVolume.toFloat() / channelBase)).coerceIn(0f, 1f)
         val pan = if (!voice.associatedPan || settings.getBoolean("enable_pan", true)) voice.pan.coerceIn(-1000, 1000) / 1000f else 0f
         if (voice.sourceChannels == 1) {
             voice.player.setVolume(gain * 0.5f * (1f - pan), gain * 0.5f * (1f + pan))
         } else voice.player.setVolume(gain, gain)
+    }
+
+    private fun sampleAudioGain(voice: AudioVoice, now: Long) {
+        val ramp = voice.gainRamp ?: return
+        voice.gain = ramp.gainAt(now) / 1000f
+        if (ramp.elapsed(now) >= ramp.durationMs) {
+            voice.gainRamp = null
+            voice.sourceBase = ramp.target
+        }
+    }
+
+    private fun updateAudioGain(event: String) {
+        val fields = event.split('\t')
+        val slot = fields[1]
+        val scriptBase = fields[2].toInt()
+        val duration = fields[3].toLong()
+        if (restorePc != null) {
+            if (restoredSounds[slot]?.split('\t')?.get(5) == "-1") replayedGainBases[slot] = scriptBase
+            return
+        }
+        val voice = audioSlots[slot]
+        if (voice == null) {
+            if (slot in failedAudioLoops) failedAudioLoops[slot] = true
+            return
+        }
+        check(voice.loopIdentity != null) { "脚本音量调整不支持非循环音源：$slot" }
+        voice.volumeAdjusted = true
+        voice.scriptBase = scriptBase
+        val target = voice.bgmDuck?.target(scriptBase) ?: scriptBase
+        requestAudioGain(voice, target, duration)
+        android.util.Log.d("AdvHDAudio", "volume slot=$slot base=${voice.gainRamp?.base ?: voice.sourceBase} target=$target duration_ms=$duration")
+    }
+
+    private fun requestAudioGain(voice: AudioVoice, target: Int, duration: Long) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        resumeSavedAudioGain(voice, now)
+        if (voice.starting || duration == 0L) {
+            voice.gainRamp = null
+            voice.sourceBase = target
+            val fraction = voice.fade?.animatedFraction ?: 0f
+            voice.gain = if (!voice.starting) target / 1000f
+                else if (voice.fade != null) (fraction * target).toInt() / 1000f
+                else if (voice.gain == 0f) 0f else target / 1000f
+            if (voice.ready) applyVolume(voice)
+        } else {
+            val base = voice.gainRamp?.baseForRetarget(now, duration) ?: voice.sourceBase
+            voice.gainRamp = AudioGainRamp(base, target, duration, now)
+            voice.gain = base / 1000f
+            handler.removeCallbacks(audioGainTick)
+            if (foreground) audioGainTick.run()
+        }
+    }
+
+    private fun resumeSavedAudioGain(voice: AudioVoice, now: Long) {
+        val saved = voice.pendingSavedGain ?: return
+        voice.pendingSavedGain = null
+        val target = voice.bgmDuck?.target(saved.scriptBase) ?: saved.scriptBase
+        voice.sourceBase = saved.restoredBase(target)
+        voice.gain = voice.sourceBase / 1000f
+        voice.gainRamp = saved.restore(now, target)
+    }
+
+    private fun captureAudioGain(): String {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val gains = audioSlots.filterValues(::tracksAudioGain).mapValues { (_, voice) ->
+            val saved = voice.pendingSavedGain
+            val target = voice.bgmDuck?.target(voice.scriptBase) ?: voice.scriptBase
+            val base = saved?.restoredBase(target) ?: voice.sourceBase
+            val ramp = saved?.restore(now, target) ?: voice.gainRamp
+            AudioGainCheckpoint.sample(checkNotNull(voice.loopIdentity), base, ramp, now,
+                voice.scriptBase, voice.bgmDuck, voice.volumeAdjusted)
+        }
+        return AudioSceneCheckpoint(bgmDuck, registeredVoiceSlots, gains).encode()
+    }
+
+    private fun tracksAudioGain(voice: AudioVoice): Boolean =
+        voice.volumeAdjusted || (voice.loopIdentity != null && voice.bgmDuck != null && !voice.starting &&
+            (voice.bgmDuck?.active == true || voice.gainRamp != null || voice.pendingSavedGain != null))
+
+    private fun playRestoredSounds() {
+        val saved = restoredAudio
+        val gains = saved?.gains.orEmpty()
+        val explicit = gains.filterValues { it.explicit }.mapValues { (_, gain) -> gain.scriptBase }
+        check(replayedGainBases == explicit) {
+            "读档音量状态缺失或脚本值不符：脚本=$replayedGainBases 存档=$explicit"
+        }
+        for ((slot, gain) in gains) {
+            val fields = checkNotNull(restoredSounds[slot]).split('\t')
+            check(fields[5] == "-1" && AudioSourceIdentity.fromPlay(fields, loopOrdinals.getValue(slot)) == gain.audio) {
+                "读档音量音源身份不符：$slot"
+            }
+        }
+        val sounds = restoredSounds.toMap()
+        val replayedVoices = mutableMapOf<String, AudioSourceIdentity>()
+        for ((slot, event) in sounds) {
+            val fields = event.split('\t')
+            if (fields[2] == "Voice.arc") {
+                replayedVoices[slot] = AudioSourceIdentity.fromPlay(fields, voiceOrdinals.getValue(slot))
+            }
+        }
+        val voices = saved?.voices ?: replayedVoices
+        for ((slot, voice) in voices) {
+            check(replayedVoices[slot] == voice) { "读档语音音源身份不符：$slot" }
+        }
+        val rate = volumeSetting(318)
+        bgmDuck = BgmDuckState(rate != 1000 && (saved?.duck?.active ?: voices.isNotEmpty()), rate)
+        restoredSounds.clear()
+        replayedGainBases.clear()
+        restoredAudio = null
+        for ((slot, sound) in sounds) {
+            if (slot !in replayedVoices || slot in voices) playAudio(sound, restored = true, savedGain = gains[slot])
+        }
+        registeredVoiceSlots.putAll(voices)
     }
 
     private fun updateAudioPan(event: String) {
@@ -1341,8 +1503,22 @@ class MainActivity : Activity() {
         lastVoiceEvent?.let { if (it.split('\t')[1] == slot) lastVoiceEvent = updateSaved(it) }
     }
 
+    private fun setBgmDuck(active: Boolean) {
+        val duck = BgmDuckState(active, volumeSetting(318))
+        if (bgmDuck == duck) return
+        bgmDuck = duck
+        for ((slot, voice) in audioSlots) {
+            val previous = voice.bgmDuck ?: continue
+            val duration = duck.transitionMs(previous, voice.starting) ?: continue
+            val target = duck.target(voice.scriptBase)
+            requestAudioGain(voice, target, duration)
+            voice.bgmDuck = duck
+            android.util.Log.d("AdvHDAudio", "duck slot=$slot active=${duck.active} rate=${duck.rate} target=$target duration_ms=$duration")
+        }
+    }
+
     private fun refreshBgmCut() {
-        audioVoices.filter { it.channel == 310 && it.ready }.forEach(::applyVolume)
+        if (registeredVoiceSlots.isNotEmpty()) setBgmDuck(volumeSetting(318) != 1000)
     }
 
     private fun movieVolume(): Float = (volumeSetting(308) / 1000f) * (volumeSetting(314) / 1000f)
@@ -1351,23 +1527,59 @@ class MainActivity : Activity() {
         val fade = voice.fade
         voice.fade = null
         fade?.cancel()
-        audioSlots.values.remove(voice)
+        voice.gainRamp = null
+        val slot = audioSlots.entries.firstOrNull { it.value === voice }?.key
+        if (slot != null) {
+            audioSlots.remove(slot)
+            registeredVoiceSlots.remove(slot)
+        }
         audioVoices.remove(voice)
         voice.player.release()
-        if (voice.spoken && voice.started) refreshBgmCut()
     }
 
     private fun releaseAudio() {
+        handler.removeCallbacks(audioGainTick)
         audioVoices.toList().forEach(::releaseVoice)
     }
 
-    private fun playAudio(event: String, systemCue: Boolean = false, previewCharacter: Int = 0) {
+    private fun audioPlaybackFailed(slot: String, voice: AudioVoice, what: Int, extra: Int) {
+        if (audioSlots[slot] === voice && voice.loopIdentity != null) {
+            failedAudioLoops[slot] = tracksAudioGain(voice)
+        }
+        releaseVoice(voice)
+        status.text = "音频播放失败（$what/$extra）"
+    }
+
+    private fun playScriptAudio(event: String) {
+        val fields = event.split('\t')
+        val slot = fields[1]
+        val voice = if (fields[2] == "Voice.arc") {
+            val ordinal = (voiceOrdinals[slot] ?: 0) + 1
+            voiceOrdinals[slot] = ordinal
+            AudioSourceIdentity.fromPlay(fields, ordinal)
+        } else null
+        playAudio(event)
+        if (restorePc != null) return
+        if (voice != null) registeredVoiceSlots[slot] = voice
+        if ((fields[2] == "Voice.arc" || fields[2] == "Se.arc") && volumeSetting(318) != 1000) {
+            setBgmDuck(true)
+        }
+    }
+
+    private fun playAudio(event: String, systemCue: Boolean = false, previewCharacter: Int = 0,
+                          restored: Boolean = false, savedGain: AudioGainCheckpoint? = null) {
         val fields = event.split('\t')
         val slot = fields[1]
         val archive = fields[2]
         val music = archive == "Bgm.arc"
         val repeats = fields[5].toInt()
+        if (!systemCue) failedAudioLoops.remove(slot)
+        if (repeats == -1 && !systemCue && !restored) {
+            loopOrdinals[slot] = (loopOrdinals[slot] ?: 0) + 1
+        }
         if (!systemCue && restorePc != null) {
+            restoredSounds.remove(slot)
+            replayedGainBases.remove(slot)
             if (music || archive == "Voice.arc" || repeats == -1) {
                 restoredSounds[slot] = event
             }
@@ -1389,6 +1601,17 @@ class MainActivity : Activity() {
         }
         val voice = AudioVoice(player, archive == "Voice.arc", channel,
             if (previewCharacter != 0) previewCharacter else if (channel == 316) nativeVoiceCharacter(slot) else 0)
+        val fadeTicks = if (savedGain == null) fields[7].toLong() else 0L
+        val delayTicks = if (savedGain == null) fields[8].toLong() else 0L
+        voice.loopIdentity = if (repeats == -1 && !systemCue) AudioSourceIdentity.fromPlay(fields, loopOrdinals.getValue(slot)) else null
+        voice.scriptBase = savedGain?.scriptBase ?: fields[6].toInt()
+        voice.bgmDuck = if (music) bgmDuck else null
+        val target = voice.bgmDuck?.target(voice.scriptBase) ?: voice.scriptBase
+        voice.sourceBase = savedGain?.restoredBase(target) ?: target
+        voice.volumeAdjusted = savedGain?.explicit == true
+        voice.pendingSavedGain = savedGain
+        voice.starting = fadeTicks != 0L || delayTicks != 0L
+        voice.gain = if (fadeTicks == 0L) voice.sourceBase / 1000f else 0f
         voice.pan = fields[9].toInt()
         voice.sourceChannels = fields[10].toInt()
         voice.associatedPan = fields[11] == "1"
@@ -1404,17 +1627,15 @@ class MainActivity : Activity() {
         player.isLooping = repeats == -1
         player.setOnPreparedListener {
             voice.ready = true
-            val base = fields[6].toInt()
-            val fadeTicks = fields[7].toLong()
-            val delayTicks = fields[8].toLong()
-            voice.gain = if (fadeTicks == 0L) base / 1000f else 0f
+            val now = android.os.SystemClock.elapsedRealtime()
+            resumeSavedAudioGain(voice, now)
+            sampleAudioGain(voice, now)
             applyVolume(voice)
             if (fadeTicks == 0L && delayTicks == 0L) {
                 voice.started = true
                 if (foreground) it.start()
-                if (voice.spoken) refreshBgmCut()
             } else {
-                val fade = ValueAnimator.ofInt(0, base).apply {
+                val fade = ValueAnimator.ofFloat(0f, 1f).apply {
                     startDelay = delayTicks
                     duration = fadeTicks
                     interpolator = LinearInterpolator()
@@ -1422,17 +1643,26 @@ class MainActivity : Activity() {
                         override fun onAnimationStart(animation: Animator) {
                             voice.started = true
                             if (foreground) player.start()
-                            if (voice.spoken) refreshBgmCut()
+                        }
+                        override fun onAnimationEnd(animation: Animator) {
+                            if (voice.fade === animation) {
+                                voice.fade = null
+                                voice.starting = false
+                            }
                         }
                     })
                     addUpdateListener { animation ->
-                        voice.gain = (animation.animatedValue as Int) / 1000f
+                        voice.gain = (animation.animatedFraction * voice.sourceBase).toInt() / 1000f
                         applyVolume(voice)
                     }
                 }
                 voice.fade = fade
                 fade.start()
                 if (!foreground) fade.pause()
+            }
+            if (voice.gainRamp != null && foreground) {
+                handler.removeCallbacks(audioGainTick)
+                audioGainTick.run()
             }
         }
         var remainingReplays = repeats
@@ -1446,8 +1676,7 @@ class MainActivity : Activity() {
             }
         }
         player.setOnErrorListener { _, what, extra ->
-            releaseVoice(voice)
-            status.text = "音频播放失败（$what/$extra）"
+            audioPlaybackFailed(slot, voice, what, extra)
             true
         }
         player.prepareAsync()
@@ -1456,14 +1685,28 @@ class MainActivity : Activity() {
 
     private fun stopAudio(event: String) {
         val fields = event.split('\t')
+        failedAudioLoops.remove(fields[1])
+        registeredVoiceSlots.remove(fields[1])
         restoredSounds.remove(fields[1])
+        replayedGainBases.remove(fields[1])
         val voice = audioSlots.remove(fields[1]) ?: return
         val fadeMillis = fields[2].toLong()
         if (fadeMillis == 0L) {
             releaseVoice(voice)
             return
         }
-        voice.fade?.cancel()
+        val now = android.os.SystemClock.elapsedRealtime()
+        resumeSavedAudioGain(voice, now)
+        // The device's start/stop envelope takes ownership of the source gain.
+        voice.gainRamp?.let { ramp ->
+            voice.sourceBase = ramp.target
+            voice.gain = ramp.target / 1000f
+            voice.gainRamp = null
+        }
+        val previousFade = voice.fade
+        voice.fade = null
+        voice.starting = false
+        previousFade?.cancel()
         val fade = ValueAnimator.ofFloat(voice.gain, 0f).apply {
             duration = fadeMillis
             interpolator = LinearInterpolator()
@@ -1539,9 +1782,7 @@ class MainActivity : Activity() {
         applyNativeFrame()
         if (!restoringJournal && restoreMarker == 0 && restorePc == pc && restoreScript == script) {
             restorePc = null
-            val sounds = restoredSounds.values.toList()
-            restoredSounds.clear()
-            sounds.forEach { playAudio(it) }
+            playRestoredSounds()
         }
         if (autosave) writeCheckpoint(201, pc, script, options.joinToString(" / ") { it[1] }, automatic = true)
         waitId = null
@@ -1585,6 +1826,7 @@ class MainActivity : Activity() {
             if (!running) return
             var hadEvent = false
             try {
+                if (restorePc == null && bgmDuck.active && registeredVoiceSlots.isEmpty()) setBgmDuck(false)
                 val event = nativePoll()
                 hadEvent = event.isNotEmpty()
                 if (hadEvent) {
@@ -1606,7 +1848,8 @@ class MainActivity : Activity() {
                             if (values[3].toBooleanStrict()) speaker.visibility = android.view.View.INVISIBLE
                             android.util.Log.d("AdvHDWindow", event)
                         }
-                        "A" -> playAudio(event)
+                        "A" -> playScriptAudio(event)
+                        "AV" -> updateAudioGain(event)
                         "P" -> updateAudioPan(event)
                         "N" -> {
                             currentSpeaker = event.substringAfter('\t')
@@ -1648,9 +1891,7 @@ class MainActivity : Activity() {
                             if (!restoringJournal && restoreMarker == fields[4].toInt() && restorePc == pc && restoreScript == script) {
                                 restorePc = null
                                 restoreMarker = 0
-                                val sounds = restoredSounds.values.toList()
-                                restoredSounds.clear()
-                                sounds.forEach { playAudio(it) }
+                                playRestoredSounds()
                             }
                             if (fields[3].toBooleanStrict()) {
                                 writeCheckpoint(201, pc, script, "自动存档 · $script PC$pc", automatic = true, marker = fields[4].toInt())
@@ -1714,11 +1955,7 @@ class MainActivity : Activity() {
                             }
                             if (!restoringJournal) restorePc = null
                             if (speaker.text.toString() != currentSpeaker) speaker.text = currentSpeaker
-                            if (!restoringJournal) {
-                                val pendingSounds = restoredSounds.values.toList()
-                                restoredSounds.clear()
-                                pendingSounds.forEach { playAudio(it) }
-                            }
+                            if (!restoringJournal && target != null) playRestoredSounds()
                             currentPc = pc
                             currentScript = script
                             noteDisplayedPage(pc)
@@ -1906,9 +2143,7 @@ class MainActivity : Activity() {
                             restoringJournal = false
                             restorePc = null
                             restoreMarker = 0
-                            val sounds = restoredSounds.values.toList()
-                            restoredSounds.clear()
-                            sounds.forEach { playAudio(it) }
+                            playRestoredSounds()
                             scheduleAutomaticAdvance()
                         }
                         "Q" -> {
@@ -1951,7 +2186,7 @@ class MainActivity : Activity() {
                             clearOpening()
                             titleBackground = returnedTitle
                             showTitle()
-                            status.text = if (annaCompleted) "安娜线已通关" else "AdvHD · 开场"
+                            status.text = "AdvHD · 标题"
                             loadButton.isEnabled = true
                             return
                         }
@@ -2243,7 +2478,7 @@ class MainActivity : Activity() {
                 messageMenuReady = true
                 menu.visibility = android.view.View.GONE
                 showTitle()
-                if (saves.getBoolean(annaCompletionKey(), false)) status.text = "安娜线已通关"
+                status.text = "AdvHD · 标题"
             } catch (e: IllegalStateException) {
                 status.text = "原版标题画面加载失败：${e.message}"
             }
@@ -2403,6 +2638,8 @@ class MainActivity : Activity() {
         movie?.foreground = true
         crossfade?.resume()
         titleEntrance?.resume()
+        handler.removeCallbacks(audioGainTick)
+        audioGainTick.run()
         for (voice in audioVoices.toList()) {
             if (voice.ready && voice.started) voice.player.start()
             voice.fade?.resume()
@@ -2430,6 +2667,7 @@ class MainActivity : Activity() {
         crossfade?.pause()
         titleEntrance?.pause()
         handler.removeCallbacks(automaticAdvance)
+        handler.removeCallbacks(audioGainTick)
         for (voice in audioVoices) {
             voice.fade?.pause()
             if (voice.ready && voice.started) voice.player.pause()

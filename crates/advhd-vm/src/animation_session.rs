@@ -470,8 +470,8 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             })
             .map(|(key, _)| key.clone())
             .collect();
-        // Native type-2 selection removes only its timer. A non-blocking
-        // transition remains alive; attribute/PNA cross-selection is unverified.
+        // Native type-2 selection removes only its timer. The separately
+        // verified scale selection also leaves its nonblocking transition alive.
         let async_timer_only =
             matches!(timer, Some((InputConsumer::Timer(_), _, _))) && selected.is_empty();
         let unsupported_context = if self.pending_text.is_some() {
@@ -486,7 +486,11 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             Some("message window")
         } else if self.pending_capture.is_some() {
             Some("scene capture")
-        } else if self.transition.waiting || (self.transition_active() && !async_timer_only) {
+        } else if self.transition.waiting
+            || (self.transition_active()
+                && !async_timer_only
+                && !self.can_interrupt_additive_flash_scale(scene, &selected))
+        {
             Some("transition")
         } else if self.has_pending_shake_wait()
             || self
@@ -514,6 +518,46 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
             }
         }
         Ok(true)
+    }
+
+    fn can_interrupt_additive_flash_scale<P, S>(
+        &self,
+        scene: &SceneState<StandardGraphic<P>, S>,
+        selected: &[AnimationKey],
+    ) -> bool {
+        let [key] = selected else { return false };
+        if !self.async_additive_flash_running()
+            || self.callback_active_context()
+            || self.has_pending_timer_wait()
+            || self.has_pending_pna_wait()
+            || self.animations.waiting.as_deref() != Some(selected)
+        {
+            return false;
+        }
+        let program = self.control.program;
+        let Ok(index) = program.index(self.control.pc) else {
+            return false;
+        };
+        let [.., start, next] = &program.instructions[..=index] else {
+            return false;
+        };
+        if (start.opcode, next.opcode) != (0x48, 0x57) {
+            return false;
+        }
+        let start = AnimationWaitParameters::parse(start.operands).expect("validated 48 layout");
+        (
+            start.repeat_override,
+            start.wait_mode,
+            start.flag,
+            start.callback,
+        ) == (0, 2, 0, &[])
+            && scene.layers.get(&key.layer).is_some_and(|layer| {
+                layer.payload.kind == crate::GraphicKind::Standard
+                    && layer
+                        .payload
+                        .animations
+                        .is_running_iyo_scale(&key.animation)
+            })
     }
 
     fn check_animation_input<P, S, E>(
@@ -1279,7 +1323,7 @@ mod tests {
             true
         }
         fn effect_available(&self, index: u16) -> bool {
-            index == 0
+            matches!(index, 0 | 22)
         }
         fn select_transition(&mut self, _: u16, _: u8) -> Result<(), ()> {
             Ok(())
@@ -1300,6 +1344,108 @@ mod tests {
         let speaker_pc = bytes.len();
         bytes.extend([0x15, 0, 0]);
         (bytes, transition_pc, speaker_pc)
+    }
+
+    #[test]
+    fn iyo_scale_input_finishes_only_property_wait_under_additive_flash() {
+        // IYO_12 1B8C5/1B90B/1B938/1B94C with the two indirect scales resolved.
+        let mut bytes =
+            b"\x65\x16\0\0\0\0\x40\x40\0\0\0\0\0\0\x47st01\0effect01\0\x02\0\x02\0".to_vec();
+        let displacement = f32::from_bits(0xbd4cccc0);
+        for value in [displacement, displacement, 0.0, 0.0, 3.0, 0.0] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend(b"\0\0\x48st01\0effect01\0\0\0\x02\0\0");
+        let next_batch = bytes.len();
+        bytes.extend(b"\x57st01\0\0\0");
+        let program = NativeProgram::decode(&bytes, 4).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let mut host = AsyncInputTransitionHost::default();
+        vm.step_transition(
+            &mut host,
+            crate::TransitionSettings {
+                speed: 0,
+                first_tick_cap: 16,
+            },
+        )
+        .unwrap();
+        let mut scene = input_scene();
+        let layer_name: Vec<_> = "st01".encode_utf16().collect();
+        let mut layer = scene.layers[&vec![1]].clone();
+        scene.clear_all_layers();
+        layer.payload.animations = crate::PositionAnimationBank::default();
+        layer.payload.vectors[2] = [1.05, 1.05, 1.0];
+        assert!(scene.insert_layer(layer_name.clone(), layer).is_ok());
+        let resolve = |bytes: &[u8]| Ok::<_, ()>(bytes.iter().copied().map(u16::from).collect());
+        for _ in 0..2 {
+            vm.step_animation(&mut scene, resolve, || Ok(())).unwrap();
+        }
+        for _ in 0..140 {
+            assert!(!vm.advance_transition(16).completion_event);
+            assert_eq!(vm.advance_animations(&mut scene, 16, 16, -1), 0);
+        }
+        let progress = vm.transition_progress();
+        let scale = scene.layers[&layer_name].payload.vectors[2];
+        let token = vm.pending_animation_input().unwrap();
+        let mut unsupported = vm.clone();
+        let mut unsupported_scene = scene.clone();
+        unsupported_scene
+            .layers
+            .get_mut(&layer_name)
+            .unwrap()
+            .payload
+            .animations
+            .register_channels(
+                "effect01".encode_utf16().collect(),
+                5,
+                &[0.25],
+                AnimationCurve::Decelerating,
+                3000,
+                0,
+            )
+            .unwrap();
+        assert!(matches!(
+            unsupported.interrupt_animation_waits(&mut unsupported_scene, token),
+            Err(AnimationError::UnsupportedInputContext {
+                context: "transition",
+                ..
+            })
+        ));
+        assert_eq!(unsupported.pending_animation_input(), Some(token));
+        assert_eq!(unsupported.transition_progress(), progress);
+        assert!(vm.interrupt_animation_waits(&mut scene, token).unwrap());
+        assert!(!vm.interrupt_animation_waits(&mut scene, token).unwrap());
+        assert_eq!(vm.animation_input_generation(), 1);
+        assert_eq!(scene.layers[&layer_name].payload.vectors[2], scale);
+        assert_eq!(vm.transition_progress(), progress);
+        assert!(vm.has_pending_animation_wait());
+        assert!(!vm.transition_wait_blocks_dispatch());
+        assert_eq!(vm.control.pc, next_batch);
+        assert_eq!(vm.advance_animations(&mut scene, 16, 16, -1), 1);
+        assert_eq!(scene.layers[&layer_name].payload.vectors[2], [1.0; 3]);
+        let mut finished = Vec::new();
+        assert_eq!(
+            vm.consume_animation_events(|layer, animation, context| {
+                finished.push((layer.to_vec(), animation.to_vec(), context));
+                Ok::<_, ()>(())
+            })
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            finished,
+            [(layer_name, "effect01".encode_utf16().collect(), -1)]
+        );
+        assert!(!vm.has_pending_animation_wait());
+        assert!(!vm.advance_transition(16).completion_event);
+        assert!(vm.transition_progress().unwrap() > progress.unwrap());
+        assert!(!vm.consume_transition_completion(&mut host, true));
+        assert!(matches!(
+            vm.step_animation(&mut scene, resolve, || Ok(())).unwrap(),
+            ScriptStepOutcome::Control(StepOutcome::Advanced { opcode: 0x57, .. })
+        ));
+        assert!(vm.advance_transition(744).completion_event);
+        assert!(vm.consume_transition_completion(&mut host, true));
     }
     fn start_async_input_transition(
         vm: &mut NativeScriptVm<'_, '_>,
