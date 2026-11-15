@@ -56,7 +56,7 @@ class MainActivity : Activity() {
     private external fun nativeChoose(pc: Int, id: Int)
     private external fun nativeForeground(foreground: Boolean)
     private external fun nativePoll(): String
-    private external fun nativeTakeFrame(): IntArray
+    private external fun nativeTakeFrame(reuse: IntArray?): IntArray
     private external fun nativeSavePhase(id: Long, slot: Int, epoch: Long)
     private external fun nativePruneSnapshots(cacheRoot: String, liveRecords: String)
     private external fun nativeCacheSnapshot(id: Long, script: String, pc: Int, marker: Int, choices: String, journal: String, entry: String, resources: String, cacheRecord: String)
@@ -180,8 +180,12 @@ class MainActivity : Activity() {
     private var restoringJournal = false
     private var ownsNativeSession = false
     private var nativeSessionId = 0L
+    // Only synchronous presentation borrows this array. Drawable/checkpoints
+    // own their pixels; captures and title handoffs request independent arrays.
+    private var frameScratch: IntArray? = null
 
     private fun stopOwnedSession() {
+        frameScratch = null
         poll.resetBatch()
         if (restorePc != null) currentPc = null
         discardRestore()
@@ -2065,7 +2069,8 @@ class MainActivity : Activity() {
         Bitmap.createBitmap(pixels, 2, pixels[0], pixels[0], pixels[1], Bitmap.Config.ARGB_8888)
 
     private fun applyNativeFrame(): IntArray {
-        val pixels = nativeTakeFrame()
+        val pixels = nativeTakeFrame(frameScratch)
+        frameScratch = pixels
         val current = background.drawable as? SceneFrameDrawable
         if (current != null && current.bitmap.width == pixels[0] && current.bitmap.height == pixels[1]) {
             current.update(pixels)
@@ -2189,9 +2194,17 @@ class MainActivity : Activity() {
                 // A restore batch shares the exact live event handler. Yield
                 // between events after 4 ms so input/cancellation stays responsive.
                 val batchDeadline = android.os.SystemClock.elapsedRealtimeNanos() + 4_000_000L
+                var drainMetadata: Boolean
                 do {
                     val event = nextEvent()
                     hadEvent = event.isNotEmpty()
+                    // These commands carry no frame or input boundary. Keep their
+                    // order, but do not spend a whole display interval on each
+                    // gain/pan/window update ahead of the corresponding image.
+                    drainMetadata = when (event.substringBefore('\t')) {
+                        "P", "AV", "WF", "N" -> true
+                        else -> false
+                    }
                     if (hadEvent) {
                         restoreProfile?.let { profile ->
                             val type = event.substringBefore('\t')
@@ -2273,7 +2286,7 @@ class MainActivity : Activity() {
                                 android.util.Log.d("AdvHDSave", "Automatic marker script=$script pc=$pc save=${fields[3]}")
                             }
                             "K" -> showStoryChoices(event)
-                            "C" -> capturedFrame = nativeBitmap(nativeTakeFrame())
+                            "C" -> capturedFrame = nativeBitmap(nativeTakeFrame(null))
                             "VCANCEL" -> {
                                 clearCrossfade()
                                 capturedFrame = null
@@ -2550,7 +2563,7 @@ class MainActivity : Activity() {
                             }
                             "RG" -> {
                                 check(restorePc == null) { "读档未到达存档位置即返回场景回想" }
-                                val returnedTitle = nativeBitmap(nativeTakeFrame())
+                                val returnedTitle = nativeBitmap(nativeTakeFrame(null))
                                 clearOpening()
                                 titleBackground = returnedTitle
                                 showTitleWithMusic(false)
@@ -2560,7 +2573,7 @@ class MainActivity : Activity() {
                             }
                             "R" -> {
                                 check(restorePc == null) { "读档未到达存档位置即返回标题" }
-                                val returnedTitle = nativeBitmap(nativeTakeFrame())
+                                val returnedTitle = nativeBitmap(nativeTakeFrame(null))
                                 val annaCompleted = event.substringAfter('\t').toBooleanStrict()
                                 if (annaCompleted) saves.edit().putBoolean(annaCompletionKey(), true).apply()
                                 clearOpening()
@@ -2586,7 +2599,7 @@ class MainActivity : Activity() {
                             else -> error("Unknown native event")
                         }
                     }
-                } while (batch != null && android.os.SystemClock.elapsedRealtimeNanos() < batchDeadline)
+                } while (running && (batch != null || drainMetadata) && android.os.SystemClock.elapsedRealtimeNanos() < batchDeadline)
             } catch (e: Exception) {
                 resetBatch()
                 finishRestoreProfile("poll_failed")

@@ -515,7 +515,37 @@ pub fn run_opening_scene_probe_with_audio(
 
 /// Scene frames are composed only when requested by the host. Hosts may
 /// suppress intermediate pictures and pacing during checkpoint replay.
+pub enum TransitionPresentation<'a> {
+    Masked {
+        progress: f32,
+    },
+    Captured {
+        progress: f32,
+    },
+    Zoom {
+        render: &'a dyn Fn() -> Frame,
+    },
+    Frame {
+        render: &'a dyn Fn() -> Frame,
+    },
+    MaskedTarget {
+        progress: f32,
+        render: &'a dyn Fn() -> Frame,
+    },
+    CapturedTarget {
+        progress: f32,
+        render: &'a dyn Fn() -> Frame,
+    },
+}
+
 pub enum SceneUpdate<'a> {
+    /// Optional samples between existing scene publications.
+    /// Never a script event, journal observation/decision, clock tick or draw RNG
+    /// sample. The host may omit these while replaying or catching up.
+    TransitionPresentation {
+        pc: usize,
+        presentation: TransitionPresentation<'a>,
+    },
     /// Optional optimization boundary; not a WS2 effect or journal decision.
     SnapshotOpportunity {
         script: &'a str,
@@ -830,6 +860,64 @@ struct AnimationInputContext<'a> {
     phase: Option<(bool, Option<ScenePhaseTransition>)>,
     mixed: bool,
     finish_render: Option<&'a dyn Fn(Frame) -> Frame>,
+}
+
+/// No controller update, random draw or retained scene state belongs to this
+/// optional presentation path. Active shake and named effects keep old cadence.
+fn present_read_only_scene(
+    pc: usize,
+    noise: &advhd_vm::noise::NamedEffects,
+    shake: Option<&advhd_vm::SceneShake>,
+    presentation: TransitionPresentation<'_>,
+    update: &mut impl FnMut(SceneUpdate<'_>) -> bool,
+) -> bool {
+    if noise.effects().is_empty() && !shake.is_some_and(|shake| shake.active()) {
+        update(SceneUpdate::TransitionPresentation { pc, presentation })
+    } else {
+        true
+    }
+}
+
+/// Keep the original one-in-four publications, including the unique completion,
+/// distinct from additional read-only host samples at the intervening ticks.
+fn present_blocking_transition_tick(
+    pc: usize,
+    tick_index: u64,
+    complete: bool,
+    presentation_only_allowed: bool,
+    presentation: TransitionPresentation<'_>,
+    update: &mut impl FnMut(SceneUpdate<'_>) -> bool,
+) -> bool {
+    if tick_index % 4 == 3 || complete {
+        update(match presentation {
+            TransitionPresentation::Masked { progress } => SceneUpdate::MaskedProgress {
+                pc,
+                progress,
+                complete,
+                target: None,
+                finish_render: None,
+            },
+            TransitionPresentation::Captured { progress } => {
+                SceneUpdate::CapturedTransitionProgress {
+                    pc,
+                    progress,
+                    complete,
+                    target: None,
+                    finish_render: None,
+                }
+            }
+            TransitionPresentation::Zoom { render } => SceneUpdate::Motion { pc, render },
+            TransitionPresentation::Frame { .. }
+            | TransitionPresentation::MaskedTarget { .. }
+            | TransitionPresentation::CapturedTarget { .. } => {
+                unreachable!("not a blocking transition sample")
+            }
+        })
+    } else if presentation_only_allowed {
+        update(SceneUpdate::TransitionPresentation { pc, presentation })
+    } else {
+        true
+    }
 }
 
 /// Publish a stable, replayable wait boundary before polling its input. The
@@ -1869,6 +1957,26 @@ fn run_scene_probe_impl(
                     },
                 };
                 if !update(event) {
+                    return false;
+                }
+            } else {
+                // The ordinary publication above owns draw RNG, last_shake,
+                // retained transition targets and journal observations. Between
+                // those boundaries only sample the current deterministic scene.
+                let pc = transition.pc;
+                let progress = vm.transition_progress().expect("active transition clock");
+                let render = || render_scene(scene, noise, host, pc);
+                let presentation = match transition.kind {
+                    AsyncTransitionKind::Captured(_) => TransitionPresentation::CapturedTarget {
+                        progress,
+                        render: &render,
+                    },
+                    AsyncTransitionKind::Masked => TransitionPresentation::MaskedTarget {
+                        progress,
+                        render: &render,
+                    },
+                };
+                if !present_read_only_scene(pc, noise, vm.scene_shake(), presentation, update) {
                     return false;
                 }
             }
@@ -4745,6 +4853,17 @@ fn run_scene_probe_impl(
                         if !update(frame) {
                             return false;
                         }
+                    } else if async_scene_transition.is_none() {
+                        let render = || render_scene(&scene, &noise_effects, &host, location.pc);
+                        if !present_read_only_scene(
+                            location.pc,
+                            &noise_effects,
+                            vm.scene_shake(),
+                            TransitionPresentation::Frame { render: &render },
+                            &mut update,
+                        ) {
+                            return false;
+                        }
                     }
                     if !advance_scene_transition(
                         &mut vm,
@@ -5128,6 +5247,10 @@ fn run_scene_probe_impl(
                 ScriptStepOutcome::WaitingForTransition
             );
             assert!(!vm.consume_transition_completion(&mut host, true));
+            // Additional samples must not add shake draws or advance named
+            // noise/rain. Ordinary publications retain their existing policy.
+            let presentation_only_allowed = noise_effects.effects().is_empty()
+                && !vm.scene_shake().is_some_and(|shake| shake.active());
             let mut completed = false;
             for tick_index in 0u64.. {
                 if !update(SceneUpdate::PollCancellation) {
@@ -5137,38 +5260,28 @@ fn run_scene_probe_impl(
                     return false;
                 }
                 let tick = vm.advance_transition(16);
-                if masked_effect.is_some()
-                    && (tick_index % 4 == 3 || tick.completion_event)
-                    && !update(SceneUpdate::MaskedProgress {
-                        pc: location.pc,
-                        progress: vm.transition_progress().unwrap_or(1.0),
-                        complete: tick.completion_event,
-                        target: None,
-                        finish_render: None,
-                    })
-                {
-                    return false;
-                }
-                if captured_effect.is_some()
-                    && (tick_index % 4 == 3 || tick.completion_event)
-                    && !update(SceneUpdate::CapturedTransitionProgress {
-                        pc: location.pc,
-                        progress: vm.transition_progress().unwrap_or(1.0),
-                        complete: tick.completion_event,
-                        target: None,
-                        finish_render: None,
-                    })
-                {
-                    return false;
-                }
-                if zoom && (tick_index % 4 == 3 || tick.completion_event) {
-                    let scale = 1.0 + 9.0 * (1.0 - vm.transition_progress().unwrap_or(1.0));
-                    let render =
-                        || render_scene(&scene, &noise_effects, &host, location.pc).zoomed(scale);
-                    if !update(SceneUpdate::Motion {
-                        pc: location.pc,
-                        render: &render,
-                    }) {
+                let progress = vm.transition_progress().unwrap_or(1.0);
+                let scale = 1.0 + 9.0 * (1.0 - progress);
+                let render =
+                    || render_scene(&scene, &noise_effects, &host, location.pc).zoomed(scale);
+                let presentation = if masked_effect.is_some() {
+                    Some(TransitionPresentation::Masked { progress })
+                } else if captured_effect.is_some() {
+                    Some(TransitionPresentation::Captured { progress })
+                } else if zoom {
+                    Some(TransitionPresentation::Zoom { render: &render })
+                } else {
+                    None
+                };
+                if let Some(presentation) = presentation {
+                    if !present_blocking_transition_tick(
+                        location.pc,
+                        tick_index,
+                        tick.completion_event,
+                        presentation_only_allowed,
+                        presentation,
+                        &mut update,
+                    ) {
                         return false;
                     }
                 }
@@ -7672,6 +7785,557 @@ mod scene_story_tests {
                 "SCENE_COMPLETE selection={selection} pages={} returned={returned}",
                 pages.get()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod blocking_transition_presentation_tests {
+    use super::*;
+    use advhd_vm::{
+        NativeControlVm, NativeProgram, NativeScriptVm, TransitionCompletionHost, TransitionHost,
+        TransitionSettings, VmSnapshot,
+    };
+    use std::cell::Cell;
+
+    #[derive(Default)]
+    struct Host {
+        completions: usize,
+    }
+    impl TransitionCompletionHost for Host {
+        fn clear_transition_capture(&mut self) {}
+        fn has_mos(&mut self) -> bool {
+            false
+        }
+        fn notify_mos(&mut self, _: bool) {}
+        fn reset_special_layers(&mut self) {
+            self.completions += 1;
+        }
+    }
+    impl TransitionHost for Host {
+        type Error = ();
+        fn prepare_transition_resources(&mut self) -> Result<(), ()> {
+            Ok(())
+        }
+        fn capture_present(&self) -> bool {
+            true
+        }
+        fn effect_available(&self, _: u16) -> bool {
+            true
+        }
+        fn select_transition(&mut self, _: u16, _: u8) -> Result<(), ()> {
+            Ok(())
+        }
+        fn clear_captured_layer(&mut self) {}
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Trace {
+        ordinary: Vec<(u64, u32, bool)>,
+        additional: Vec<(u64, u32)>,
+        snapshots: Vec<Vec<u8>>,
+        render_calls: usize,
+        ticks: u64,
+        completed: bool,
+    }
+
+    fn run(duration: u32, delay: u32, kind: u8, additional: bool, cancel_at: Option<u64>) -> Trace {
+        let mut bytes = vec![0x65, 0, 0, 0];
+        bytes.extend((duration as f32 / 1000.0).to_le_bytes());
+        bytes.extend((delay as f32 / 1000.0).to_le_bytes());
+        bytes.extend([1, 0]);
+        let program = NativeProgram::decode(&bytes, 4)
+            .unwrap()
+            .with_origin("fixture".into());
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let mut host = Host::default();
+        vm.step_transition(
+            &mut host,
+            TransitionSettings {
+                speed: 0,
+                first_tick_cap: 16,
+            },
+        )
+        .unwrap();
+        let render_calls = Cell::new(0);
+        let mut result = Trace {
+            ordinary: vec![],
+            additional: vec![],
+            snapshots: vec![],
+            render_calls: 0,
+            ticks: 0,
+            completed: false,
+        };
+        // These are the real shake RNG and named-effect state used by Probe.
+        // Presentation has no access to mutable state and must leave their bytes exact.
+        let effects = ScenePhaseEffects {
+            mixed: true,
+            staged_capture: true,
+            random: 0x8173a423,
+            last_shake: None,
+            capture_verified: true,
+        };
+        let noise = advhd_vm::noise::NamedEffects::default();
+        let rng_before = state_codec::encode(&(&effects, &noise)).unwrap();
+        for tick_index in 0..1000u64 {
+            let tick = vm.advance_transition(16);
+            let progress = vm.transition_progress().unwrap_or(1.0);
+            let expected_bits = progress.to_bits();
+            let scale = 1.0 + 9.0 * (1.0 - progress);
+            let render = || {
+                render_calls.set(render_calls.get() + 1);
+                let mut frame = Frame::black(1, 1);
+                frame.argb[0] = scale.to_bits() as i32;
+                frame
+            };
+            let presentation = match kind {
+                0 => TransitionPresentation::Masked { progress },
+                1 => TransitionPresentation::Captured { progress },
+                2 => TransitionPresentation::Zoom { render: &render },
+                _ => unreachable!(),
+            };
+            let before = state_codec::encode(&VmSnapshot::capture(&vm).unwrap()).unwrap();
+            let keep_running = present_blocking_transition_tick(
+                99,
+                tick_index,
+                tick.completion_event,
+                additional,
+                presentation,
+                &mut |event| {
+                    match event {
+                        SceneUpdate::MaskedProgress {
+                            pc,
+                            progress,
+                            complete,
+                            target,
+                            finish_render,
+                        }
+                        | SceneUpdate::CapturedTransitionProgress {
+                            pc,
+                            progress,
+                            complete,
+                            target,
+                            finish_render,
+                        } => {
+                            assert_eq!(pc, 99);
+                            assert!(target.is_none() && finish_render.is_none());
+                            assert_eq!(progress.to_bits(), expected_bits);
+                            result
+                                .ordinary
+                                .push((tick_index, progress.to_bits(), complete));
+                        }
+                        SceneUpdate::Motion { pc, render } => {
+                            assert_eq!(pc, 99);
+                            assert_eq!(render().argb[0] as u32, scale.to_bits());
+                            result.ordinary.push((
+                                tick_index,
+                                expected_bits,
+                                tick.completion_event,
+                            ));
+                        }
+                        SceneUpdate::TransitionPresentation { pc, presentation } => {
+                            assert_eq!(pc, 99);
+                            assert!(tick_index % 4 != 3 && !tick.completion_event);
+                            match presentation {
+                                TransitionPresentation::Masked { progress }
+                                | TransitionPresentation::Captured { progress } => {
+                                    assert_eq!(progress.to_bits(), expected_bits)
+                                }
+                                TransitionPresentation::Zoom { render } => {
+                                    assert_eq!(render().argb[0] as u32, scale.to_bits())
+                                }
+                                TransitionPresentation::Frame { .. }
+                                | TransitionPresentation::MaskedTarget { .. }
+                                | TransitionPresentation::CapturedTarget { .. } => {
+                                    panic!("unexpected async presentation in blocking test")
+                                }
+                            }
+                            result.additional.push((tick_index, expected_bits));
+                            if cancel_at == Some(tick_index) {
+                                return false;
+                            }
+                        }
+                        _ => panic!("unexpected non-presentation event"),
+                    }
+                    true
+                },
+            );
+            let after = state_codec::encode(&VmSnapshot::capture(&vm).unwrap()).unwrap();
+            assert_eq!(before, after, "presentation modified VM/clock state");
+            assert_eq!(
+                state_codec::encode(&(&effects, &noise)).unwrap(),
+                rng_before
+            );
+            result.snapshots.push(after);
+            result.ticks += 1;
+            if !keep_running {
+                break;
+            }
+            if tick.completion_event {
+                result.completed = true;
+                assert!(vm.consume_transition_completion(&mut host, true));
+                assert!(!vm.consume_transition_completion(&mut host, true));
+                assert!(!vm.advance_transition(16).completion_event);
+                break;
+            }
+        }
+        assert_eq!(host.completions, usize::from(result.completed));
+        result.render_calls = render_calls.get();
+        result
+    }
+
+    #[test]
+    fn extra_samples_preserve_old_events_vm_clock_rng_and_unique_completion() {
+        for kind in 0..3 {
+            for duration in [1, 16, 32, 64, 65, 97, 700] {
+                for delay in [0, 33] {
+                    let old = run(duration, delay, kind, false, None);
+                    let new = run(duration, delay, kind, true, None);
+                    assert!(old.completed && new.completed);
+                    assert_eq!(old.ordinary, new.ordinary);
+                    assert_eq!(old.snapshots, new.snapshots);
+                    assert_eq!(old.ticks, new.ticks);
+                    assert_eq!(new.ordinary.iter().filter(|event| event.2).count(), 1);
+                    assert_eq!(
+                        new.ordinary.len() + new.additional.len(),
+                        new.ticks as usize
+                    );
+                    if kind == 2 {
+                        assert_eq!(old.render_calls, old.ordinary.len());
+                        assert_eq!(new.render_calls, new.ticks as usize);
+                    } else {
+                        assert_eq!((old.render_calls, new.render_calls), (0, 0));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn additional_sample_cancellation_stops_before_any_completion_or_further_tick() {
+        for kind in 0..3 {
+            let stopped = run(700, 0, kind, true, Some(1));
+            assert_eq!(stopped.ticks, 2);
+            assert!(!stopped.completed);
+            assert!(stopped.ordinary.is_empty());
+            assert_eq!(stopped.additional.len(), 2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod read_only_scene_presentation_tests {
+    use super::*;
+    use advhd_vm::{
+        NativeControlVm, NativeProgram, NativeScriptVm, SceneLayer, SceneState, StandardGraphic,
+        TransitionCompletionHost, TransitionHost, TransitionSettings, VmSnapshot,
+    };
+
+    #[derive(Default)]
+    struct Host;
+    impl TransitionCompletionHost for Host {
+        fn clear_transition_capture(&mut self) {}
+        fn has_mos(&mut self) -> bool {
+            false
+        }
+        fn notify_mos(&mut self, _: bool) {}
+        fn reset_special_layers(&mut self) {}
+    }
+    impl TransitionHost for Host {
+        type Error = ();
+        fn prepare_transition_resources(&mut self) -> Result<(), ()> {
+            Ok(())
+        }
+        fn capture_present(&self) -> bool {
+            true
+        }
+        fn effect_available(&self, _: u16) -> bool {
+            true
+        }
+        fn select_transition(&mut self, _: u16, _: u8) -> Result<(), ()> {
+            Ok(())
+        }
+        fn clear_captured_layer(&mut self) {}
+    }
+
+    fn scene() -> SceneState<StandardGraphic<()>, ()> {
+        let mut scene = SceneState::default();
+        assert!(scene
+            .insert_layer(
+                "layer".encode_utf16().collect(),
+                SceneLayer {
+                    associated_name: vec![],
+                    payload: StandardGraphic {
+                        kind: advhd_vm::GraphicKind::Standard,
+                        pna: None,
+                        identity: advhd_vm::GraphicIdentity {
+                            archive: vec![],
+                            resource: vec![]
+                        },
+                        enabled: true,
+                        option: 1,
+                        association_mode: 0,
+                        vectors: [[0.; 3], [0.; 3], [1.; 3]],
+                        color: [1.; 4],
+                        source_rect: None,
+                        effects: vec![],
+                        payload: (),
+                        secondary_mask: None,
+                        secondary_mask_offset: [0.; 2],
+                        animations: Default::default(),
+                    }
+                }
+            )
+            .is_ok());
+        scene
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Trace {
+        ordinary: Vec<(u64, u32, [u32; 2], bool)>,
+        additional: Vec<(u64, u32, [u32; 2])>,
+        state: Vec<Vec<u8>>,
+        completed: bool,
+    }
+
+    fn run(kind: u8, additional: bool, cancel_at: Option<u64>) -> Trace {
+        let mut bytes = vec![];
+        if kind != 0 {
+            bytes.extend([0x65, 0, 0, 0]);
+            bytes.extend(0.097f32.to_le_bytes());
+            bytes.extend(0.0f32.to_le_bytes());
+            bytes.extend([0, 0]);
+        }
+        bytes.extend(b"\x47layer\0motion\0\x01\0\x02\0");
+        for value in [10.0f32, 20.0, 0.0, 0.0, 0.097] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend([0, 0]);
+        bytes.extend(0.0f32.to_le_bytes());
+        bytes.extend(b"\x48layer\0motion\0\0\0\x02\0\0\x57layer\0\0\0");
+        let program = NativeProgram::decode(&bytes, 8)
+            .unwrap()
+            .with_origin("fixture".into());
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let mut host = Host;
+        if kind != 0 {
+            vm.step_transition(
+                &mut host,
+                TransitionSettings {
+                    speed: 0,
+                    first_tick_cap: 16,
+                },
+            )
+            .unwrap();
+        }
+        let mut scene = scene();
+        for _ in 0..2 {
+            vm.step_animation(
+                &mut scene,
+                |bytes| Ok::<_, ()>(bytes.iter().copied().map(u16::from).collect()),
+                || Ok(()),
+            )
+            .unwrap();
+        }
+        let noise = advhd_vm::noise::NamedEffects::default();
+        let mut phase = ScenePhaseEffects {
+            mixed: true,
+            staged_capture: true,
+            random: 0x8173a423,
+            last_shake: Some(advhd_vm::SceneShakeFrame::Transform {
+                offset: [3., 4.],
+                scale: [1.; 2],
+            }),
+            capture_verified: true,
+        };
+        let mut result = Trace {
+            ordinary: vec![],
+            additional: vec![],
+            state: vec![],
+            completed: false,
+        };
+        for tick in 0..100u64 {
+            let count = vm.advance_animations(&mut scene, 16, 16, -1);
+            let complete = if kind == 0 {
+                count != 0
+            } else {
+                vm.advance_transition(16).completion_event
+            };
+            let progress = vm.transition_progress().unwrap_or(1.0);
+            let vector = scene
+                .layer(&"layer".encode_utf16().collect::<Vec<_>>())
+                .unwrap()
+                .payload
+                .vectors[0];
+            let expected = [vector[0].to_bits(), vector[1].to_bits()];
+            let render = || {
+                let mut frame = Frame::black(2, 1);
+                frame.argb = expected.map(|bits| bits as i32).to_vec();
+                frame
+            };
+            let ordinary = tick % 4 == 3 || complete;
+            if ordinary {
+                phase.draw(&vm);
+                result
+                    .ordinary
+                    .push((tick, progress.to_bits(), expected, complete));
+            }
+            let snapshot = || {
+                state_codec::encode(&(VmSnapshot::capture(&vm).unwrap(), &scene, &phase, &noise))
+                    .unwrap()
+            };
+            let before = snapshot();
+            let keep_running = if !ordinary && additional {
+                let presentation = match kind {
+                    0 => TransitionPresentation::Frame { render: &render },
+                    1 => TransitionPresentation::MaskedTarget {
+                        progress,
+                        render: &render,
+                    },
+                    2 => TransitionPresentation::CapturedTarget {
+                        progress,
+                        render: &render,
+                    },
+                    _ => unreachable!(),
+                };
+                present_read_only_scene(99, &noise, vm.scene_shake(), presentation, &mut |event| {
+                    let SceneUpdate::TransitionPresentation { pc, presentation } = event else {
+                        panic!("not presentation-only")
+                    };
+                    assert_eq!(pc, 99);
+                    let (actual_progress, render) = match presentation {
+                        TransitionPresentation::Frame { render } => (progress, render),
+                        TransitionPresentation::MaskedTarget { progress, render }
+                        | TransitionPresentation::CapturedTarget { progress, render } => {
+                            (progress, render)
+                        }
+                        _ => panic!("unexpected presentation kind"),
+                    };
+                    assert_eq!(actual_progress.to_bits(), progress.to_bits());
+                    let actual: Vec<_> = render().argb.iter().map(|pixel| *pixel as u32).collect();
+                    assert_eq!(actual, expected);
+                    result
+                        .additional
+                        .push((tick, actual_progress.to_bits(), expected));
+                    cancel_at != Some(tick)
+                })
+            } else {
+                true
+            };
+            let after = snapshot();
+            assert_eq!(
+                after, before,
+                "sample changed VM/scene/phase RNG/last_shake/noise"
+            );
+            result.state.push(after);
+            if !keep_running {
+                break;
+            }
+            if complete {
+                result.completed = true;
+                assert_eq!(
+                    vm.consume_animation_events(|_, _, _| Ok::<_, ()>(()))
+                        .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    vm.consume_animation_events(|_, _, _| Ok::<_, ()>(()))
+                        .unwrap(),
+                    0
+                );
+                if kind != 0 {
+                    assert!(vm.consume_transition_completion(&mut host, true));
+                    assert!(!vm.consume_transition_completion(&mut host, true));
+                    assert!(!vm.advance_transition(16).completion_event);
+                }
+                break;
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn async_target_and_attribute_samples_preserve_ordinary_events_and_all_runtime_bytes() {
+        for kind in 0..3 {
+            let old = run(kind, false, None);
+            let new = run(kind, true, None);
+            assert!(old.completed && new.completed);
+            assert_eq!(old.ordinary, new.ordinary);
+            assert_eq!(old.state, new.state);
+            assert_eq!(new.ordinary.iter().filter(|event| event.3).count(), 1);
+            assert_eq!(new.ordinary.len() + new.additional.len(), new.state.len());
+            assert_ne!(
+                new.additional[0].2, new.additional[1].2,
+                "target is not the live same-tick scene"
+            );
+            let canceled = run(kind, true, Some(1));
+            assert!(!canceled.completed);
+            assert_eq!(canceled.state.len(), 2);
+            assert!(canceled.ordinary.is_empty());
+        }
+    }
+
+    fn film_noise() -> advhd_vm::noise::NamedEffects {
+        let mut bytes = b"\x56film\0\x05\x01\0".to_vec();
+        for value in [0.0f32, 0., 0., 0., 0., 0., 1., 1., 1., 1., 0.] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.push(1);
+        for value in [0.0f32, 1., 1., 1.] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend(b"\x01\0\0layer\0\0\0layer\0\0");
+        bytes.extend(0.0f32.to_le_bytes());
+        let program = NativeProgram::decode(&bytes, 2).unwrap();
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let mut noise = advhd_vm::noise::NamedEffects::default();
+        vm.step_noise(&mut noise, |bytes| {
+            bytes.iter().copied().map(u16::from).collect()
+        })
+        .unwrap();
+        noise
+    }
+
+    #[test]
+    fn active_shake_or_named_noise_reject_extra_samples_without_drawing_or_changing_rng() {
+        let empty = advhd_vm::noise::NamedEffects::default();
+        let noise = film_noise();
+        let shake = advhd_vm::SceneShake::new(2, [2.; 2], 32, 16).unwrap();
+        let mut inactive = shake.clone();
+        assert!(!inactive.advance(16));
+        assert!(inactive.advance(16));
+        for kind in 0..3 {
+            for (effects, shake, allowed) in [
+                (&empty, None, true),
+                (&empty, Some(&inactive), true),
+                (&empty, Some(&shake), false),
+                (&noise, None, false),
+                (&noise, Some(&inactive), false),
+            ] {
+                let before = state_codec::encode(&(effects, shake)).unwrap();
+                let render = || panic!("guard must not evaluate a render closure");
+                let presentation = match kind {
+                    0 => TransitionPresentation::Frame { render: &render },
+                    1 => TransitionPresentation::MaskedTarget {
+                        progress: 0.25,
+                        render: &render,
+                    },
+                    2 => TransitionPresentation::CapturedTarget {
+                        progress: 0.25,
+                        render: &render,
+                    },
+                    _ => unreachable!(),
+                };
+                let mut calls = 0;
+                let keep_running =
+                    present_read_only_scene(99, effects, shake, presentation, &mut |_| {
+                        calls += 1;
+                        false
+                    });
+                assert_eq!(calls, usize::from(allowed));
+                assert_eq!(keep_running, !allowed);
+                assert_eq!(state_codec::encode(&(effects, shake)).unwrap(), before);
+            }
         }
     }
 }

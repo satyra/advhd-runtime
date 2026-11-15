@@ -23,6 +23,8 @@ public final class SaveRotationInstrumentation extends Instrumentation {
     @Override public void onCreate(Bundle arguments) { super.onCreate(arguments); this.arguments = arguments; start(); }
 
     @Override public void onStart() {
+        if (arguments != null && arguments.containsKey("frame_transport")) { FrameTransportScenario.run(this, arguments); return; }
+        if (arguments != null && arguments.containsKey("motion_pacing")) { MotionPacingScenario.run(this, arguments); return; }
         if (arguments != null && arguments.containsKey("host_load")) { HostStateLoadScenario.run(this, arguments); return; }
         if (arguments != null && arguments.containsKey("host_state")) { HostStateScenario.run(this, arguments); return; }
         if (arguments != null && arguments.containsKey("transition_restore")) { TransitionInputRestoreScenario.run(this, arguments); return; }

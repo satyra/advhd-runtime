@@ -72,7 +72,7 @@ final class MovieLifecycleScenario {
             try {
                 evidence.put("passed", failure == null);
                 if (failure != null) evidence.put("error", android.util.Log.getStackTraceString(failure));
-                File output = new File(test.getTargetContext().getExternalFilesDir(null), "round119-movie-lifecycle.json");
+                File output = new File(test.getTargetContext().getExternalFilesDir(null), args.getString("movie_lifecycle_prefix", "round119-movie-lifecycle") + ".json");
                 Files.write(output.toPath(), evidence.toString(2).getBytes(StandardCharsets.UTF_8));
             } catch (Exception reportError) {
                 if (failure == null) failure = reportError;

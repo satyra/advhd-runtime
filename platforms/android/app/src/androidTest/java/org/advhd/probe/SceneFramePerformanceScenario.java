@@ -199,7 +199,7 @@ final class SceneFramePerformanceScenario {
         require(Arrays.equals(actual,Arrays.copyOfRange(pixels,2,pixels.length)),"Synthetic CPU image mismatch");
     }
 
-    private static final class Metrics implements AutoCloseable {
+    static final class Metrics implements AutoCloseable {
         final Window window;
         final HandlerThread thread = new HandlerThread("AdvHDFrameMetricsQA");
         final long[][] rows = new long[4096][14];

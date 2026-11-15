@@ -1405,6 +1405,62 @@ fn start(
                             .send((journal.borrow().unavailable_snapshot_event(), None))
                             .is_ok();
                     }
+                    if let advhd_probe::SceneUpdate::TransitionPresentation { pc, presentation } =
+                        &update
+                    {
+                        // Read-only samples between historical presentation boundaries.
+                        // Never add identities or skip decisions to old replay journals.
+                        if replaying.get()
+                            || journal_restore.get()
+                            || events.quiet.get()
+                            || !pacing.present_idle(false)
+                        {
+                            return true;
+                        }
+                        let started = Instant::now();
+                        let frame = match presentation {
+                            advhd_probe::TransitionPresentation::Masked { progress } => {
+                                let (effect, previous, next, mask) = masked_transition
+                                    .as_ref()
+                                    .expect("masked transition started");
+                                previous.compose_masked_transition(next, mask, *effect, *progress)
+                            }
+                            advhd_probe::TransitionPresentation::Captured { progress } => {
+                                let (effect, previous, next) = captured_transition
+                                    .as_ref()
+                                    .expect("captured transition started");
+                                previous.compose_transition(next, *effect, *progress)
+                            }
+                            advhd_probe::TransitionPresentation::Zoom { render }
+                            | advhd_probe::TransitionPresentation::Frame { render } => render(),
+                            advhd_probe::TransitionPresentation::MaskedTarget {
+                                progress,
+                                render,
+                            } => {
+                                let (effect, previous, _, mask) = masked_transition
+                                    .as_ref()
+                                    .expect("masked transition started");
+                                // The extra target is local. Historical publications
+                                // alone update the retained target/capture state.
+                                previous.compose_masked_transition(
+                                    &render(),
+                                    mask,
+                                    *effect,
+                                    *progress,
+                                )
+                            }
+                            advhd_probe::TransitionPresentation::CapturedTarget {
+                                progress,
+                                render,
+                            } => {
+                                let (effect, previous, _) = captured_transition
+                                    .as_ref()
+                                    .expect("captured transition started");
+                                previous.compose_transition(&render(), *effect, *progress)
+                            }
+                        };
+                        return send_motion(*pc, frame, started, None);
+                    }
                     let animation_event = matches!(
                         &update,
                         advhd_probe::SceneUpdate::AnimationWait { .. }
@@ -1474,6 +1530,9 @@ fn start(
                         | advhd_probe::SceneUpdate::UnstartedCapturedTransition { .. }
                         | advhd_probe::SceneUpdate::TransitionCanceled { .. } => {
                             unreachable!("phase handled before journal event")
+                        }
+                        advhd_probe::SceneUpdate::TransitionPresentation { .. } => {
+                            unreachable!("presentation handled before journal observation")
                         }
                         advhd_probe::SceneUpdate::WindowOpacity { .. } => events
                             .send((window_command.borrow().as_ref().unwrap().clone(), None))
@@ -2434,6 +2493,7 @@ fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
         GalleryFlags { .. } => unreachable!("gallery progress has no journal identity"),
         TextPageConsumed => unreachable!("text effect has no journal identity"),
         AnimationInputAccepted => unreachable!("input effect has no journal identity"),
+        TransitionPresentation { .. } => unreachable!("presentation has no journal identity"),
         ParallelSkip(_) => unreachable!("E6 skip is recorded as a host decision"),
         PollCancellation => unreachable!("cancellation poll has no journal identity"),
         UnstartedCapturedTransition { .. } => {
@@ -3164,6 +3224,7 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeMenu(
 pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeTakeFrame(
     mut env: JNIEnv,
     _: JObject,
+    reuse: JIntArray,
 ) -> jintArray {
     let result = (|| -> Result<jintArray, String> {
         let frame = session()
@@ -3174,7 +3235,21 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeTakeFrame(
             .frame
             .take()
             .ok_or("No frame for event")?;
-        frame_array(&mut env, frame)
+        let length = i32::try_from(frame.argb.len() + 2).map_err(|error| error.to_string())?;
+        if !reuse.is_null()
+            && env
+                .get_array_length(&reuse)
+                .map_err(|error| error.to_string())?
+                == length
+        {
+            env.set_int_array_region(&reuse, 0, &[frame.width as i32, frame.height as i32])
+                .map_err(|error| error.to_string())?;
+            env.set_int_array_region(&reuse, 2, &frame.argb)
+                .map_err(|error| error.to_string())?;
+            Ok(reuse.into_raw())
+        } else {
+            frame_array(&mut env, frame)
+        }
     })();
     match result {
         Ok(array) => array,

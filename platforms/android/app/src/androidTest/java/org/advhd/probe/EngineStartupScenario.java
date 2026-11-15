@@ -8,6 +8,8 @@ import android.graphics.Bitmap;
 import android.graphics.drawable.BitmapDrawable;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.widget.ImageView;
 import android.widget.TextView;
 import java.io.File;
@@ -30,13 +32,48 @@ final class EngineStartupScenario {
         boolean loading = phase.equals("load") || journalLoad || cancel;
         int loadSlot = journalLoad ? 90 : Integer.parseInt(args.getString("engine_slot", "1"));
         JSONArray samples = new JSONArray(); long started = 0;
+        Bitmap[] targetBoundary = {null};
+        Throwable[] boundaryFailure = {null};
+        long[] boundaryNs = {0};
+        Integer[] targetPc = {null};
+        ImageView[] drawView = {null};
+        TextView[] statusView = {null};
+        TextWatcher[] statusWatcher = {null};
+        String targetScript = saves.getString(loadSlot == 1 ? "script" : "slot_" + loadSlot + "_script", "CO_01");
         try {
             activity = test.startActivitySync(new Intent(test.getTargetContext(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             Activity a = activity;
             AfterScenario.await(() -> (Boolean) AfterScenario.main(test, () -> AfterScenario.get(AfterScenario.get(a,"titleMenu"),"inputEnabled")),120000);
             started = SystemClock.elapsedRealtime();
             AfterScenario.main(test, () -> {
-                if (loading) AfterScenario.invoke(a,"loadCheckpoint",new Class<?>[]{int.class},loadSlot);
+                if (loading) {
+                    targetPc[0] = (Integer) AfterScenario.invoke(a, "checkpointPc", new Class<?>[]{int.class}, loadSlot);
+                    AfterScenario.require(targetPc[0] != null, "Missing checkpoint slot " + loadSlot);
+                    drawView[0] = (ImageView) AfterScenario.get(a, "background");
+                    statusView[0] = (TextView) AfterScenario.get(a, "status");
+                    statusWatcher[0] = new TextWatcher() {
+                        @Override public void beforeTextChanged(CharSequence text, int start, int count, int after) {}
+                        @Override public void onTextChanged(CharSequence text, int start, int before, int count) {}
+                        @Override public void afterTextChanged(Editable text) {
+                            if (targetBoundary[0] != null || boundaryFailure[0] != null) return;
+                            try {
+                                String status = text.toString();
+                                // T applies its native frame before setting this status. Copy in
+                                // that synchronous boundary, before a later M can replace it.
+                                if (!status.startsWith("真实脚本")
+                                    || !targetPc[0].equals(AfterScenario.get(a, "currentPc"))
+                                    || !targetScript.equals(AfterScenario.get(a, "currentScript"))) return;
+                                if (!(drawView[0].getDrawable() instanceof BitmapDrawable)) return;
+                                Bitmap source = ((BitmapDrawable) drawView[0].getDrawable()).getBitmap();
+                                targetBoundary[0] = source.copy(Bitmap.Config.ARGB_8888, false);
+                                AfterScenario.require(targetBoundary[0] != null, "Cannot copy target status boundary");
+                                boundaryNs[0] = System.nanoTime();
+                            } catch (Throwable error) { boundaryFailure[0] = error; }
+                            }
+                    };
+                    statusView[0].addTextChangedListener(statusWatcher[0]);
+                    AfterScenario.invoke(a,"loadCheckpoint",new Class<?>[]{int.class},loadSlot);
+                }
                 else AfterScenario.invoke(a,"startGame",new Class<?>[]{});
                 return null;
             });
@@ -56,7 +93,7 @@ final class EngineStartupScenario {
                         int[] p=new int[1280*720];b.getPixels(p,0,1280,0,0,1280,720);
                         int white=0;for(int x:p)if((x&0xffffff)==0xffffff)white++;
                         r.put("hash",java.util.Arrays.hashCode(p));r.put("white",white);
-                        if(!r.getBoolean("restoring")&&r.getString("status").startsWith("真实脚本")) {
+                        if(!loading&&!r.getBoolean("restoring")&&r.getString("status").startsWith("真实脚本")) {
                             java.nio.ByteBuffer bytes=java.nio.ByteBuffer.allocate(p.length*4).order(java.nio.ByteOrder.LITTLE_ENDIAN);
                             bytes.asIntBuffer().put(p);observedFrame[0]=bytes.array();
                         }
@@ -83,17 +120,23 @@ final class EngineStartupScenario {
                     pages++;
                     if(pages==1) {
                         if (loading) {
-                            AfterScenario.awaitCheckpoint(test, a);
+                            AfterScenario.await(() -> (Boolean) AfterScenario.main(test, () -> {
+                                if (boundaryFailure[0] != null) throw new AssertionError("Target status boundary capture failed", boundaryFailure[0]);
+                                String status = ((TextView) AfterScenario.get(a, "status")).getText().toString();
+                                AfterScenario.require(!status.contains("失败") && !status.contains("Probe failed"), status);
+                                return targetBoundary[0] != null;
+                            }), Math.max(1, deadline - SystemClock.elapsedRealtime()));
                             observedFrame[0] = (byte[]) AfterScenario.main(test, () -> {
-                                AfterScenario.require(pc.equals(AfterScenario.get(a, "currentPc")), "Checkpoint advanced before frozen target capture");
-                                Bitmap boundary = AfterScenario.checkpointFrame(a);
+                                Bitmap boundary = targetBoundary[0];
                                 int[] pixels = new int[boundary.getWidth() * boundary.getHeight()];
                                 boundary.getPixels(pixels, 0, boundary.getWidth(), 0, 0, boundary.getWidth(), boundary.getHeight());
                                 java.nio.ByteBuffer bytes = java.nio.ByteBuffer.allocate(pixels.length * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN);
                                 bytes.asIntBuffer().put(pixels);
-                                row.put("raw_source", AfterScenario.get(a, "checkpointImage") != null ? "checkpointImage-frozen-T" : "checkpointFrame-background-at-T");
-                                row.put("raw_pc", AfterScenario.get(a, "currentPc"));
-                                row.put("raw_script", AfterScenario.get(a, "currentScript"));
+                                row.put("raw_source", "target-status-boundary-copy");
+                                row.put("raw_pc", targetPc[0]);
+                                row.put("raw_script", targetScript);
+                                row.put("raw_boundary_ns", boundaryNs[0]);
+                                row.put("raw_hash", java.util.Arrays.hashCode(pixels));
                                 row.put("raw_width", boundary.getWidth()).put("raw_height", boundary.getHeight());
                                 return bytes.array();
                             });
@@ -139,7 +182,14 @@ final class EngineStartupScenario {
             result.putString("stream","FAILED: "+android.util.Log.getStackTraceString(error));result.putString("error",error.toString());
         } finally {
             try(FileOutputStream out=new FileOutputStream(new File(test.getTargetContext().getExternalFilesDir(null),prefix+".json"))) {out.write(samples.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));}catch(Exception e){result.putString("error",e.toString());}
-            if(activity!=null){Activity a=activity;test.runOnMainSync(a::finish);test.waitForIdleSync();}
+            if(activity!=null){Activity a=activity;AfterScenario.main(test,()->{
+                try {
+                    if(statusView[0]!=null&&statusWatcher[0]!=null)
+                        statusView[0].removeTextChangedListener(statusWatcher[0]);
+                    if(targetBoundary[0]!=null)targetBoundary[0].recycle();
+                }finally{a.finish();}
+                return null;
+            });test.waitForIdleSync();}
             AutoSaveMarkerScenario.restore(settings,oldSettings);
             if(!journalPrepare||result.containsKey("error"))AutoSaveMarkerScenario.restore(saves,oldSaves);
         }

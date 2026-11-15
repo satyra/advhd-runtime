@@ -2,6 +2,8 @@
 
 最新范围见[依夜主线覆盖与验收](../../docs/IYO_MAINLINE_VALIDATION.md)及[开发路线](../../docs/DEVELOPMENT_ROADMAP.md)。以下开场记录保留早期实现背景，不代表当前正文上限。
 
+通用引擎呈现、帧传输和双 ABI 构建的 round126 改动及实测边界见[呈现性能验证](../../docs/ENGINE_PRESENTATION_PERFORMANCE.md)。
+
 早期 round48 开发验证 APK 限定研究样本的开场至第十六句；它不是游戏管理器或通用播放器。
 当时 Android/Kotlin 只负责静态帧呈现、文字布局与触摸，Rust 工作线程运行同一 advhd-vm。
 `advhd-probe` 从现有 real_ws2 回归中机械抽取，保留真实资源解析、实际调用脚本和断言；
@@ -29,7 +31,8 @@ Android系统布局处理Unicode和换行，显示尺寸跟随容器；VM不使�
 
 已验证：Rust GNU 1.99.1、aarch64-linux-android标准库、JDK17、NDK r27d、
 Gradle8.7、AGP8.5.2、Kotlin1.9.24、Android SDK35。此调试构建显式压制AGP对compileSdk35
-的版本提示；targetSdk34，minSdk26，APK仅含arm64-v8a。正式发布前应升级为受支持工具组合。
+的版本提示；targetSdk34，minSdk26。默认构建arm64-v8a，可显式同时构建x86_64，供支持该ABI的设备原生执行。
+正式发布前应升级为受支持工具组合。
 需要Python3收集锁定依赖的许可证文本。依赖不包含第三方AdvHD运行时。
 
 在已可运行cargo的PowerShell中执行，参数为本机实际工具路径：
@@ -39,11 +42,23 @@ Gradle8.7、AGP8.5.2、Kotlin1.9.24、Android SDK35。此调试构建显式压�
   -JdkHome 'D:/codex/tools/android/jdk-17.0.20.1+1' `
   -AndroidSdk 'D:/codex/tools/android/sdk' `
   -NdkHome 'D:/codex/tools/android/android-ndk-r27d' `
-  -GradleBin 'D:/codex/tools/android/gradle-8.7/bin/gradle.bat'
+  -GradleBin 'D:/codex/tools/android/gradle-8.7/bin/gradle.bat' `
+  -FfmpegSource 'D:/local/ffmpeg-arm64'
 ```
 
 产物：`app/build/outputs/apk/debug/app-debug.apk`。APK和SO不提交Git。
-构建脚本使用Cargo.lock，复制ARM64库，并将第三方许可写入APK的THIRD_PARTY_NOTICES资源。
+构建脚本使用Cargo.lock，并将第三方许可写入APK的THIRD_PARTY_NOTICES资源。旧`-FfmpegSource`仅映射ARM64；
+双ABI使用`-Abis arm64-v8a,x86_64 -FfmpegSources @{ 'arm64-v8a'='D:/local/ffmpeg-arm64'; 'x86_64'='D:/local/ffmpeg-x86_64' }`。
+每个路径必须是对应ABI已完成编译的独立FFmpeg源码目录，不在同一目录交替配置两个架构。
+先在Git Bash中运行`movie/configure-ffmpeg.sh <源码目录> <NDK目录> [arm64-v8a|x86_64] [并发数]`，后两个参数默认ARM64和6。
+精简shell缺少`ln`时，可显式设置`FFMPEG_LN_S='cp -R -f'`，使FFmpeg复制共享库别名；不改变解码器配置。
+所需Rust target分别为`aarch64-linux-android`、`x86_64-linux-android`；FFmpeg保留相同ASF、WMV3/WMA Pro及依赖解码功能。
+
+`Build-Probe.ps1`始终启用完整电影库，每个请求ABI都必须显式提供FFmpeg源码目录，并且每次用对应headers/libs重新编译当前`movie/decoder.c`；
+不复用可能过期的电影wrapper。缺源码映射、任一库或ELF架构不匹配均在打包前报错，不会将ARM电影库放入x86_64目录。已有其它ABI产物不删除。
+直接Gradle构建用`-PadvhdAbis=arm64-v8a,x86_64 -PadvhdMovie=true`，只检查已预构建的每ABI Rust库、电影wrapper和五个FFmpeg库；
+调用者须先完成当前源码的编译，Gradle的ELF校验不证明wrapper源码新旧。
+不带`advhdMovie=true`的直接Gradle路径仅用于明确不含电影的诊断包，不能作为完整游戏功能包交付。
 
 ## 本地资源与运行
 
@@ -57,7 +72,8 @@ APK不包含任何原版游戏资源，仓库也不保存这些资源。
 
 
 2026-11-10在LDPlayer 9的Android环境中实际显示首句背景，十二次点击推进到第十三句，切换CG及独立背景/立绘。
-该模拟器报告x86_64和ARM64兼容ABI；执行的是APK中的ARM64库，通过其ARM翻译支持运行。
+当时的APK只有ARM64库，虽该模拟器报告x86_64和ARM64兼容ABI，实际通过ARM翻译支持运行。
+双ABI包在x86_64进程中使用原生x86_64库，仍须验证电影完整EOF、音画同步、存读档及逐像素一致性；ABI变化不改游戏脚本规则。
 这不是物理ARM64设备验证，不据此宣称真机性能或整部游戏兼容。
 
 参考：[Android JNI说明](https://developer.android.com/training/articles/perf-jni)、
