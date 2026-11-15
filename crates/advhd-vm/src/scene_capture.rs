@@ -2,7 +2,7 @@ use crate::{NativeScriptVm, SessionError};
 
 /// Candidate 1.9.9.10 opcode 64 mode 00, native capture stage 1.
 /// This requires a renderer capture, not a timer or an input acknowledgement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SceneCaptureRequest {
     pub id: u64,
 }
@@ -13,10 +13,10 @@ pub struct SceneCaptureProgress {
     pub to: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PendingCapture {
     pub request: SceneCaptureRequest,
-    next_pc: usize,
+    pub(crate) next_pc: usize,
 }
 
 impl NativeScriptVm<'_, '_> {

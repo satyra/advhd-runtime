@@ -1369,3 +1369,226 @@ mod tests {
         journal.observe("T:CO_01:2278:2");
     }
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct JournalCursor {
+    version: u8,
+    requires_replay: bool,
+    run_count: usize,
+    last_count: usize,
+    available: bool,
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct JournalPrefix {
+    version: u8,
+    requires_replay: bool,
+    runs: Vec<(usize, String)>,
+    available: bool,
+}
+impl Journal {
+    pub(crate) fn cursor(&self) -> JournalCursor {
+        JournalCursor {
+            version: self.version,
+            requires_replay: self.requires_replay,
+            run_count: self.runs.len(),
+            last_count: self.runs.last().map_or(0, |(count, _)| *count),
+            available: self.available,
+        }
+    }
+    pub(crate) fn prefix_at(&self, cursor: JournalCursor) -> Result<JournalPrefix, String> {
+        if !self.available
+            || !cursor.available
+            || self.version != cursor.version
+            || self.runs.len() < cursor.run_count
+        {
+            return Err("snapshot journal prefix no longer available".into());
+        }
+        let mut runs = self.runs[..cursor.run_count].to_vec();
+        if let Some((count, _)) = runs.last_mut() {
+            if *count < cursor.last_count {
+                return Err("snapshot journal prefix changed".into());
+            }
+            *count = cursor.last_count;
+        }
+        Ok(JournalPrefix {
+            version: cursor.version,
+            requires_replay: cursor.requires_replay,
+            runs,
+            available: cursor.available,
+        })
+    }
+    /// Last published text in the authoritative target trace. Phase/marker/wait
+    /// endpoints can then resume from this unique pretext and replay their tail.
+    pub(crate) fn restore_anchor_location(
+        &self,
+        target_script: &str,
+    ) -> Result<Option<(String, usize)>, String> {
+        for (_, token) in self
+            .replay
+            .iter()
+            .rev()
+            .filter(|(_, token)| token.starts_with("T:"))
+        {
+            let identity = token
+                .split_once('=')
+                .ok_or("invalid snapshot text journal token")?
+                .0;
+            let mut fields = identity[2..].rsplitn(3, ':');
+            fields
+                .next()
+                .and_then(|id| id.parse::<u64>().ok())
+                .ok_or("invalid snapshot text wait ID")?;
+            let pc = fields
+                .next()
+                .and_then(|pc| pc.parse::<usize>().ok())
+                .ok_or("invalid snapshot text PC")?;
+            let script = fields
+                .next()
+                .filter(|script| !script.is_empty())
+                .ok_or("invalid snapshot text script")?;
+            if script == target_script {
+                return Ok(Some((script.to_owned(), pc)));
+            }
+        }
+        Ok(None)
+    }
+    #[cfg(test)]
+    pub(crate) fn prefix(&self) -> JournalPrefix {
+        JournalPrefix {
+            version: self.version,
+            requires_replay: self.requires_replay,
+            runs: self.runs.clone(),
+            available: self.available,
+        }
+    }
+    pub(crate) fn resume_prefix(&mut self, prefix: &JournalPrefix) -> Result<(), String> {
+        if !(1..=11).contains(&prefix.version) {
+            return Err("unsupported snapshot journal version".into());
+        }
+        // A sidecar preserves the source session contract for an otherwise PC-only
+        // save. Explicit journal saves never change version.
+        if !self.restoring && self.runs.is_empty() && self.recorded_events == 0 {
+            self.version = prefix.version;
+        }
+        if prefix.version != self.version || !prefix.available {
+            return Err("snapshot journal version/availability mismatch".into());
+        }
+        // Validate on a clone before replacing the authoritative replay cursor.
+        let mut pending = self.replay.clone();
+        let mut events = 0usize;
+        let mut bytes = 0usize;
+        for (count, token) in &prefix.runs {
+            if *count == 0 {
+                return Err("snapshot has empty journal run".into());
+            }
+            events = events
+                .checked_add(*count)
+                .ok_or("snapshot journal count overflow")?;
+            bytes = token
+                .len()
+                .checked_mul(*count)
+                .and_then(|n| bytes.checked_add(n))
+                .ok_or("snapshot journal size overflow")?;
+            if events > MAX_EVENTS || bytes > MAX_DECODED_BYTES {
+                return Err("snapshot journal prefix exceeds limits".into());
+            }
+            if self.restoring {
+                let mut remaining = *count;
+                while remaining != 0 {
+                    let Some((pending_count, pending_token)) = pending.front_mut() else {
+                        return Err("snapshot journal prefix exceeds target".into());
+                    };
+                    if pending_token != token {
+                        return Err("snapshot journal prefix differs from target".into());
+                    }
+                    let consumed = remaining.min(*pending_count);
+                    remaining -= consumed;
+                    *pending_count -= consumed;
+                    if *pending_count == 0 {
+                        pending.pop_front();
+                    }
+                }
+            }
+        }
+        self.replay = pending;
+        self.runs = prefix.runs.clone();
+        self.recorded_events = events;
+        self.recorded_bytes = bytes;
+        self.requires_replay = prefix.requires_replay;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod snapshot_prefix_tests {
+    use super::*;
+    #[test]
+    fn compressed_prefix_keeps_tail_and_reconstructs_identical_full_journal() {
+        let mut source = Journal::new_session("", true).unwrap();
+        source.observe("T:S:7:0");
+        source.exchange("p:0", "false");
+        source.exchange("p:0", "false");
+        let prefix = source.prefix();
+        source.exchange("p:0", "true");
+        source.observe("T:S:12:1");
+        let full = source.snapshot().unwrap();
+        let mut restored = Journal::new(&full).unwrap();
+        restored.resume_prefix(&prefix).unwrap();
+        assert_eq!(restored.exchange("p:0", ""), "true");
+        restored.observe("T:S:12:1");
+        assert!(restored.at_target());
+        assert_eq!(restored.snapshot().unwrap(), full);
+        let mut wrong = Journal::new("J7;1,T:S:99:0=").unwrap();
+        assert!(wrong.resume_prefix(&prefix).is_err());
+        assert!(wrong.runs.is_empty());
+    }
+    #[test]
+    fn pc_only_sidecar_preserves_source_contract_without_upgrading_explicit_journals() {
+        let mut source = Journal::new("").unwrap();
+        source.observe("T:S:7:0");
+        let prefix = source.prefix();
+        let mut pc_only = Journal::new_session("", true).unwrap();
+        pc_only.resume_prefix(&prefix).unwrap();
+        assert_eq!(pc_only.version, 11);
+        assert!(!pc_only.restoring());
+        let mut explicit = Journal::new("J7;1,T:S:7:0=").unwrap();
+        assert!(explicit.resume_prefix(&prefix).is_err());
+        assert_eq!(explicit.version, 7);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_cursor_tests {
+    use super::*;
+    #[test]
+    fn append_cursor_freezes_rle_tail_count_and_flags_without_copying_prefix() {
+        let mut journal = Journal::new("").unwrap();
+        journal.observe("T:S:7:1");
+        journal.exchange("p:1", "false");
+        let cursor = journal.cursor();
+        for _ in 0..9000 {
+            journal.exchange("p:1", "false");
+        }
+        journal.mark_timed_text();
+        journal.observe("T:S:9:2");
+        let prefix = journal.prefix_at(cursor).unwrap();
+        assert_eq!(
+            prefix.runs,
+            vec![(1, "T:S:7:1=".into()), (1, "p:1=false".into())]
+        );
+        assert!(!prefix.requires_replay);
+    }
+    #[test]
+    fn phase_target_chooses_last_published_text_in_its_own_script() {
+        let journal =
+            Journal::new("J7;1,T:ROOT:7:1=;1,T:ROOT:9:2=;1,T:CALLBACK:17:3=;1,P:ROOT:9:2:88=")
+                .unwrap();
+        assert_eq!(
+            journal.restore_anchor_location("ROOT").unwrap(),
+            Some(("ROOT".into(), 9))
+        );
+        assert_eq!(journal.restore_anchor_location("OTHER").unwrap(), None);
+        let pure = Journal::new("J8;1,Q:ROOT:29:1:2=").unwrap();
+        assert_eq!(pure.restore_anchor_location("ROOT").unwrap(), None);
+    }
+}

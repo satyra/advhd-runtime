@@ -27,6 +27,7 @@ mod menu;
 pub mod menu_layers;
 mod pna_transform;
 mod session_resources;
+mod state_codec;
 use advhd_archive::WillV2Archive;
 use advhd_script::{Decoder, Footer8Envelope, Profile};
 pub use frame::{prepare_discarded_frame, CapturedTransition, Frame, MaskedTransition};
@@ -51,7 +52,7 @@ const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Encoding is a source-archive contract for this licensed sample, never guessed
 /// from bytes: the AdvHD.cmv translation patch is GBK; Rio/Rio1 originals CP932.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 enum SampleTextEncoding {
     PatchGbk,
     OriginalCp932,
@@ -102,6 +103,7 @@ impl OpeningFiles {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeScope {
     /// Retain immutable asset/index results only for this running session.
     pub session_resource_cache: bool,
@@ -385,7 +387,7 @@ pub fn run_opening_scene_probe(
     run_opening_scene_probe_with_audio(files, scope, present, |_| {})
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct AudioPlayback {
     pub slot: String,
     pub archive: &'static str,
@@ -476,7 +478,7 @@ pub fn opening_title_background(root: &Path) -> Result<Frame, String> {
     Ok(frame)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AudioEvent {
     Play(AudioPlayback),
     Stop {
@@ -513,6 +515,21 @@ pub fn run_opening_scene_probe_with_audio(
 /// Scene frames are composed only when requested by the host. Hosts may
 /// suppress intermediate pictures and pacing during checkpoint replay.
 pub enum SceneUpdate<'a> {
+    /// Optional optimization boundary; not a WS2 effect or journal decision.
+    SnapshotOpportunity {
+        script: &'a str,
+        pc: usize,
+        next_pc: usize,
+        capture: &'a mut bool,
+    },
+    /// Owned immutable pre-dispatch state. Encoding is deferred until a save
+    /// or a successfully migrated legacy checkpoint actually needs it.
+    SnapshotBoundary {
+        script: &'a str,
+        pc: usize,
+        next_pc: usize,
+        encode: std::rc::Rc<dyn Fn() -> Result<Vec<u8>, String>>,
+    },
     WindowOpacity {
         alphas: [f32; 5],
         open: bool,
@@ -784,6 +801,7 @@ pub enum ScenePhaseTransition {
     Masked { progress: f32 },
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 struct ScenePhaseEffects {
     mixed: bool,
     staged_capture: bool,
@@ -955,6 +973,44 @@ pub fn run_scene_probe_with_lazy_frames(
     files: &OpeningFiles,
     scope: ProbeScope,
     entry: &StoryEntry,
+    present: impl FnMut(&advhd_vm::TextSubmission, advhd_vm::TextWait, bool, &dyn Fn() -> Frame) -> bool,
+    on_audio: impl FnMut(AudioEvent),
+    update: impl FnMut(SceneUpdate<'_>) -> bool,
+) -> bool {
+    run_scene_probe_impl(files, scope, entry, None, false, present, on_audio, update)
+}
+
+/// Validate the versioned continuation contract before restoring host state.
+/// The persistent envelope additionally authenticates the complete payload hash.
+pub fn validate_scene_snapshot(
+    scope: ProbeScope,
+    entry: &StoryEntry,
+    bytes: &[u8],
+) -> Result<(), String> {
+    state_codec::validate(scope, entry, bytes)
+}
+
+/// Restore an owned core state at its exact pre-text dispatch continuation.
+/// Host presentation queues and the decision-journal prefix are a separate,
+/// simultaneous checkpoint and must be restored by the caller.
+pub fn run_scene_probe_with_state(
+    files: &OpeningFiles,
+    scope: ProbeScope,
+    entry: &StoryEntry,
+    resume: Option<&[u8]>,
+    present: impl FnMut(&advhd_vm::TextSubmission, advhd_vm::TextWait, bool, &dyn Fn() -> Frame) -> bool,
+    on_audio: impl FnMut(AudioEvent),
+    update: impl FnMut(SceneUpdate<'_>) -> bool,
+) -> bool {
+    run_scene_probe_impl(files, scope, entry, resume, true, present, on_audio, update)
+}
+#[allow(clippy::too_many_arguments)]
+fn run_scene_probe_impl(
+    files: &OpeningFiles,
+    scope: ProbeScope,
+    entry: &StoryEntry,
+    resume: Option<&[u8]>,
+    snapshots_enabled: bool,
     mut present: impl FnMut(
         &advhd_vm::TextSubmission,
         advhd_vm::TextWait,
@@ -1050,9 +1106,11 @@ pub fn run_scene_probe_with_lazy_frames(
     use advhd_script::native_graphics::GraphicsLoadParameters;
     use advhd_vm::*;
     use std::rc::Rc;
+    #[derive(serde::Serialize, serde::Deserialize)]
     struct PnaFrame {
         origin: [i32; 2],
         encoded: Vec<u8>,
+        #[serde(skip)]
         decoded: std::cell::OnceCell<Result<advhd_image::DecodedImage, String>>,
     }
     impl PnaFrame {
@@ -1066,7 +1124,7 @@ pub fn run_scene_probe_with_lazy_frames(
                 .map_err(String::as_str)
         }
     }
-    #[derive(Clone)]
+    #[derive(Clone, serde::Serialize, serde::Deserialize)]
     enum ImagePayload {
         Standard(Rc<advhd_image::DecodedImage>),
         Movie {
@@ -1092,6 +1150,7 @@ pub fn run_scene_probe_with_lazy_frames(
             }
         }
     }
+    #[derive(serde::Serialize, serde::Deserialize, Clone)]
     struct LayerDrawInstruction {
         issue: AdditiveDrawIssue,
         script: String,
@@ -1100,7 +1159,7 @@ pub fn run_scene_probe_with_lazy_frames(
         operands: Vec<u8>,
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     enum AdditiveDrawIssue {
         Mask,
         Postprocessing,
@@ -1743,11 +1802,13 @@ pub fn run_scene_probe_with_lazy_frames(
             Ok(())
         }
     }
+    #[derive(serde::Serialize, serde::Deserialize, Clone)]
     enum AsyncTransitionKind {
         Captured(CapturedTransition),
         Masked,
     }
 
+    #[derive(serde::Serialize, serde::Deserialize, Clone)]
     struct AsyncSceneTransition {
         pc: usize,
         ticks: u32,
@@ -2108,10 +2169,12 @@ pub fn run_scene_probe_with_lazy_frames(
     );
     if matches!(entry, StoryEntry::Scene { .. }) {
         vm.set_data_disabled(true);
-        if !update(SceneUpdate::ShortcutRestrictions {
-            gestures_disabled: false,
-            data_disabled: true,
-        }) {
+        if resume.is_none()
+            && !update(SceneUpdate::ShortcutRestrictions {
+                gestures_disabled: false,
+                data_disabled: true,
+            })
+        {
             return false;
         }
     }
@@ -2148,11 +2211,12 @@ pub fn run_scene_probe_with_lazy_frames(
     while let Some(i) = opening_decoder.next_instruction().unwrap() {
         opening_instructions.insert(i.pc, i);
     }
-    #[derive(Clone)]
+    #[derive(Clone, serde::Serialize, serde::Deserialize)]
     struct NameFixture {
         encoding: SampleTextEncoding,
         text: Vec<u16>,
         visible: bool,
+        #[serde(skip)]
         calls: Vec<&'static str>,
     }
     impl advhd_vm::SpeakerHost for NameFixture {
@@ -2193,7 +2257,7 @@ pub fn run_scene_probe_with_lazy_frames(
     };
     // CPU message adapter, with explicit observed normal-mode configuration.
     // It retains real state; it does not call Lua or create GPU glyphs.
-    #[derive(Clone)]
+    #[derive(Clone, serde::Serialize, serde::Deserialize)]
     struct MessageComponent {
         text: Vec<u16>,
         active: bool,
@@ -2429,7 +2493,7 @@ pub fn run_scene_probe_with_lazy_frames(
     // Bounded probes keep a whole-run budget; an unbounded transferred
     // story resets it only when the VM consumes an actual text page. Script
     // transfers alone cannot keep a no-input loop alive indefinitely.
-    let execution_budget = 4000
+    let mut execution_budget = 4000
         + opening_instructions.range(..extended_stop).count() * 4
         + if transferred_text_limit.is_some() {
             root_scripts
@@ -2447,13 +2511,209 @@ pub fn run_scene_probe_with_lazy_frames(
     let mut pna_wait_pc = 0;
     let mut animation_wait_pc = 0;
     let mut published_animation_input = None;
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct SavedHost {
+        archive_name: Vec<u16>,
+        notices: Vec<bool>,
+        scene_snapshot: Vec<GraphicIdentity>,
+        injected_capture: bool,
+        selected_effect: Option<(u16, u8)>,
+        special_resets: usize,
+        face: Option<Rc<advhd_image::DecodedImage>>,
+        mask: Option<Rc<advhd_image::DecodedImage>>,
+        unverified_layer_draws: BTreeMap<Vec<u16>, Vec<LayerDrawInstruction>>,
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct SavedCore {
+        header: state_codec::Header,
+        vm: advhd_vm::VmSnapshot,
+        message_calls: Vec<String>,
+        name_calls: Vec<String>,
+        host: SavedHost,
+        #[cfg(feature = "lua-menu")]
+        window: Option<window_runtime::WindowRuntime>,
+        scene: SceneState<StandardGraphic<ImagePayload>, ()>,
+        text_state: TextState<()>,
+        audio: Option<OpeningAudioFixture>,
+        name_host: NameFixture,
+        message: MessageComponent,
+        script_identity: String,
+        script_units: Vec<u16>,
+        delivered_input: Option<TextWait>,
+        prepared_title: Option<Frame>,
+        queued_input: Option<TextWait>,
+        executed: Vec<u8>,
+        autosave_ordinal: u32,
+        noise_effects: noise::NamedEffects,
+        shake_draws: Vec<[f32; 2]>,
+        shake_completions: usize,
+        unsealed_animation_batch: bool,
+        parallel_boundary: bool,
+        parallel_ticks: u32,
+        idle_effect_ticks: u32,
+        parallel_text_wait: Option<TextWait>,
+        published_phase_root: Option<TextWait>,
+        pacing_scene: bool,
+        transferred: bool,
+        after_prelude_reset: bool,
+        transferred_texts: usize,
+        async_scene_transition: Option<AsyncSceneTransition>,
+        phase_effects: ScenePhaseEffects,
+        execution_budget: usize,
+        execution_passes: usize,
+        callback_session: bool,
+        timer_wait_ticks: u32,
+        timer_wait_pc: usize,
+        pna_wait_pc: usize,
+        animation_wait_pc: usize,
+        published_animation_input: Option<u64>,
+        gallery_flags: Vec<bool>,
+    }
     let mut gallery_flags = [false; GALLERY_FLAG_COUNT];
-    if !update(SceneUpdate::GalleryFlags {
-        flags: &capture_gallery_flags(vm.control().flags(), &mut gallery_flags),
-    }) {
+    if resume.is_none()
+        && !update(SceneUpdate::GalleryFlags {
+            flags: &capture_gallery_flags(vm.control().flags(), &mut gallery_flags),
+        })
+    {
         return false;
     }
-    while execution_passes < execution_budget {
+    let identify_program = |candidate: &NativeProgram<'_>| {
+        if std::ptr::eq(candidate, &program) {
+            return Some("initial".to_owned());
+        }
+        for (prefix, archive) in [
+            ("root", &root_scripts),
+            ("call", &call_scripts),
+            ("callback", &callback_scripts),
+            ("system", system_roots.as_ref().unwrap()),
+        ] {
+            if let Some(name) = archive.identity(candidate) {
+                return Some(format!("{prefix}:{name}"));
+            }
+        }
+        None
+    };
+    let resolve_program = |identity: &str| {
+        if identity == "initial" {
+            return Some(&program);
+        }
+        let (kind, name) = identity.split_once(':')?;
+        match kind {
+            "root" => root_scripts.program(name.as_bytes(), true),
+            "call" => call_scripts.program(name.as_bytes(), false),
+            "callback" => callback_scripts.program(name.as_bytes(), true),
+            "system" => system_roots
+                .as_ref()
+                .unwrap()
+                .program(name.as_bytes(), true),
+            _ => None,
+        }
+    };
+    let mut resume_pretext = resume.is_some();
+    if let Some(bytes) = resume {
+        validate_scene_snapshot(scope, entry, bytes).expect("validated core snapshot header");
+        let saved: SavedCore = state_codec::decode(bytes).expect("valid core snapshot body");
+        vm = saved
+            .vm
+            .restore(resolve_program)
+            .expect("snapshot program references and execution PCs");
+        assert_eq!(
+            vm.location().opcode,
+            Some(0x14),
+            "snapshot continuation is not a text dispatch"
+        );
+        scene = saved.scene;
+        text_state = saved.text_state.map_checkpoints(|_| None);
+        audio = saved.audio;
+        name_host = saved.name_host;
+        message_calls = saved
+            .message_calls
+            .iter()
+            .map(|s| state_codec::diagnostic_call(s).expect("snapshot text call identity"))
+            .collect();
+        name_host.calls = saved
+            .name_calls
+            .iter()
+            .map(|s| state_codec::diagnostic_call(s).expect("snapshot name call identity"))
+            .collect();
+        message = saved.message;
+        script_identity = saved.script_identity;
+        script_units = saved.script_units;
+        delivered_input = saved.delivered_input;
+        prepared_title = saved.prepared_title;
+        queued_input = saved.queued_input;
+        executed = saved.executed;
+        autosave_ordinal = saved.autosave_ordinal;
+        noise_effects = saved.noise_effects;
+        shake_draws = saved.shake_draws;
+        shake_completions = saved.shake_completions;
+        unsealed_animation_batch = saved.unsealed_animation_batch;
+        parallel_boundary = saved.parallel_boundary;
+        parallel_ticks = saved.parallel_ticks;
+        idle_effect_ticks = saved.idle_effect_ticks;
+        parallel_text_wait = saved.parallel_text_wait;
+        published_phase_root = saved.published_phase_root;
+        pacing_scene = saved.pacing_scene;
+        transferred = saved.transferred;
+        after_prelude_reset = saved.after_prelude_reset;
+        transferred_texts = saved.transferred_texts;
+        async_scene_transition = saved.async_scene_transition;
+        phase_effects = saved.phase_effects;
+        execution_budget = saved.execution_budget;
+        execution_passes = saved.execution_passes;
+        callback_session = saved.callback_session;
+        timer_wait_ticks = saved.timer_wait_ticks;
+        timer_wait_pc = saved.timer_wait_pc;
+        pna_wait_pc = saved.pna_wait_pc;
+        animation_wait_pc = saved.animation_wait_pc;
+        published_animation_input = saved.published_animation_input;
+        gallery_flags = saved
+            .gallery_flags
+            .try_into()
+            .expect("snapshot gallery flag count");
+        host.archive_name = saved.host.archive_name;
+        host.notices = saved.host.notices;
+        host.scene_snapshot = saved.host.scene_snapshot;
+        host.injected_capture = saved.host.injected_capture;
+        host.selected_effect = saved.host.selected_effect;
+        host.special_resets = saved.host.special_resets;
+        host.face = saved.host.face;
+        host.mask = saved.host.mask;
+        host.unverified_layer_draws = saved.host.unverified_layer_draws;
+        #[cfg(feature = "lua-menu")]
+        {
+            *window.borrow_mut() = saved.window;
+        }
+        if let Some(a) = audio.as_mut() {
+            assert!(
+                !a.decode_pcm && !a.retain_detached_pcm,
+                "snapshot audio is delegated"
+            );
+            a.resources = host.resources.clone();
+            a.archive = files.bgm.clone().expect("snapshot Bgm archive");
+            a.se_archive = include_sound.then(|| files.se.clone().expect("snapshot Se archive"));
+        }
+        // This table tracks the transferred root, not a temporary callback cursor.
+        let root_program = if script_identity
+            == Path::new(&reference)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_ascii_uppercase()
+        {
+            &program
+        } else {
+            transfer_scripts(script_identity.as_bytes())
+                .program(script_identity.as_bytes(), true)
+                .expect("snapshot root script")
+        };
+        opening_instructions.clear();
+        for instruction in root_program.instructions() {
+            opening_instructions.insert(instruction.pc, *instruction);
+        }
+    }
+    while resume_pretext || execution_passes < execution_budget {
         let phase_transition = async_scene_transition.as_ref().map(|transition| {
             let progress = vm
                 .transition_progress()
@@ -2483,405 +2743,544 @@ pub fn run_scene_probe_with_lazy_frames(
         } else {
             phase_transition.is_none() && !phase_shake_active
         };
-        if phase_checkpoint_enabled {
-            if let Some(wait) = published_phase_root {
-                if parallel_text_wait.is_some_and(|current| current.id == wait.id) {
-                    if !update(SceneUpdate::ParallelPhase {
-                        id: wait.id,
-                        can_checkpoint: phase_supported,
-                        transition: phase_transition,
-                        finish_render,
-                        render: &|| {
-                            render_scene(&scene, &noise_effects, &host, wait.from).shake(
-                                if mixed_scene_phase_checkpoint_enabled
-                                    && !staged_scene_capture_enabled
-                                {
-                                    None
-                                } else {
-                                    phase_shake
-                                },
-                            )
-                        },
+        if !resume_pretext {
+            if phase_checkpoint_enabled {
+                if let Some(wait) = published_phase_root {
+                    if parallel_text_wait.is_some_and(|current| current.id == wait.id) {
+                        if !update(SceneUpdate::ParallelPhase {
+                            id: wait.id,
+                            can_checkpoint: phase_supported,
+                            transition: phase_transition,
+                            finish_render,
+                            render: &|| {
+                                render_scene(&scene, &noise_effects, &host, wait.from).shake(
+                                    if mixed_scene_phase_checkpoint_enabled
+                                        && !staged_scene_capture_enabled
+                                    {
+                                        None
+                                    } else {
+                                        phase_shake
+                                    },
+                                )
+                            },
+                        }) {
+                            return false;
+                        }
+                    } else {
+                        published_phase_root = None;
+                        if scene_phase_checkpoint_enabled
+                            && !update(SceneUpdate::PhaseCheckpointEnd { id: wait.id })
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if gallery_flags_changed(vm.control().flags(), &gallery_flags)
+                && !update(SceneUpdate::GalleryFlags {
+                    flags: &capture_gallery_flags(vm.control().flags(), &mut gallery_flags),
+                })
+            {
+                return false;
+            }
+            update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
+            if !callback_session && vm.has_pna_callbacks() {
+                callback_session = true;
+                if !update(SceneUpdate::CheckpointAvailability(false)) {
+                    return false;
+                }
+            }
+            if !parallel_boundary
+                && !vm.callback_batch_active()
+                && vm.pending_pna_callback().is_some()
+            {
+                if vm
+                    .dispatch_ready_pna_autoremove(&mut scene)
+                    .unwrap_or_else(|error| {
+                        panic!("PNA AUTOREMOVE at {:?}: {error:?}", vm.location())
+                    })
+                {
+                    update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
+                    if !update(SceneUpdate::Motion {
+                        pc: vm.location().pc,
+                        render: &|| render_scene(&scene, &noise_effects, &host, vm.location().pc),
                     }) {
                         return false;
                     }
                 } else {
-                    published_phase_root = None;
-                    if scene_phase_checkpoint_enabled
-                        && !update(SceneUpdate::PhaseCheckpointEnd { id: wait.id })
-                    {
-                        return false;
+                    let dispatch = vm
+                        .dispatch_ready_pna_callback(|name| {
+                            let name = String::from_utf16(name).expect("decoded callback name");
+                            assert!(
+                                name.is_ascii(),
+                                "unverified callback archive name encoding: {name}"
+                            );
+                            callback_scripts.program(name.as_bytes(), true)
+                        })
+                        .unwrap_or_else(|error| {
+                            panic!("PNA callback at {:?}: {error:?}", vm.location())
+                        });
+                    if matches!(dispatch, advhd_vm::PnaCallbackDispatch::Called { .. }) {
+                        if !vm.parallel_active() {
+                            parallel_text_wait = None;
+                        }
+                        queued_input = None;
+                        if !update(SceneUpdate::CheckpointAvailability(false)) {
+                            return false;
+                        }
                     }
                 }
             }
-        }
-        if gallery_flags_changed(vm.control().flags(), &gallery_flags)
-            && !update(SceneUpdate::GalleryFlags {
-                flags: &capture_gallery_flags(vm.control().flags(), &mut gallery_flags),
-            })
-        {
-            return false;
-        }
-        update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
-        if !callback_session && vm.has_pna_callbacks() {
-            callback_session = true;
-            if !update(SceneUpdate::CheckpointAvailability(false)) {
-                return false;
-            }
-        }
-        if !parallel_boundary && !vm.callback_batch_active() && vm.pending_pna_callback().is_some()
-        {
-            if vm
-                .dispatch_ready_pna_autoremove(&mut scene)
-                .unwrap_or_else(|error| panic!("PNA AUTOREMOVE at {:?}: {error:?}", vm.location()))
+            // Ready callbacks dispatch before the global timer wait is queried.
+            // Keep stepping the common scheduler instead of trapping callbacks in
+            // the old opcode-12-only wait loop.
+            if extended_stop > 1207
+                && (vm.shake_wait_blocks_dispatch()
+                    || vm.transition_wait_blocks_dispatch()
+                    || vm.timer_wait_blocks_dispatch()
+                    || ((callback_session || (pna_input_enabled && vm.has_pending_pna_wait()))
+                        && (vm.pna_wait_blocks_dispatch() || vm.animation_wait_blocks_dispatch()))
+                    || (timer_wait_ticks != 0 && vm.has_pending_animation_wait()))
+                && !vm.callback_batch_active()
+                && !vm.parallel_active()
+                && parallel_text_wait.is_none()
             {
-                update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
-                if !update(SceneUpdate::Motion {
-                    pc: vm.location().pc,
-                    render: &|| render_scene(&scene, &noise_effects, &host, vm.location().pc),
-                }) {
+                let input_script = vm
+                    .location()
+                    .origin
+                    .or_else(|| call_scripts.identity(vm.active_program()))
+                    .expect("animation input source is in the loaded script map");
+                if mixed_scene_phase_checkpoint_enabled
+                    && vm.pending_animation_input().is_some()
+                    && published_animation_input != vm.pending_animation_input()
+                {
+                    // Only an actual B publication draws; callback dispatch alone must not consume RNG.
+                    phase_effects.draw(&vm);
+                }
+                let animation_transform = vm
+                    .scene_shake()
+                    .filter(|s| s.active())
+                    .and(phase_effects.last_shake);
+                let animation_finish = |frame: Frame| frame.shake(animation_transform);
+                if !poll_animation_input(
+                    &mut vm,
+                    &mut scene,
+                    &mut published_animation_input,
+                    AnimationInputContext {
+                        scene_effect_history: mixed_scene_phase_checkpoint_enabled
+                            && (animation_transform.is_some() || phase_transition.is_some()),
+                        script: input_script,
+                        phase: scene_phase_checkpoint_enabled
+                            .then_some((phase_supported, phase_transition)),
+                        mixed: mixed_scene_phase_checkpoint_enabled,
+                        finish_render: (mixed_scene_phase_checkpoint_enabled
+                            && !staged_scene_capture_enabled
+                            && animation_transform.is_some())
+                        .then_some(&animation_finish as &dyn Fn(Frame) -> Frame),
+                    },
+                    |scene| {
+                        render_scene(scene, &noise_effects, &host, animation_wait_pc).shake(
+                            if mixed_scene_phase_checkpoint_enabled && !staged_scene_capture_enabled
+                            {
+                                None
+                            } else if staged_scene_capture_enabled {
+                                animation_transform
+                            } else {
+                                phase_shake
+                            },
+                        )
+                    },
+                    &mut update,
+                ) {
                     return false;
                 }
-            } else {
-                let dispatch = vm
-                    .dispatch_ready_pna_callback(|name| {
-                        let name = String::from_utf16(name).expect("decoded callback name");
-                        assert!(
-                            name.is_ascii(),
-                            "unverified callback archive name encoding: {name}"
-                        );
-                        callback_scripts.program(name.as_bytes(), true)
-                    })
-                    .unwrap_or_else(|error| {
-                        panic!("PNA callback at {:?}: {error:?}", vm.location())
-                    });
-                if matches!(dispatch, advhd_vm::PnaCallbackDispatch::Called { .. }) {
-                    if !vm.parallel_active() {
-                        parallel_text_wait = None;
-                    }
-                    queued_input = None;
-                    if !update(SceneUpdate::CheckpointAvailability(false)) {
-                        return false;
-                    }
+                // Selected type-2/type-10 removes its registration immediately. With no
+                // remaining wait, native dispatch resumes without an extra frame.
+                if !vm.timer_wait_blocks_dispatch()
+                    && !vm.pna_wait_blocks_dispatch()
+                    && !vm.animation_wait_blocks_dispatch()
+                    && !vm.shake_wait_blocks_dispatch()
+                    && !vm.transition_wait_blocks_dispatch()
+                {
+                    continue;
                 }
-            }
-        }
-        // Ready callbacks dispatch before the global timer wait is queried.
-        // Keep stepping the common scheduler instead of trapping callbacks in
-        // the old opcode-12-only wait loop.
-        if extended_stop > 1207
-            && (vm.shake_wait_blocks_dispatch()
-                || vm.transition_wait_blocks_dispatch()
-                || vm.timer_wait_blocks_dispatch()
-                || ((callback_session || (pna_input_enabled && vm.has_pending_pna_wait()))
-                    && (vm.pna_wait_blocks_dispatch() || vm.animation_wait_blocks_dispatch()))
-                || (timer_wait_ticks != 0 && vm.has_pending_animation_wait()))
-            && !vm.callback_batch_active()
-            && !vm.parallel_active()
-            && parallel_text_wait.is_none()
-        {
-            let input_script = vm
-                .location()
-                .origin
-                .or_else(|| call_scripts.identity(vm.active_program()))
-                .expect("animation input source is in the loaded script map");
-            if mixed_scene_phase_checkpoint_enabled
-                && vm.pending_animation_input().is_some()
-                && published_animation_input != vm.pending_animation_input()
-            {
-                // Only an actual B publication draws; callback dispatch alone must not consume RNG.
-                phase_effects.draw(&vm);
-            }
-            let animation_transform = vm
-                .scene_shake()
-                .filter(|s| s.active())
-                .and(phase_effects.last_shake);
-            let animation_finish = |frame: Frame| frame.shake(animation_transform);
-            if !poll_animation_input(
-                &mut vm,
-                &mut scene,
-                &mut published_animation_input,
-                AnimationInputContext {
-                    scene_effect_history: mixed_scene_phase_checkpoint_enabled
-                        && (animation_transform.is_some() || phase_transition.is_some()),
-                    script: input_script,
-                    phase: scene_phase_checkpoint_enabled
-                        .then_some((phase_supported, phase_transition)),
-                    mixed: mixed_scene_phase_checkpoint_enabled,
-                    finish_render: (mixed_scene_phase_checkpoint_enabled
-                        && !staged_scene_capture_enabled
-                        && animation_transform.is_some())
-                    .then_some(&animation_finish as &dyn Fn(Frame) -> Frame),
-                },
-                |scene| {
-                    render_scene(scene, &noise_effects, &host, animation_wait_pc).shake(
-                        if mixed_scene_phase_checkpoint_enabled && !staged_scene_capture_enabled {
-                            None
-                        } else if staged_scene_capture_enabled {
-                            animation_transform
-                        } else {
-                            phase_shake
-                        },
-                    )
-                },
-                &mut update,
-            ) {
-                return false;
-            }
-            // Selected type-2/type-10 removes its registration immediately. With no
-            // remaining wait, native dispatch resumes without an extra frame.
-            if !vm.timer_wait_blocks_dispatch()
-                && !vm.pna_wait_blocks_dispatch()
-                && !vm.animation_wait_blocks_dispatch()
-                && !vm.shake_wait_blocks_dispatch()
-                && !vm.transition_wait_blocks_dispatch()
-            {
-                continue;
-            }
-            if !update(SceneUpdate::PollCancellation) {
-                return false;
-            }
-            timer_wait_ticks += 1;
+                if !update(SceneUpdate::PollCancellation) {
+                    return false;
+                }
+                timer_wait_ticks += 1;
 
-            let effect_only_wait = !vm.timer_wait_blocks_dispatch()
-                && (vm.pna_wait_blocks_dispatch() || vm.animation_wait_blocks_dispatch());
-            let wait_pc = if !effect_only_wait {
-                timer_wait_pc
-            } else if vm.pna_wait_blocks_dispatch() {
-                pna_wait_pc
-            } else {
-                animation_wait_pc
-            };
-            let tick = if effect_only_wait {
-                SceneUpdate::EffectTick(16)
-            } else {
-                SceneUpdate::Tick(16)
-            };
-            let tick =
-                if !pacing_scene && !callback_session && (timer_input_enabled || pna_input_enabled)
+                let effect_only_wait = !vm.timer_wait_blocks_dispatch()
+                    && (vm.pna_wait_blocks_dispatch() || vm.animation_wait_blocks_dispatch());
+                let wait_pc = if !effect_only_wait {
+                    timer_wait_pc
+                } else if vm.pna_wait_blocks_dispatch() {
+                    pna_wait_pc
+                } else {
+                    animation_wait_pc
+                };
+                let tick = if effect_only_wait {
+                    SceneUpdate::EffectTick(16)
+                } else {
+                    SceneUpdate::Tick(16)
+                };
+                let tick = if !pacing_scene
+                    && !callback_session
+                    && (timer_input_enabled || pna_input_enabled)
                 {
                     SceneUpdate::AnimationTick(16)
                 } else {
                     tick
                 };
-            if (pacing_scene || callback_session || timer_input_enabled || pna_input_enabled)
-                && !update(tick)
-            {
-                return false;
-            }
-            let mixed_transition =
-                mixed_scene_phase_checkpoint_enabled && async_scene_transition.is_some();
-            let shake_finished = vm.advance_scene_shake(16);
-            if shake_finished {
-                shake_completions += 1;
-                vm.consume_scene_shake_completion();
-            }
-            if let Some(shake) = vm.scene_shake() {
-                assert!(shake
-                    .draw_offset(1, || panic!("wrong stage consumed RNG"))
-                    .is_none());
-                let mut random = [0, 19].into_iter();
-                if let Some(offset) = shake.draw_offset(2, || random.next().unwrap()) {
-                    shake_draws.push(offset);
-                }
-            }
-            noise_effects.advance(16);
-            let finished = vm.advance_animations(&mut scene, 16, 16, -1)
-                + vm.advance_pna_animations(&mut scene, 16);
-            vm.consume_pna_events();
-            update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
-            vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
-                .unwrap();
-            if !advance_scene_transition(
-                &mut vm,
-                &mut host,
-                &scene,
-                &noise_effects,
-                &mut async_scene_transition,
-                &mut phase_effects,
-                &mut update,
-            ) {
-                return false;
-            }
-            vm.advance_timers(16);
-            vm.consume_timer_events();
-            let batch_ready = !vm.has_pending_timer_wait()
-                && !vm.has_pending_pna_wait()
-                && !vm.has_pending_animation_wait()
-                && !vm.has_pending_shake_wait()
-                && !vm.transition_wait_blocks_dispatch();
-            if (pacing_scene || callback_session)
-                && !mixed_transition
-                && async_scene_transition.is_none()
-                && (finished != 0
-                    || shake_finished
-                    || ((timer_wait_ticks % 4 == 0 || batch_ready)
-                        && (scene.animation_running()
-                            || vm.scene_shake().is_some_and(|shake| shake.active())
-                            || scene.layer_order().iter().any(|name| {
-                                scene.layer(name).unwrap().payload.animations.is_running()
-                            }))))
-            {
-                let transform = vm.scene_shake().and_then(|shake| {
-                    shake.draw_frame(2, [1280, 720], || {
-                        next_shake_random(&mut phase_effects.random)
-                    })
-                });
-                phase_effects.last_shake = transform;
-                let render =
-                    || render_scene(&scene, &noise_effects, &host, wait_pc).shake(transform);
-                if !update(SceneUpdate::Motion {
-                    pc: wait_pc,
-                    render: &render,
-                }) {
+                if (pacing_scene || callback_session || timer_input_enabled || pna_input_enabled)
+                    && !update(tick)
+                {
                     return false;
                 }
-            }
-            continue;
-        }
-        if published_animation_input.is_some()
-            && vm.pending_animation_input().is_none()
-            && !update(SceneUpdate::AnimationWaitEnd {
-                id: published_animation_input.take().unwrap(),
-            })
-        {
-            return false;
-        }
-        if !vm.timer_wait_blocks_dispatch()
-            && !vm.pna_wait_blocks_dispatch()
-            && !vm.has_pending_animation_wait()
-        {
-            timer_wait_ticks = 0;
-        }
-        if let Some(wait) = parallel_text_wait {
-            if !vm.parallel_active() || (parallel_boundary && parallel_ticks != 0) {
-                let mut advance = true;
-                if !update(SceneUpdate::PollParallelText {
-                    id: wait.id,
-                    can_auto_advance: !vm.text_input_changes_waits(wait),
-                    advance: &mut advance,
-                }) {
+                let mixed_transition =
+                    mixed_scene_phase_checkpoint_enabled && async_scene_transition.is_some();
+                let shake_finished = vm.advance_scene_shake(16);
+                if shake_finished {
+                    shake_completions += 1;
+                    vm.consume_scene_shake_completion();
+                }
+                if let Some(shake) = vm.scene_shake() {
+                    assert!(shake
+                        .draw_offset(1, || panic!("wrong stage consumed RNG"))
+                        .is_none());
+                    let mut random = [0, 19].into_iter();
+                    if let Some(offset) = shake.draw_offset(2, || random.next().unwrap()) {
+                        shake_draws.push(offset);
+                    }
+                }
+                noise_effects.advance(16);
+                let finished = vm.advance_animations(&mut scene, 16, 16, -1)
+                    + vm.advance_pna_animations(&mut scene, 16);
+                vm.consume_pna_events();
+                update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
+                vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                    .unwrap();
+                if !advance_scene_transition(
+                    &mut vm,
+                    &mut host,
+                    &scene,
+                    &noise_effects,
+                    &mut async_scene_transition,
+                    &mut phase_effects,
+                    &mut update,
+                ) {
                     return false;
                 }
-                if advance {
-                    let mut stop_voice = true;
-                    if !update(SceneUpdate::ClickVoice(&mut stop_voice)) {
+                vm.advance_timers(16);
+                vm.consume_timer_events();
+                let batch_ready = !vm.has_pending_timer_wait()
+                    && !vm.has_pending_pna_wait()
+                    && !vm.has_pending_animation_wait()
+                    && !vm.has_pending_shake_wait()
+                    && !vm.transition_wait_blocks_dispatch();
+                if (pacing_scene || callback_session)
+                    && !mixed_transition
+                    && async_scene_transition.is_none()
+                    && (finished != 0
+                        || shake_finished
+                        || ((timer_wait_ticks % 4 == 0 || batch_ready)
+                            && (scene.animation_running()
+                                || vm.scene_shake().is_some_and(|shake| shake.active())
+                                || scene.layer_order().iter().any(|name| {
+                                    scene.layer(name).unwrap().payload.animations.is_running()
+                                }))))
+                {
+                    let transform = vm.scene_shake().and_then(|shake| {
+                        shake.draw_frame(2, [1280, 720], || {
+                            next_shake_random(&mut phase_effects.random)
+                        })
+                    });
+                    phase_effects.last_shake = transform;
+                    let render =
+                        || render_scene(&scene, &noise_effects, &host, wait_pc).shake(transform);
+                    if !update(SceneUpdate::Motion {
+                        pc: wait_pc,
+                        render: &render,
+                    }) {
                         return false;
                     }
-                    let mut advance_host = AdvanceHost {
-                        audio: audio.as_mut().unwrap(),
-                        message: &mut message,
-                        calls: &mut message_calls,
-                        clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
-                        stop_voice,
-                    };
-                    let input_generation = vm.animation_input_generation();
-                    let result = vm
-                        .advance_text_with_animations(&mut scene, wait, &mut advance_host)
-                        .unwrap_or_else(|error| {
-                            panic!(
-                                "text/animation input at {:?}, wait={wait:?}: {error:?}",
-                                vm.location()
-                            )
-                        });
-                    if vm.animation_input_generation() != input_generation
-                        && !update(SceneUpdate::AnimationInputAccepted)
+                }
+                continue;
+            }
+            if published_animation_input.is_some()
+                && vm.pending_animation_input().is_none()
+                && !update(SceneUpdate::AnimationWaitEnd {
+                    id: published_animation_input.take().unwrap(),
+                })
+            {
+                return false;
+            }
+            if !vm.timer_wait_blocks_dispatch()
+                && !vm.pna_wait_blocks_dispatch()
+                && !vm.has_pending_animation_wait()
+            {
+                timer_wait_ticks = 0;
+            }
+            if let Some(wait) = parallel_text_wait {
+                if !vm.parallel_active() || (parallel_boundary && parallel_ticks != 0) {
+                    let mut advance = true;
+                    if !update(SceneUpdate::PollParallelText {
+                        id: wait.id,
+                        can_auto_advance: !vm.text_input_changes_waits(wait),
+                        advance: &mut advance,
+                    }) {
+                        return false;
+                    }
+                    if advance {
+                        let mut stop_voice = true;
+                        if !update(SceneUpdate::ClickVoice(&mut stop_voice)) {
+                            return false;
+                        }
+                        let mut advance_host = AdvanceHost {
+                            audio: audio.as_mut().unwrap(),
+                            message: &mut message,
+                            calls: &mut message_calls,
+                            clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
+                            stop_voice,
+                        };
+                        let input_generation = vm.animation_input_generation();
+                        let result = vm
+                            .advance_text_with_animations(&mut scene, wait, &mut advance_host)
+                            .unwrap_or_else(|error| {
+                                panic!(
+                                    "text/animation input at {:?}, wait={wait:?}: {error:?}",
+                                    vm.location()
+                                )
+                            });
+                        if vm.animation_input_generation() != input_generation
+                            && !update(SceneUpdate::AnimationInputAccepted)
+                        {
+                            return false;
+                        }
+                        if matches!(
+                            result,
+                            TextAdvance::Resumed { .. } | TextAdvance::StillWaiting { .. }
+                        ) {
+                            published_phase_root = None;
+                            if !update(SceneUpdate::TextPageConsumed) {
+                                return false;
+                            }
+                            if transferred && transferred_text_limit.is_none() {
+                                execution_passes = 0;
+                            }
+                        }
+                        for event in advance_host.audio.playback.drain(..) {
+                            on_audio(event);
+                        }
+                        match result {
+                            TextAdvance::Resumed { .. } => parallel_text_wait = None,
+                            TextAdvance::StillWaiting { wait } => {
+                                parallel_text_wait = Some(wait);
+                                if !update(SceneUpdate::ParallelTextVisible {
+                                    id: wait.id,
+                                    parallel: false,
+                                    root_checkpoint: scene_phase_checkpoint_enabled
+                                        && published_phase_root
+                                            .is_some_and(|root| root.id == wait.id),
+                                }) || !publish_remaining_text(
+                                    &mut update,
+                                    wait.id,
+                                    text_state.current.as_ref().unwrap().markup.page_marker,
+                                    staged_scene_capture_enabled,
+                                    phase_transition,
+                                    &|| {
+                                        render_scene(
+                                            &scene,
+                                            &noise_effects,
+                                            &host,
+                                            vm.location().pc,
+                                        )
+                                        .shake(
+                                            if staged_scene_capture_enabled {
+                                                phase_shake
+                                            } else {
+                                                None
+                                            },
+                                        )
+                                    },
+                                ) {
+                                    return false;
+                                }
+                            }
+                            TextAdvance::Retained { wait } => {
+                                parallel_text_wait = Some(wait);
+                                if !update(SceneUpdate::ParallelTextVisible {
+                                    id: wait.id,
+                                    parallel: false,
+                                    root_checkpoint: scene_phase_checkpoint_enabled
+                                        && published_phase_root
+                                            .is_some_and(|root| root.id == wait.id),
+                                }) || !publish_remaining_text(
+                                    &mut update,
+                                    wait.id,
+                                    false,
+                                    staged_scene_capture_enabled,
+                                    phase_transition,
+                                    &|| {
+                                        render_scene(
+                                            &scene,
+                                            &noise_effects,
+                                            &host,
+                                            vm.location().pc,
+                                        )
+                                        .shake(
+                                            if staged_scene_capture_enabled {
+                                                phase_shake
+                                            } else {
+                                                None
+                                            },
+                                        )
+                                    },
+                                ) {
+                                    return false;
+                                }
+                            }
+                            TextAdvance::Ignored => panic!("active text input rejected"),
+                        }
+                        continue;
+                    } else if !vm.parallel_active() {
+                        if !update(SceneUpdate::Tick(16)) {
+                            return false;
+                        }
+                        let mixed_transition = mixed_scene_phase_checkpoint_enabled
+                            && async_scene_transition.is_some();
+                        let mixed_shake_finished =
+                            mixed_scene_phase_checkpoint_enabled && vm.advance_scene_shake(16);
+                        if mixed_shake_finished {
+                            vm.consume_scene_shake_completion();
+                        }
+                        let rain_moved = noise_effects.advance(16);
+                        vm.advance_timers(16);
+                        vm.consume_timer_events();
+                        let animation_moved = scene.animation_running();
+                        let mut completed = 0;
+                        if animation_moved {
+                            completed += vm.advance_animations(&mut scene, 16, 16, -1);
+                            completed += vm.advance_pna_animations(&mut scene, 16);
+                            update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
+                            vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                                .unwrap();
+                            vm.consume_pna_events();
+                        }
+                        if !advance_scene_transition(
+                            &mut vm,
+                            &mut host,
+                            &scene,
+                            &noise_effects,
+                            &mut async_scene_transition,
+                            &mut phase_effects,
+                            &mut update,
+                        ) {
+                            return false;
+                        }
+                        if vm.scene_shake().is_some_and(|s| {
+                            !scene_phase_checkpoint_enabled && !s.uses_frame_effect() && s.active()
+                        }) && vm.advance_scene_shake(16)
+                        {
+                            shake_completions += 1;
+                            vm.consume_scene_shake_completion();
+                        }
+                        idle_effect_ticks = idle_effect_ticks.wrapping_add(1);
+                        if (animation_moved || (rain_moved && idle_effect_ticks.is_multiple_of(4)))
+                            && (!scene_phase_checkpoint_enabled || async_scene_transition.is_none())
+                            && !vm.scene_shake().is_some_and(|s| {
+                                (scene_phase_checkpoint_enabled || s.uses_frame_effect())
+                                    && s.active()
+                            })
+                        {
+                            let render = || render_scene(&scene, &noise_effects, &host, wait.from);
+                            if !update(SceneUpdate::IdleMotion {
+                                pc: wait.from,
+                                final_frame: completed != 0,
+                                logical_elapsed_ms: u64::from(idle_effect_ticks) * 16,
+                                render: &render,
+                            }) {
+                                return false;
+                            }
+                        }
+                        if !mixed_transition
+                            && (mixed_shake_finished
+                                || vm.scene_shake().is_some_and(|s| {
+                                    (scene_phase_checkpoint_enabled || s.uses_frame_effect())
+                                        && s.active()
+                                }))
+                        {
+                            let finished = if mixed_scene_phase_checkpoint_enabled {
+                                mixed_shake_finished
+                            } else {
+                                vm.advance_scene_shake(16)
+                            };
+                            if finished && !mixed_scene_phase_checkpoint_enabled {
+                                vm.consume_scene_shake_completion();
+                            }
+                            let shake = vm.scene_shake().unwrap();
+                            if animation_moved || finished || shake.elapsed().is_multiple_of(64) {
+                                let transform = shake.draw_frame(2, [1280, 720], || {
+                                    next_shake_random(&mut phase_effects.random)
+                                });
+                                phase_effects.last_shake = transform;
+                                let render = || {
+                                    let frame =
+                                        render_scene(&scene, &noise_effects, &host, wait.from);
+                                    frame.shake(transform)
+                                };
+                                if !update(SceneUpdate::IdleMotion {
+                                    pc: wait.from,
+                                    final_frame: finished || completed != 0,
+                                    logical_elapsed_ms: u64::from(idle_effect_ticks) * 16,
+                                    render: &render,
+                                }) {
+                                    return false;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            if vm.parallel_child_dispatch_active()
+                && !vm.callback_batch_active()
+                && vm.parallel_wait_pending()
+                && !parallel_boundary
+            {
+                parallel_boundary = true;
+            }
+            if parallel_boundary {
+                if !update(SceneUpdate::PollCancellation) {
+                    return false;
+                }
+                vm.observe_parallel_batch().unwrap();
+                if parallel_ticks != 0 {
+                    if (pacing_scene
+                        || (parallel_callbacks_enabled
+                            && (callback_session || parallel_text_wait.is_some())))
+                        && !update(SceneUpdate::Tick(16))
                     {
                         return false;
                     }
-                    if matches!(
-                        result,
-                        TextAdvance::Resumed { .. } | TextAdvance::StillWaiting { .. }
-                    ) {
-                        published_phase_root = None;
-                        if !update(SceneUpdate::TextPageConsumed) {
-                            return false;
-                        }
-                        if transferred && transferred_text_limit.is_none() {
-                            execution_passes = 0;
-                        }
-                    }
-                    for event in advance_host.audio.playback.drain(..) {
-                        on_audio(event);
-                    }
-                    match result {
-                        TextAdvance::Resumed { .. } => parallel_text_wait = None,
-                        TextAdvance::StillWaiting { wait } => {
-                            parallel_text_wait = Some(wait);
-                            if !update(SceneUpdate::ParallelTextVisible {
-                                id: wait.id,
-                                parallel: false,
-                                root_checkpoint: scene_phase_checkpoint_enabled
-                                    && published_phase_root.is_some_and(|root| root.id == wait.id),
-                            }) || !publish_remaining_text(
-                                &mut update,
-                                wait.id,
-                                text_state.current.as_ref().unwrap().markup.page_marker,
-                                staged_scene_capture_enabled,
-                                phase_transition,
-                                &|| {
-                                    render_scene(&scene, &noise_effects, &host, vm.location().pc)
-                                        .shake(if staged_scene_capture_enabled {
-                                            phase_shake
-                                        } else {
-                                            None
-                                        })
-                                },
-                            ) {
-                                return false;
-                            }
-                        }
-                        TextAdvance::Retained { wait } => {
-                            parallel_text_wait = Some(wait);
-                            if !update(SceneUpdate::ParallelTextVisible {
-                                id: wait.id,
-                                parallel: false,
-                                root_checkpoint: scene_phase_checkpoint_enabled
-                                    && published_phase_root.is_some_and(|root| root.id == wait.id),
-                            }) || !publish_remaining_text(
-                                &mut update,
-                                wait.id,
-                                false,
-                                staged_scene_capture_enabled,
-                                phase_transition,
-                                &|| {
-                                    render_scene(&scene, &noise_effects, &host, vm.location().pc)
-                                        .shake(if staged_scene_capture_enabled {
-                                            phase_shake
-                                        } else {
-                                            None
-                                        })
-                                },
-                            ) {
-                                return false;
-                            }
-                        }
-                        TextAdvance::Ignored => panic!("active text input rejected"),
-                    }
-                    continue;
-                } else if !vm.parallel_active() {
-                    if !update(SceneUpdate::Tick(16)) {
-                        return false;
-                    }
-                    let mixed_transition =
-                        mixed_scene_phase_checkpoint_enabled && async_scene_transition.is_some();
-                    let mixed_shake_finished =
-                        mixed_scene_phase_checkpoint_enabled && vm.advance_scene_shake(16);
-                    if mixed_shake_finished {
-                        vm.consume_scene_shake_completion();
-                    }
-                    let rain_moved = noise_effects.advance(16);
                     vm.advance_timers(16);
                     vm.consume_timer_events();
-                    let animation_moved = scene.animation_running();
-                    let mut completed = 0;
-                    if animation_moved {
-                        completed += vm.advance_animations(&mut scene, 16, 16, -1);
-                        completed += vm.advance_pna_animations(&mut scene, 16);
-                        update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
-                        vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
-                            .unwrap();
-                        vm.consume_pna_events();
+                    noise_effects.advance(16);
+                    let finished = vm.advance_animations(&mut scene, 16, 16, -1)
+                        + if parallel_callbacks_enabled {
+                            vm.advance_pna_animations(&mut scene, 16)
+                        } else {
+                            0
+                        };
+                    vm.consume_pna_events();
+                    update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
+                    vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                        .unwrap();
+                    let mixed_transition =
+                        mixed_scene_phase_checkpoint_enabled && async_scene_transition.is_some();
+                    let shake_finished =
+                        mixed_scene_phase_checkpoint_enabled && vm.advance_scene_shake(16);
+                    if shake_finished {
+                        vm.consume_scene_shake_completion();
                     }
                     if !advance_scene_transition(
                         &mut vm,
@@ -2894,497 +3293,491 @@ pub fn run_scene_probe_with_lazy_frames(
                     ) {
                         return false;
                     }
-                    if vm.scene_shake().is_some_and(|s| {
-                        !scene_phase_checkpoint_enabled && !s.uses_frame_effect() && s.active()
-                    }) && vm.advance_scene_shake(16)
+                    if pacing_scene
+                        && !mixed_transition
+                        && async_scene_transition.is_none()
+                        && (finished != 0
+                            || shake_finished
+                            || (mixed_scene_phase_checkpoint_enabled
+                                && parallel_ticks.is_multiple_of(4)
+                                && vm.scene_shake().is_some_and(|s| s.active()))
+                            || (parallel_ticks.is_multiple_of(4)
+                                && scene.layer_order().iter().any(|name| {
+                                    scene.layer(name).unwrap().payload.animations.is_running()
+                                })))
                     {
-                        shake_completions += 1;
-                        vm.consume_scene_shake_completion();
-                    }
-                    idle_effect_ticks = idle_effect_ticks.wrapping_add(1);
-                    if (animation_moved || (rain_moved && idle_effect_ticks.is_multiple_of(4)))
-                        && (!scene_phase_checkpoint_enabled || async_scene_transition.is_none())
-                        && !vm.scene_shake().is_some_and(|s| {
-                            (scene_phase_checkpoint_enabled || s.uses_frame_effect()) && s.active()
-                        })
-                    {
-                        let render = || render_scene(&scene, &noise_effects, &host, wait.from);
-                        if !update(SceneUpdate::IdleMotion {
-                            pc: wait.from,
-                            final_frame: completed != 0,
-                            logical_elapsed_ms: u64::from(idle_effect_ticks) * 16,
+                        let pc = vm.location().pc;
+                        let transform = if mixed_scene_phase_checkpoint_enabled {
+                            phase_effects.draw(&vm)
+                        } else {
+                            None
+                        };
+                        let render =
+                            || render_scene(&scene, &noise_effects, &host, pc).shake(transform);
+                        if !update(SceneUpdate::Motion {
+                            pc,
                             render: &render,
                         }) {
                             return false;
                         }
                     }
-                    if !mixed_transition
-                        && (mixed_shake_finished
-                            || vm.scene_shake().is_some_and(|s| {
-                                (scene_phase_checkpoint_enabled || s.uses_frame_effect())
-                                    && s.active()
-                            }))
-                    {
-                        let finished = if mixed_scene_phase_checkpoint_enabled {
-                            mixed_shake_finished
-                        } else {
-                            vm.advance_scene_shake(16)
-                        };
-                        if finished && !mixed_scene_phase_checkpoint_enabled {
-                            vm.consume_scene_shake_completion();
-                        }
-                        let shake = vm.scene_shake().unwrap();
-                        if animation_moved || finished || shake.elapsed().is_multiple_of(64) {
-                            let transform = shake.draw_frame(2, [1280, 720], || {
-                                next_shake_random(&mut phase_effects.random)
-                            });
-                            phase_effects.last_shake = transform;
-                            let render = || {
-                                let frame = render_scene(&scene, &noise_effects, &host, wait.from);
-                                frame.shake(transform)
-                            };
-                            if !update(SceneUpdate::IdleMotion {
-                                pc: wait.from,
-                                final_frame: finished || completed != 0,
-                                logical_elapsed_ms: u64::from(idle_effect_ticks) * 16,
-                                render: &render,
-                            }) {
-                                return false;
-                            }
-                        }
+                }
+                parallel_ticks += 1;
+                let mut skip_active = false;
+                if parallel_skip_enabled
+                    && vm.parallel_needs_skip_decision()
+                    && !update(SceneUpdate::ParallelSkip(&mut skip_active))
+                {
+                    return false;
+                }
+                let transition_was_active = vm.transition_active();
+                let dispatch_ready = vm
+                    .dispatch_parallel_batch_with_skip(&mut host, skip_active)
+                    .unwrap_or_else(|error| panic!("parallel at {:?}: {error:?}", vm.location()));
+                if transition_was_active && !vm.transition_active() {
+                    async_scene_transition = None;
+                    if !update(SceneUpdate::TransitionCanceled {
+                        pc: vm.location().pc,
+                    }) {
+                        return false;
+                    }
+                }
+                if !dispatch_ready
+                    || (vm.parallel_wait_pending() && vm.pending_pna_callback().is_none())
+                {
+                    continue;
+                }
+                parallel_boundary = false;
+                if vm.parallel_child_dispatch_active() && vm.pending_pna_callback().is_some() {
+                    // Original child dispatcher selects a ready callback before waits.
+                    // Its cursor must not change until the previous batch is observed.
+                    continue;
+                }
+            }
+            let location = vm.location();
+            vm.validate_callback_instruction()
+                .unwrap_or_else(|error| panic!("callback instruction at {location:?}: {error:?}"));
+            if vm.parallel_child_at_bound() {
+                parallel_boundary = true;
+                continue;
+            }
+            #[cfg(feature = "lua-menu")]
+            if window_effects_enabled {
+                let opcode = location.opcode.unwrap_or(0xff);
+                let mut started = false;
+                {
+                    let mut state = window.borrow_mut();
+                    let w = state.as_mut().unwrap();
+                    if matches!(opcode, 0x14 | 0x15) && !w.active() && !w.open {
+                        started = w.apply(true, false);
+                    }
+                }
+                if started {
+                    let state = window.borrow();
+                    let w = state.as_ref().unwrap();
+                    if !update(SceneUpdate::WindowOpacity {
+                        alphas: w.alphas,
+                        open: w.open,
+                        active: w.active(),
+                        close_name: w.close_name,
+                    }) {
+                        return false;
+                    }
+                }
+                if window.borrow().as_ref().unwrap().blocks(opcode) {
+                    if !update(SceneUpdate::Tick(16)) {
+                        return false;
+                    }
+                    vm.advance_timers(16);
+                    vm.consume_timer_events();
+                    noise_effects.advance(16);
+                    vm.advance_animations(&mut scene, 16, 16, -1);
+                    vm.advance_pna_animations(&mut scene, 16);
+                    vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                        .unwrap();
+                    vm.consume_pna_events();
+                    update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
+                    if mixed_scene_phase_checkpoint_enabled && vm.advance_scene_shake(16) {
+                        vm.consume_scene_shake_completion();
+                    }
+                    if !advance_scene_transition(
+                        &mut vm,
+                        &mut host,
+                        &scene,
+                        &noise_effects,
+                        &mut async_scene_transition,
+                        &mut phase_effects,
+                        &mut update,
+                    ) {
+                        return false;
+                    }
+                    if !mixed_scene_phase_checkpoint_enabled && vm.advance_scene_shake(16) {
+                        vm.consume_scene_shake_completion();
                     }
                     continue;
                 }
             }
-        }
-        if vm.parallel_child_dispatch_active()
-            && !vm.callback_batch_active()
-            && vm.parallel_wait_pending()
-            && !parallel_boundary
-        {
-            parallel_boundary = true;
-        }
-        if parallel_boundary {
-            if !update(SceneUpdate::PollCancellation) {
-                return false;
+            // No E6 or window idle tick above dispatched a WS2 instruction.
+            execution_passes += 1;
+            if unsealed_animation_batch {
+                // Verified mode-3 intervals may also yield at an empty-callback PNA input wait.
+                assert!(
+                    matches!(
+                        location.opcode,
+                        Some(0x09 | 0x11 | 0x12 | 0x14 | 0x45 | 0x47 | 0x48 | 0x57)
+                    ) || (pna_input_enabled && location.opcode == Some(0x52) && {
+                        let p = advhd_script::native_pna::PnaPlayParameters::parse(
+                            vm.active_instruction().unwrap().unwrap().operands,
+                        )
+                        .unwrap();
+                        p.mode == 2 && p.callback.is_empty()
+                    }),
+                    "unverified animation batch boundary at {location:?}"
+                );
             }
-            vm.observe_parallel_batch().unwrap();
-            if parallel_ticks != 0 {
-                if (pacing_scene
-                    || (parallel_callbacks_enabled
-                        && (callback_session || parallel_text_wait.is_some())))
-                    && !update(SceneUpdate::Tick(16))
+            if include_next_layer
+                && !transferred
+                && (location.opcode != Some(0x07)
+                    || !(follow_script_transfers || transferred_text_limit.is_some()))
+                && location.pc
+                    == if include_layer_order {
+                        extended_stop
+                    } else if include_pna_play {
+                        668
+                    } else if include_pna {
+                        635
+                    } else if include_sound {
+                        541
+                    } else if include_bgm {
+                        442
+                    } else {
+                        404
+                    }
+            {
+                break;
+            }
+            if matches!(location.opcode, Some(0x07 | 0x0f))
+                && (follow_script_transfers || transferred_text_limit.is_some() || !is_opening)
+            {
+                let target = if location.opcode == Some(0x07) {
+                    let operands = vm.active_instruction().unwrap().unwrap().operands;
+                    if let StoryEntry::After {
+                        selection,
+                        permanent_flags,
+                    } = entry
+                    {
+                        if location.origin == Some("MAINMENU") {
+                            assert!(
+                                after_prelude_reset,
+                                "AFTER launch missed original FD boundary"
+                            );
+                            let expected = match selection {
+                                1 => b"ANNA_1_12".as_slice(),
+                                2 => b"IYO_14",
+                                3 => b"CLAIRE_13",
+                                4 => b"RIRI_16",
+                                5 => b"GRAND_1_15",
+                                _ => unreachable!(),
+                            };
+                            assert_eq!(
+                                operands[..operands.len() - 1].to_ascii_uppercase(),
+                                expected
+                            );
+                            assert!(vm.control().flags()[..1000].iter().all(|flag| !flag));
+                            assert!(vm.control().numbers()[..200]
+                                .iter()
+                                .all(|value| *value == 0.0));
+                            assert!(permanent_flags
+                                .iter()
+                                .all(|flag| vm.control().flags()[usize::from(*flag)]));
+                        }
+                    }
+                    vm.step(|name| transfer_scripts(name).program(name, true))
+                        .unwrap_or_else(|error| {
+                            panic!("script transfer at {location:?}: {error:?}")
+                        });
+                    &operands[..operands.len() - 1]
+                } else {
+                    let choices = vm
+                        .choice_options()
+                        .unwrap_or_else(|error| panic!("choice at {location:?}: {error:?}"));
+                    assert!(!choices.is_empty(), "no visible choice at {location:?}");
+                    let labels: Vec<_> = choices
+                        .iter()
+                        .map(|entry| {
+                            let label = encoding_rs::SHIFT_JIS
+                                .decode_without_bom_handling_and_without_replacement(entry.label)
+                                .unwrap_or_else(|| {
+                                    panic!(
+                                        "choice label at {location:?} ID {} is not CP932",
+                                        entry.id
+                                    )
+                                });
+                            (entry.id, label.into_owned())
+                        })
+                        .collect();
+                    let mut selection = None;
+                    if !update(SceneUpdate::Choice {
+                        script: &script_identity,
+                        pc: location.pc,
+                        options: &labels,
+                        autosave: !vm.shortcut_restrictions().1,
+                        selection: &mut selection,
+                        render: &|| render_scene(&scene, &noise_effects, &host, location.pc),
+                    }) {
+                        return false;
+                    }
+                    let selection = selection
+                        .unwrap_or_else(|| panic!("no choice confirmation at {location:?}"));
+                    vm.choose_script(selection, |name| transfer_scripts(name).program(name, true))
+                        .unwrap_or_else(|error| {
+                            panic!("choice confirmation at {location:?}: {error:?}")
+                        });
+                    let action = choices
+                        .iter()
+                        .find(|entry| entry.id == selection)
+                        .unwrap()
+                        .action_operands;
+                    &action[..action.len() - 1]
+                };
+                script_identity = vm.location().origin.unwrap().to_owned();
+                script_units = script_identity.encode_utf16().collect();
+                let mut target = Decoder::new(
+                    transfer_scripts(target).body(target).unwrap(),
+                    Profile::AdvHd19910Candidate,
+                );
+                opening_instructions.clear();
+                while let Some(i) = target.next_instruction().unwrap() {
+                    opening_instructions.insert(i.pc, i);
+                }
+                let lines = text_line_count(vm.active_program());
+                text_state
+                    .read_lines
+                    .entry(script_units.clone())
+                    .or_insert_with(|| ReadLines::new(lines));
+                transferred = true;
+                pacing_scene = true;
+                executed.push(location.opcode.unwrap());
+                continue;
+            }
+            if let Some(wait) = vm.pending_text() {
+                assert_eq!(
+                    queued_input.take(),
+                    Some(wait),
+                    "no Advance without presenter input"
+                );
+                assert!(extended_stop >= 2323);
+                assert!(message.active);
+                let mut stop_voice = true;
+                if !update(SceneUpdate::ClickVoice(&mut stop_voice)) {
+                    return false;
+                }
+                let mut input_host = AdvanceHost {
+                    audio: audio.as_mut().unwrap(),
+                    message: &mut message,
+                    calls: &mut message_calls,
+                    clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
+                    stop_voice,
+                };
+                let input_generation = vm.animation_input_generation();
+                let result = vm
+                    .advance_text_with_animations(&mut scene, wait, &mut input_host)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "text/animation input at {:?}, wait={wait:?}: {error:?}",
+                            vm.location()
+                        )
+                    });
+                if vm.animation_input_generation() != input_generation
+                    && !update(SceneUpdate::AnimationInputAccepted)
                 {
                     return false;
                 }
-                vm.advance_timers(16);
-                vm.consume_timer_events();
-                noise_effects.advance(16);
-                let finished = vm.advance_animations(&mut scene, 16, 16, -1)
-                    + if parallel_callbacks_enabled {
-                        vm.advance_pna_animations(&mut scene, 16)
-                    } else {
-                        0
-                    };
-                vm.consume_pna_events();
-                update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
-                vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
-                    .unwrap();
-                let mixed_transition =
-                    mixed_scene_phase_checkpoint_enabled && async_scene_transition.is_some();
-                let shake_finished =
-                    mixed_scene_phase_checkpoint_enabled && vm.advance_scene_shake(16);
-                if shake_finished {
-                    vm.consume_scene_shake_completion();
-                }
-                if !advance_scene_transition(
-                    &mut vm,
-                    &mut host,
-                    &scene,
-                    &noise_effects,
-                    &mut async_scene_transition,
-                    &mut phase_effects,
-                    &mut update,
+                if matches!(
+                    result,
+                    TextAdvance::Resumed { .. } | TextAdvance::StillWaiting { .. }
                 ) {
+                    published_phase_root = None;
+                    if !update(SceneUpdate::TextPageConsumed) {
+                        return false;
+                    }
+                    if transferred && transferred_text_limit.is_none() {
+                        execution_passes = 0;
+                    }
+                }
+                for event in audio.as_mut().unwrap().playback.drain(..) {
+                    on_audio(event);
+                }
+                delivered_input = Some(wait);
+                if let TextAdvance::StillWaiting { wait } | TextAdvance::Retained { wait } = result
+                {
+                    parallel_text_wait = Some(wait);
+                    if !update(SceneUpdate::ParallelTextVisible {
+                        id: wait.id,
+                        parallel: false,
+                        root_checkpoint: scene_phase_checkpoint_enabled
+                            && published_phase_root.is_some_and(|root| root.id == wait.id),
+                    }) || !publish_remaining_text(
+                        &mut update,
+                        wait.id,
+                        matches!(result, TextAdvance::StillWaiting { .. })
+                            && text_state.current.as_ref().unwrap().markup.page_marker,
+                        staged_scene_capture_enabled,
+                        phase_transition,
+                        &|| {
+                            render_scene(&scene, &noise_effects, &host, vm.location().pc).shake(
+                                if staged_scene_capture_enabled {
+                                    phase_shake
+                                } else {
+                                    None
+                                },
+                            )
+                        },
+                    ) {
+                        return false;
+                    }
+                } else {
+                    assert!(matches!(result, TextAdvance::Resumed { .. }));
+                }
+                continue;
+            }
+            if location.opcode == Some(0x14)
+                && vm.transition_active()
+                && !(scene_phase_checkpoint_enabled && async_scene_transition.is_some())
+            {
+                // Legacy journals finished the transition before publishing T.
+                // J8 keeps verified mode-0 controllers alive: native 471900/457860
+                // dispatch text without draining their clocks (round112 oracle).
+                loop {
+                    if !update(SceneUpdate::PollCancellation) {
+                        return false;
+                    }
+                    if async_scene_transition.is_some() && !update(SceneUpdate::EffectTick(16)) {
+                        return false;
+                    }
+                    if !advance_scene_transition(
+                        &mut vm,
+                        &mut host,
+                        &scene,
+                        &noise_effects,
+                        &mut async_scene_transition,
+                        &mut phase_effects,
+                        &mut update,
+                    ) {
+                        return false;
+                    }
+                    if !vm.transition_active() {
+                        break;
+                    }
+                }
+                assert!(
+                    !vm.transition_active(),
+                    "nonblocking transition exceeded frame budget"
+                );
+            }
+        }
+        resume_pretext = false;
+        let location = vm.location();
+        if matches!(location.opcode, Some(0x14 | 0x17)) {
+            if snapshots_enabled && location.opcode == Some(0x14) {
+                let instruction = vm.active_instruction().unwrap().unwrap();
+                let boundary_script = location
+                    .origin
+                    .or_else(|| call_scripts.identity(vm.active_program()))
+                    .expect("snapshot text identity");
+                let mut capture = false;
+                if !update(SceneUpdate::SnapshotOpportunity {
+                    script: boundary_script,
+                    pc: instruction.pc,
+                    next_pc: instruction.next_pc,
+                    capture: &mut capture,
+                }) {
                     return false;
                 }
-                if pacing_scene
-                    && !mixed_transition
-                    && async_scene_transition.is_none()
-                    && (finished != 0
-                        || shake_finished
-                        || (mixed_scene_phase_checkpoint_enabled
-                            && parallel_ticks.is_multiple_of(4)
-                            && vm.scene_shake().is_some_and(|s| s.active()))
-                        || (parallel_ticks.is_multiple_of(4)
-                            && scene.layer_order().iter().any(|name| {
-                                scene.layer(name).unwrap().payload.animations.is_running()
-                            })))
-                {
-                    let pc = vm.location().pc;
-                    let transform = if mixed_scene_phase_checkpoint_enabled {
-                        phase_effects.draw(&vm)
-                    } else {
-                        None
+                if capture {
+                    assert!(
+                        !retain_history_checkpoints && delegate_audio_playback,
+                        "persistent snapshot requires delegated audio and nonrecursive history"
+                    );
+                    if let Some(a) = &audio {
+                        assert!(
+                            a.voice.as_ref().is_none_or(|v| v.pcm.is_none())
+                                && a.sounds.values().all(|v| v.voice.is_none())
+                                && a.detached_sounds.is_empty()
+                                && a.detached_bgm.is_empty(),
+                            "snapshot cannot discard PCM state"
+                        );
+                    }
+                    let saved = SavedCore {
+                        header: state_codec::Header::new(scope, entry),
+                        vm: VmSnapshot::capture_with_program_ids(&vm, identify_program)
+                            .expect("snapshot program identities"),
+                        message_calls: message_calls.iter().map(|s| (*s).to_owned()).collect(),
+                        name_calls: name_host.calls.iter().map(|s| (*s).to_owned()).collect(),
+                        host: SavedHost {
+                            archive_name: host.archive_name.clone(),
+                            notices: host.notices.clone(),
+                            scene_snapshot: host.scene_snapshot.clone(),
+                            injected_capture: host.injected_capture,
+                            selected_effect: host.selected_effect,
+                            special_resets: host.special_resets,
+                            face: host.face.clone(),
+                            mask: host.mask.clone(),
+                            unverified_layer_draws: host.unverified_layer_draws.clone(),
+                        },
+                        #[cfg(feature = "lua-menu")]
+                        window: window.borrow().clone(),
+                        scene: scene.clone(),
+                        text_state: text_state.map_checkpoints(|c| {
+                            assert!(c.is_none(), "snapshot history must not recurse");
+                        }),
+                        audio: audio.clone(),
+                        name_host: name_host.clone(),
+                        message: message.clone(),
+                        script_identity: script_identity.clone(),
+                        script_units: script_units.clone(),
+                        delivered_input,
+                        prepared_title: prepared_title.clone(),
+                        queued_input,
+                        executed: executed.clone(),
+                        autosave_ordinal,
+                        noise_effects: noise_effects.clone(),
+                        shake_draws: shake_draws.clone(),
+                        shake_completions,
+                        unsealed_animation_batch,
+                        parallel_boundary,
+                        parallel_ticks,
+                        idle_effect_ticks,
+                        parallel_text_wait,
+                        published_phase_root,
+                        pacing_scene,
+                        transferred,
+                        after_prelude_reset,
+                        transferred_texts,
+                        async_scene_transition: async_scene_transition.clone(),
+                        phase_effects: phase_effects.clone(),
+                        execution_budget,
+                        execution_passes,
+                        callback_session,
+                        timer_wait_ticks,
+                        timer_wait_pc,
+                        pna_wait_pc,
+                        animation_wait_pc,
+                        published_animation_input,
+                        gallery_flags: gallery_flags.to_vec(),
                     };
-                    let render =
-                        || render_scene(&scene, &noise_effects, &host, pc).shake(transform);
-                    if !update(SceneUpdate::Motion {
-                        pc,
-                        render: &render,
+                    let encode = Rc::new(move || state_codec::encode(&saved));
+                    if !update(SceneUpdate::SnapshotBoundary {
+                        script: boundary_script,
+                        pc: instruction.pc,
+                        next_pc: instruction.next_pc,
+                        encode,
                     }) {
                         return false;
                     }
                 }
             }
-            parallel_ticks += 1;
-            let mut skip_active = false;
-            if parallel_skip_enabled
-                && vm.parallel_needs_skip_decision()
-                && !update(SceneUpdate::ParallelSkip(&mut skip_active))
-            {
-                return false;
-            }
-            let transition_was_active = vm.transition_active();
-            let dispatch_ready = vm
-                .dispatch_parallel_batch_with_skip(&mut host, skip_active)
-                .unwrap_or_else(|error| panic!("parallel at {:?}: {error:?}", vm.location()));
-            if transition_was_active && !vm.transition_active() {
-                async_scene_transition = None;
-                if !update(SceneUpdate::TransitionCanceled {
-                    pc: vm.location().pc,
-                }) {
-                    return false;
-                }
-            }
-            if !dispatch_ready
-                || (vm.parallel_wait_pending() && vm.pending_pna_callback().is_none())
-            {
-                continue;
-            }
-            parallel_boundary = false;
-            if vm.parallel_child_dispatch_active() && vm.pending_pna_callback().is_some() {
-                // Original child dispatcher selects a ready callback before waits.
-                // Its cursor must not change until the previous batch is observed.
-                continue;
-            }
-        }
-        let location = vm.location();
-        vm.validate_callback_instruction()
-            .unwrap_or_else(|error| panic!("callback instruction at {location:?}: {error:?}"));
-        if vm.parallel_child_at_bound() {
-            parallel_boundary = true;
-            continue;
-        }
-        #[cfg(feature = "lua-menu")]
-        if window_effects_enabled {
-            let opcode = location.opcode.unwrap_or(0xff);
-            let mut started = false;
-            {
-                let mut state = window.borrow_mut();
-                let w = state.as_mut().unwrap();
-                if matches!(opcode, 0x14 | 0x15) && !w.active() && !w.open {
-                    started = w.apply(true, false);
-                }
-            }
-            if started {
-                let state = window.borrow();
-                let w = state.as_ref().unwrap();
-                if !update(SceneUpdate::WindowOpacity {
-                    alphas: w.alphas,
-                    open: w.open,
-                    active: w.active(),
-                    close_name: w.close_name,
-                }) {
-                    return false;
-                }
-            }
-            if window.borrow().as_ref().unwrap().blocks(opcode) {
-                if !update(SceneUpdate::Tick(16)) {
-                    return false;
-                }
-                vm.advance_timers(16);
-                vm.consume_timer_events();
-                noise_effects.advance(16);
-                vm.advance_animations(&mut scene, 16, 16, -1);
-                vm.advance_pna_animations(&mut scene, 16);
-                vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
-                    .unwrap();
-                vm.consume_pna_events();
-                update_sound_scene(&scene, &mut audio, &mut on_audio, |p| p.size());
-                if mixed_scene_phase_checkpoint_enabled && vm.advance_scene_shake(16) {
-                    vm.consume_scene_shake_completion();
-                }
-                if !advance_scene_transition(
-                    &mut vm,
-                    &mut host,
-                    &scene,
-                    &noise_effects,
-                    &mut async_scene_transition,
-                    &mut phase_effects,
-                    &mut update,
-                ) {
-                    return false;
-                }
-                if !mixed_scene_phase_checkpoint_enabled && vm.advance_scene_shake(16) {
-                    vm.consume_scene_shake_completion();
-                }
-                continue;
-            }
-        }
-        // No E6 or window idle tick above dispatched a WS2 instruction.
-        execution_passes += 1;
-        if unsealed_animation_batch {
-            // Verified mode-3 intervals may also yield at an empty-callback PNA input wait.
-            assert!(
-                matches!(
-                    location.opcode,
-                    Some(0x09 | 0x11 | 0x12 | 0x14 | 0x45 | 0x47 | 0x48 | 0x57)
-                ) || (pna_input_enabled && location.opcode == Some(0x52) && {
-                    let p = advhd_script::native_pna::PnaPlayParameters::parse(
-                        vm.active_instruction().unwrap().unwrap().operands,
-                    )
-                    .unwrap();
-                    p.mode == 2 && p.callback.is_empty()
-                }),
-                "unverified animation batch boundary at {location:?}"
-            );
-        }
-        if include_next_layer
-            && !transferred
-            && (location.opcode != Some(0x07)
-                || !(follow_script_transfers || transferred_text_limit.is_some()))
-            && location.pc
-                == if include_layer_order {
-                    extended_stop
-                } else if include_pna_play {
-                    668
-                } else if include_pna {
-                    635
-                } else if include_sound {
-                    541
-                } else if include_bgm {
-                    442
-                } else {
-                    404
-                }
-        {
-            break;
-        }
-        if matches!(location.opcode, Some(0x07 | 0x0f))
-            && (follow_script_transfers || transferred_text_limit.is_some() || !is_opening)
-        {
-            let target = if location.opcode == Some(0x07) {
-                let operands = vm.active_instruction().unwrap().unwrap().operands;
-                if let StoryEntry::After {
-                    selection,
-                    permanent_flags,
-                } = entry
-                {
-                    if location.origin == Some("MAINMENU") {
-                        assert!(
-                            after_prelude_reset,
-                            "AFTER launch missed original FD boundary"
-                        );
-                        let expected = match selection {
-                            1 => b"ANNA_1_12".as_slice(),
-                            2 => b"IYO_14",
-                            3 => b"CLAIRE_13",
-                            4 => b"RIRI_16",
-                            5 => b"GRAND_1_15",
-                            _ => unreachable!(),
-                        };
-                        assert_eq!(
-                            operands[..operands.len() - 1].to_ascii_uppercase(),
-                            expected
-                        );
-                        assert!(vm.control().flags()[..1000].iter().all(|flag| !flag));
-                        assert!(vm.control().numbers()[..200]
-                            .iter()
-                            .all(|value| *value == 0.0));
-                        assert!(permanent_flags
-                            .iter()
-                            .all(|flag| vm.control().flags()[usize::from(*flag)]));
-                    }
-                }
-                vm.step(|name| transfer_scripts(name).program(name, true))
-                    .unwrap_or_else(|error| panic!("script transfer at {location:?}: {error:?}"));
-                &operands[..operands.len() - 1]
-            } else {
-                let choices = vm
-                    .choice_options()
-                    .unwrap_or_else(|error| panic!("choice at {location:?}: {error:?}"));
-                assert!(!choices.is_empty(), "no visible choice at {location:?}");
-                let labels: Vec<_> = choices
-                    .iter()
-                    .map(|entry| {
-                        let label = encoding_rs::SHIFT_JIS
-                            .decode_without_bom_handling_and_without_replacement(entry.label)
-                            .unwrap_or_else(|| {
-                                panic!("choice label at {location:?} ID {} is not CP932", entry.id)
-                            });
-                        (entry.id, label.into_owned())
-                    })
-                    .collect();
-                let mut selection = None;
-                if !update(SceneUpdate::Choice {
-                    script: &script_identity,
-                    pc: location.pc,
-                    options: &labels,
-                    autosave: !vm.shortcut_restrictions().1,
-                    selection: &mut selection,
-                    render: &|| render_scene(&scene, &noise_effects, &host, location.pc),
-                }) {
-                    return false;
-                }
-                let selection =
-                    selection.unwrap_or_else(|| panic!("no choice confirmation at {location:?}"));
-                vm.choose_script(selection, |name| transfer_scripts(name).program(name, true))
-                    .unwrap_or_else(|error| {
-                        panic!("choice confirmation at {location:?}: {error:?}")
-                    });
-                let action = choices
-                    .iter()
-                    .find(|entry| entry.id == selection)
-                    .unwrap()
-                    .action_operands;
-                &action[..action.len() - 1]
-            };
-            script_identity = vm.location().origin.unwrap().to_owned();
-            script_units = script_identity.encode_utf16().collect();
-            let mut target = Decoder::new(
-                transfer_scripts(target).body(target).unwrap(),
-                Profile::AdvHd19910Candidate,
-            );
-            opening_instructions.clear();
-            while let Some(i) = target.next_instruction().unwrap() {
-                opening_instructions.insert(i.pc, i);
-            }
-            let lines = text_line_count(vm.active_program());
-            text_state
-                .read_lines
-                .entry(script_units.clone())
-                .or_insert_with(|| ReadLines::new(lines));
-            transferred = true;
-            pacing_scene = true;
-            executed.push(location.opcode.unwrap());
-            continue;
-        }
-        if let Some(wait) = vm.pending_text() {
-            assert_eq!(
-                queued_input.take(),
-                Some(wait),
-                "no Advance without presenter input"
-            );
-            assert!(extended_stop >= 2323);
-            assert!(message.active);
-            let mut stop_voice = true;
-            if !update(SceneUpdate::ClickVoice(&mut stop_voice)) {
-                return false;
-            }
-            let mut input_host = AdvanceHost {
-                audio: audio.as_mut().unwrap(),
-                message: &mut message,
-                calls: &mut message_calls,
-                clear_page: text_state.current.as_ref().unwrap().markup.page_marker,
-                stop_voice,
-            };
-            let input_generation = vm.animation_input_generation();
-            let result = vm
-                .advance_text_with_animations(&mut scene, wait, &mut input_host)
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "text/animation input at {:?}, wait={wait:?}: {error:?}",
-                        vm.location()
-                    )
-                });
-            if vm.animation_input_generation() != input_generation
-                && !update(SceneUpdate::AnimationInputAccepted)
-            {
-                return false;
-            }
-            if matches!(
-                result,
-                TextAdvance::Resumed { .. } | TextAdvance::StillWaiting { .. }
-            ) {
-                published_phase_root = None;
-                if !update(SceneUpdate::TextPageConsumed) {
-                    return false;
-                }
-                if transferred && transferred_text_limit.is_none() {
-                    execution_passes = 0;
-                }
-            }
-            for event in audio.as_mut().unwrap().playback.drain(..) {
-                on_audio(event);
-            }
-            delivered_input = Some(wait);
-            if let TextAdvance::StillWaiting { wait } | TextAdvance::Retained { wait } = result {
-                parallel_text_wait = Some(wait);
-                if !update(SceneUpdate::ParallelTextVisible {
-                    id: wait.id,
-                    parallel: false,
-                    root_checkpoint: scene_phase_checkpoint_enabled
-                        && published_phase_root.is_some_and(|root| root.id == wait.id),
-                }) || !publish_remaining_text(
-                    &mut update,
-                    wait.id,
-                    matches!(result, TextAdvance::StillWaiting { .. })
-                        && text_state.current.as_ref().unwrap().markup.page_marker,
-                    staged_scene_capture_enabled,
-                    phase_transition,
-                    &|| {
-                        render_scene(&scene, &noise_effects, &host, vm.location().pc).shake(
-                            if staged_scene_capture_enabled {
-                                phase_shake
-                            } else {
-                                None
-                            },
-                        )
-                    },
-                ) {
-                    return false;
-                }
-            } else {
-                assert!(matches!(result, TextAdvance::Resumed { .. }));
-            }
-            continue;
-        }
-        if location.opcode == Some(0x14)
-            && vm.transition_active()
-            && !(scene_phase_checkpoint_enabled && async_scene_transition.is_some())
-        {
-            // Legacy journals finished the transition before publishing T.
-            // J8 keeps verified mode-0 controllers alive: native 471900/457860
-            // dispatch text without draining their clocks (round112 oracle).
-            loop {
-                if !update(SceneUpdate::PollCancellation) {
-                    return false;
-                }
-                if async_scene_transition.is_some() && !update(SceneUpdate::EffectTick(16)) {
-                    return false;
-                }
-                if !advance_scene_transition(
-                    &mut vm,
-                    &mut host,
-                    &scene,
-                    &noise_effects,
-                    &mut async_scene_transition,
-                    &mut phase_effects,
-                    &mut update,
-                ) {
-                    return false;
-                }
-                if !vm.transition_active() {
-                    break;
-                }
-            }
-            assert!(
-                !vm.transition_active(),
-                "nonblocking transition exceeded frame budget"
-            );
-        }
-        if matches!(location.opcode, Some(0x14 | 0x17)) {
+
             let active_script = location
                 .origin
                 .or_else(|| call_scripts.identity(vm.active_program()))
@@ -5809,8 +6202,9 @@ fn read_streamed_resource(path: &Path, name: &str) -> io::Result<(Vec<u8>, u64)>
 
 // Explicit unity-volume, full-clip state fixture. Routing comes from the
 // externally evaluated original Lua; this is not a production Lua adapter.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct OpeningAudioFixture {
+    #[serde(skip)]
     resources: std::rc::Rc<std::cell::RefCell<session_resources::SessionResources>>,
     playback: Vec<AudioEvent>,
     archive: PathBuf,
@@ -5830,14 +6224,17 @@ struct OpeningAudioFixture {
     // needs to retain a detached decoded clip for inspection.
     decode_pcm: bool,
     retain_detached_pcm: bool,
+    #[serde(skip)]
     detached_sounds: Vec<(FixtureSound, Option<advhd_audio::FadeOut>)>,
+    #[serde(skip)]
     detached_bgm: Vec<(advhd_audio::PcmVoice, Option<advhd_audio::FadeOut>)>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct FixtureBgm {
     slot: Vec<u16>,
     resource: Vec<u16>,
+    #[serde(skip)]
     pcm: Option<advhd_audio::PcmVoice>,
     volume_target: Option<u16>,
 }
@@ -5976,10 +6373,11 @@ impl advhd_vm::BgmHost for OpeningAudioFixture {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct FixtureSound {
     base_volume: u16,
     repeats: i16,
+    #[serde(skip)]
     voice: Option<advhd_audio::PcmVoice>,
     associated_name: Vec<u16>,
     associated_context: i32,
@@ -5990,7 +6388,7 @@ struct FixtureSound {
 
 type PanLayerIdentity = (advhd_vm::GraphicKind, advhd_vm::GraphicIdentity);
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct PanSceneLayer {
     key: Vec<u16>,
     image_stem: Vec<u8>,

@@ -2,7 +2,7 @@ use crate::{NativeScriptVm, ScriptStepOutcome, SessionError, StepOutcome, Transi
 use advhd_script::native_shake::ShakeParameters;
 /// Random translation with optional coverage scaling.
 /// Draw offsets are scoped to one draw; the native layer is reset afterwards.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SceneShake {
     stage: u8,
     amplitude: [f32; 2],
@@ -15,7 +15,7 @@ pub struct SceneShake {
     waiting: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SceneShakeFrame {
     Transform { offset: [f32; 2], scale: [f32; 2] },
     RadialBlur { extent: f32 },

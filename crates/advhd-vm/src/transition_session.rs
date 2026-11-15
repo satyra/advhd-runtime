@@ -6,7 +6,7 @@ use crate::{
 };
 
 /// One script execution context, empty callback-string subset of opcode 65.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TransitionSession {
     driver: OneShotTransitionDriver,
     pub(crate) waiting: bool,

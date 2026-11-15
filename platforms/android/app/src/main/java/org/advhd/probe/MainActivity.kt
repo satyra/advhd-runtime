@@ -50,13 +50,16 @@ private fun acceptPhasePublication(
 
 class MainActivity : Activity() {
     companion object { init { System.loadLibrary("advhd_android_probe") } }
-    private external fun nativeStart(root: String, script: String, restoreTo: Int, restoreMarker: Int, choices: String, foreground: Boolean, journal: String, checkpointRoot: String, entry: String, expectedResources: String): Long
+    private val snapshotEvents = ArrayList<String>()
+    private external fun nativeStart(root: String, script: String, restoreTo: Int, restoreMarker: Int, choices: String, foreground: Boolean, journal: String, checkpointRoot: String, entry: String, expectedResources: String, cacheRecord: String): Long
     private external fun nativeParallelSkip(sessionId: Long, active: Boolean)
     private external fun nativeChoose(pc: Int, id: Int)
     private external fun nativeForeground(foreground: Boolean)
     private external fun nativePoll(): String
     private external fun nativeTakeFrame(): IntArray
     private external fun nativeSavePhase(id: Long, slot: Int, epoch: Long)
+    private external fun nativePruneSnapshots(cacheRoot: String, liveRecords: String)
+    private external fun nativeCacheSnapshot(id: Long, script: String, pc: Int, marker: Int, choices: String, journal: String, entry: String, resources: String, cacheRecord: String)
     private external fun nativeAdvance(id: Long)
     private external fun nativeAdvanceAnimation(id: Long)
     private external fun nativeStop()
@@ -566,11 +569,12 @@ class MainActivity : Activity() {
                                 val deleted = nativeDeleteAction(root, page, dataPage, 498, dataEditing, marked)
                                 val edit = saves.edit()
                                 for (index in deleted) {
-                                    for (field in listOf("pc", "script", "choices", "sample", "date", "preview", "thumbnail", "marker", "journal", "entry", "gain_state")) {
+                                    for (field in listOf("pc", "script", "choices", "sample", "date", "preview", "thumbnail", "marker", "journal", "entry", "gain_state", "cache_id")) {
                                         edit.remove(checkpointKey(index, field))
                                     }
                                 }
                                 if (edit.commit()) {
+                                    pruneSnapshotCache()
                                     marked = intArrayOf()
                                     dataEditing = false
                                     showPage()
@@ -1226,6 +1230,28 @@ class MainActivity : Activity() {
     private fun checkpointKey(slot: Int, field: String): String =
         if (slot == 1) field else "slot_${slot}_$field"
 
+    private fun pruneSnapshotCache() {
+        val slotKey = Regex("slot_(\\d+)_pc")
+        val records = saves.all.keys.mapNotNull { key ->
+            if (key == "pc") 1 else slotKey.matchEntire(key)?.groupValues?.get(1)?.toIntOrNull()
+        }.filter { checkpointPc(it) != null }.map(::checkpointCacheIdentity).distinct().sorted()
+        nativePruneSnapshots(File(filesDir, "engine-snapshots").absolutePath, records.joinToString("\n"))
+    }
+
+    private fun checkpointCacheIdentity(slot: Int): String {
+        saves.getString(checkpointKey(slot, "cache_id"), null)?.let { return it }
+        // Legacy records have no UUID. Bind every existing field, including gain
+        // and date, without modifying the original preference record.
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+        for (field in listOf("pc", "script", "choices", "sample", "date", "preview", "thumbnail", "marker", "journal", "entry", "gain_state")) {
+            val value = saves.all[checkpointKey(slot, field)]?.toString().orEmpty().toByteArray(Charsets.UTF_8)
+            hash.update(field.toByteArray(Charsets.UTF_8))
+            hash.update(java.nio.ByteBuffer.allocate(4).putInt(value.size).array())
+            hash.update(value)
+        }
+        return "legacy-" + hash.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+    }
+
     private fun checkpointPc(slot: Int): Int? =
         saves.getInt(checkpointKey(slot, "pc"), -1).takeIf { it >= 0 }
 
@@ -1280,6 +1306,7 @@ class MainActivity : Activity() {
             return
         }
         val edit = saves.edit()
+        val cacheRecord = java.util.UUID.randomUUID().toString()
         val history = when (slot) {
             0 -> listOf(0, 101, 102, 103, 104)
             201 -> (201..205).toList()
@@ -1292,7 +1319,7 @@ class MainActivity : Activity() {
             edit.putInt(checkpointKey(destination, "pc"), previousPc)
             edit.putLong(checkpointKey(destination, "date"), saves.getLong(checkpointKey(source, "date"), 0L))
             edit.putInt(checkpointKey(destination, "marker"), saves.getInt(checkpointKey(source, "marker"), 0))
-            for (field in listOf("script", "choices", "sample", "preview", "thumbnail", "journal", "entry", "gain_state")) {
+            for (field in listOf("script", "choices", "sample", "preview", "thumbnail", "journal", "entry", "gain_state", "cache_id")) {
                 edit.putString(checkpointKey(destination, field), saves.getString(checkpointKey(source, field), null))
             }
         }
@@ -1304,10 +1331,17 @@ class MainActivity : Activity() {
             .putString(checkpointKey(slot, "choices"), choiceHistory)
             .putString(checkpointKey(slot, "journal"), if (checkpointRequiresJournal) checkpointJournal else "")
             .putString(checkpointKey(slot, "gain_state"), gainState)
+            .putString(checkpointKey(slot, "cache_id"), cacheRecord)
             .putString(checkpointKey(slot, "sample"), if (storyEntry == "S1:opening") sampleIdentity(pc, script) else storyResources)
             .putLong(checkpointKey(slot, "date"), System.currentTimeMillis())
             .putString(checkpointKey(slot, "preview"), preview)
             .putString(checkpointKey(slot, "thumbnail"), Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP)))
+        if (saved) pruneSnapshotCache()
+        if (saved && nativeSessionId != 0L) {
+            nativeCacheSnapshot(nativeSessionId, script, pc, marker, choiceHistory,
+                if (checkpointRequiresJournal) checkpointJournal else "", storyEntry,
+                if (storyEntry == "S1:opening") "" else storyResources, cacheRecord)
+        }
         loadButton.isEnabled = checkpointPc(1) != null
         if (!saved || !automatic) {
             status.text = if (saved) "已存档 · PC $pc" else "写入存档失败"
@@ -1336,7 +1370,7 @@ class MainActivity : Activity() {
             if (entry != "S1:opening" && savedSample.isNullOrEmpty()) throw IllegalStateException("鉴赏剧情存档缺少资源指纹")
             val gain = AudioSceneCheckpoint.decode(saves.getString(checkpointKey(slot, "gain_state"), null))
             startStory(pc, script, choices, saves.getInt(checkpointKey(slot, "marker"), 0), journal, entry,
-                if (entry == "S1:opening") "" else savedSample!!, null, gain)
+                if (entry == "S1:opening") "" else savedSample!!, null, gain, checkpointCacheIdentity(slot))
             playSystemCue("qload")
         } catch (e: IllegalStateException) {
             status.text = "读档失败：${e.message}"
@@ -1483,8 +1517,10 @@ class MainActivity : Activity() {
 
     private fun startStory(target: Int?, script: String, choices: String, marker: Int, journal: String, entry: String,
                            expectedResources: String, preservedAudio: AudioVoice?,
-                           gain: AudioSceneCheckpoint? = null) {
+                           gain: AudioSceneCheckpoint? = null, cacheRecord: String = "") {
         clearOpeningKeeping(preservedAudio)
+        snapshotEvents.clear()
+        pruneSnapshotCache()
         storyEntry = entry
         storyResources = ""
         background.contentDescription = "Rust 虚拟机当前场景"
@@ -1498,7 +1534,7 @@ class MainActivity : Activity() {
         }
         nativeEffectSpeed(settings.getInt("effect_speed", 0))
         nativeClickVoice(settings.getBoolean("click_voice", false))
-        nativeSessionId = nativeStart(gameRoot.absolutePath, script, target ?: 0, marker, choices, foreground, journal, File(filesDir, "movie-checkpoints").absolutePath, entry, expectedResources)
+        nativeSessionId = nativeStart(gameRoot.absolutePath, script, target ?: 0, marker, choices, foreground, journal, File(filesDir, "movie-checkpoints").absolutePath, entry, expectedResources, cacheRecord)
         ownsNativeSession = true
         restoredAudio = gain
         restoringJournal = journal.isNotEmpty()
@@ -2053,6 +2089,12 @@ class MainActivity : Activity() {
                 hadEvent = event.isNotEmpty()
                 if (hadEvent) {
                     when (event.substringBefore('\t')) {
+                        "CACHE_READY", "CACHE_ERROR", "SNAPSHOT_HIT", "SNAPSHOT_MISS", "CACHE_PRUNED" -> {
+                            if (snapshotEvents.size == 256) snapshotEvents.removeAt(0)
+                            snapshotEvents.add(event)
+                            android.util.Log.d("AdvHDSnapshot", event)
+                            if (event.startsWith("CACHE_READY\t")) pruneSnapshotCache()
+                        }
                         "WF" -> {
                             val values = event.split('\t')
                             windowEffectOpen = values[1].toBooleanStrict()

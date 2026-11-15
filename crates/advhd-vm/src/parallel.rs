@@ -14,6 +14,7 @@ pub enum ParallelContext {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum ParallelPhase {
     AwaitRootWait = 0,
     RunPrefix = 1,
@@ -37,7 +38,7 @@ pub enum ParallelError {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ParallelSchedule {
     start_pc: u32,
     split_pc: u32,
@@ -68,7 +69,7 @@ pub enum ParallelTick {
     ReleaseChildThenDispatchRoot,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ParallelDispatch {
     pending: ParallelSchedule,
     /// Request native 521140 before dispatch: remove context 1 events.
@@ -236,6 +237,8 @@ impl ParallelDispatch {
 #[derive(Clone)]
 pub(crate) struct ParallelExecution<'p, 'b> {
     program: &'p crate::NativeProgram<'b>,
+    // Provenance of schedule.child_pc; callbacks can yield in a different body.
+    schedule_program: &'p crate::NativeProgram<'b>,
     schedule: ParallelSchedule,
     dispatch: Option<ParallelDispatch>,
     root: Option<RootCursor<'p, 'b>>,
@@ -248,6 +251,142 @@ struct RootCursor<'p, 'b> {
     callback_frames: Vec<usize>,
     timer: std::collections::VecDeque<crate::timer_session::TimerWait>,
     text: Option<crate::TextWait>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ParallelSnapshot {
+    origin: String,
+    schedule: ParallelSchedule,
+    dispatch: Option<ParallelDispatch>,
+    schedule_cursor: crate::snapshot::CursorSnapshot,
+    dispatch_cursor: Option<crate::snapshot::CursorSnapshot>,
+    root: Option<RootSnapshot>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct RootSnapshot {
+    pc: usize,
+    frames: Vec<crate::snapshot::CursorSnapshot>,
+    callback_frames: Vec<usize>,
+    timer: std::collections::VecDeque<crate::timer_session::TimerWait>,
+    text: Option<crate::TextWait>,
+}
+
+impl<'b> ParallelExecution<'_, 'b> {
+    pub(crate) fn capture(
+        &self,
+        context: &mut crate::snapshot::CaptureContext<'_, 'b>,
+    ) -> Result<ParallelSnapshot, crate::SnapshotError> {
+        let snapshot = ParallelSnapshot {
+            origin: context.origin(self.program)?,
+            schedule: self.schedule,
+            dispatch: self.dispatch,
+            schedule_cursor: context
+                .cursor(self.schedule_program, self.schedule.child_pc as usize)?,
+            dispatch_cursor: self
+                .dispatch
+                .map(|dispatch| {
+                    let program = if dispatch.cancel_child_events
+                        || self.schedule.phase == ParallelPhase::AwaitRootWait
+                    {
+                        self.program
+                    } else {
+                        self.schedule_program
+                    };
+                    context.cursor(program, dispatch.pending.child_pc as usize)
+                })
+                .transpose()?,
+            root: self
+                .root
+                .as_ref()
+                .map(|root| {
+                    crate::snapshot::validate_pc(self.program, root.pc)?;
+                    crate::snapshot::validate_callback_frames(
+                        &root.callback_frames,
+                        root.frames.len(),
+                    )?;
+                    Ok(RootSnapshot {
+                        pc: root.pc,
+                        frames: context.frames(&root.frames)?,
+                        callback_frames: root.callback_frames.clone(),
+                        timer: root.timer.clone(),
+                        text: root.text,
+                    })
+                })
+                .transpose()?,
+        };
+        snapshot.validate_ranges(self.program)?;
+        Ok(snapshot)
+    }
+}
+
+impl ParallelSnapshot {
+    fn validate_ranges(
+        &self,
+        program: &crate::NativeProgram<'_>,
+    ) -> Result<(), crate::SnapshotError> {
+        for schedule in
+            std::iter::once(self.schedule).chain(self.dispatch.map(|dispatch| dispatch.pending))
+        {
+            if !(schedule.start_pc < schedule.split_pc
+                && schedule.split_pc < schedule.end_pc
+                && schedule.end_pc <= i32::MAX as u32)
+            {
+                return Err(crate::SnapshotError::InvalidParallelRange);
+            }
+            for pc in [schedule.start_pc, schedule.split_pc, schedule.end_pc] {
+                crate::snapshot::validate_pc(program, pc as usize)?;
+            }
+        }
+        if self.schedule_cursor.pc != self.schedule.child_pc as usize {
+            return Err(crate::SnapshotError::InvalidParallelRange);
+        }
+        if self
+            .dispatch
+            .map(|dispatch| dispatch.pending.child_pc as usize)
+            != self.dispatch_cursor.as_ref().map(|cursor| cursor.pc)
+        {
+            return Err(crate::SnapshotError::InvalidParallelRange);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore<'p, 'b, R: FnMut(&str) -> Option<&'p crate::NativeProgram<'b>>>(
+        &self,
+        context: &mut crate::snapshot::RestoreContext<'p, 'b, R>,
+    ) -> Result<ParallelExecution<'p, 'b>, crate::SnapshotError> {
+        let program = context.program(&self.origin)?;
+        self.validate_ranges(program)?;
+        let (schedule_program, _) = context.cursor(&self.schedule_cursor)?;
+        if let Some(cursor) = &self.dispatch_cursor {
+            context.cursor(cursor)?;
+        }
+        let root = self
+            .root
+            .as_ref()
+            .map(|root| {
+                crate::snapshot::validate_pc(program, root.pc)?;
+                crate::snapshot::validate_callback_frames(
+                    &root.callback_frames,
+                    root.frames.len(),
+                )?;
+                Ok(RootCursor {
+                    pc: root.pc,
+                    frames: context.frames(&root.frames)?,
+                    callback_frames: root.callback_frames.clone(),
+                    timer: root.timer.clone(),
+                    text: root.text,
+                })
+            })
+            .transpose()?;
+        Ok(ParallelExecution {
+            program,
+            schedule_program,
+            schedule: self.schedule,
+            dispatch: self.dispatch,
+            root,
+        })
+    }
 }
 
 impl ParallelExecution<'_, '_> {
@@ -317,6 +456,7 @@ impl crate::NativeScriptVm<'_, '_> {
         self.control.pc = schedule.root_entry_pc() as usize;
         self.parallel = Some(ParallelExecution {
             program,
+            schedule_program: program,
             schedule,
             dispatch: None,
             root: None,
@@ -398,6 +538,7 @@ impl crate::NativeScriptVm<'_, '_> {
                     })
                 }
                 .map_err(ParallelExecutionError::Schedule)?;
+            parallel.schedule_program = self.control.program;
             parallel.dispatch = None;
         }
         Ok(())
@@ -753,6 +894,7 @@ mod tests {
             });
         vm.parallel = Some(ParallelExecution {
             program: &program,
+            schedule_program: &program,
             schedule: schedule(),
             dispatch: None,
             root: Some(RootCursor {
@@ -818,6 +960,107 @@ mod tests {
     }
 
     #[test]
+    fn durable_parallel_cursor_keeps_program_provenance_across_callback_observation() {
+        let program =
+            crate::NativeProgram::decode(&[0xe6, 10, 0, 0, 0, 11, 0, 0, 0, 0x71, 0x71, 0x71], 4)
+                .unwrap()
+                .with_origin("PARENT".into());
+        let callback = crate::NativeProgram::decode(b"\x0b\0\0\x01\x71", 2)
+            .unwrap()
+            .with_origin("CALLBACK".into());
+        let mut vm = crate::NativeScriptVm::new(
+            crate::NativeControlVm::new(&program, vec![false], 0).unwrap(),
+            2,
+        );
+        vm.begin_parallel().unwrap();
+        vm.pending_text = Some(crate::TextWait {
+            id: 1,
+            from: 0,
+            next_pc: 11,
+        });
+        vm.dispatch_parallel_batch(&mut NoTransition).unwrap();
+        vm.frames.push((&program, 9));
+        vm.callback_frames.push(1);
+        vm.control.program = &callback;
+        // 4 is a callback instruction start, but inside the parent's E6 operands.
+        vm.control.pc = 4;
+        let resolve = |id: &str| match id {
+            "PARENT" => Some(&program),
+            "CALLBACK" => Some(&callback),
+            _ => None,
+        };
+        let snapshot = crate::VmSnapshot::capture(&vm).unwrap();
+        let mut restored = snapshot.restore(resolve).unwrap();
+        // Before observation, schedule.child_pc still belongs to PARENT at 9.
+        assert!(std::ptr::eq(
+            restored.parallel.as_ref().unwrap().schedule_program,
+            &program
+        ));
+        vm.observe_parallel_batch().unwrap();
+        restored.observe_parallel_batch().unwrap();
+        let encoded = bincode::serialize(&crate::VmSnapshot::capture(&restored).unwrap()).unwrap();
+        assert_eq!(
+            encoded,
+            bincode::serialize(&crate::VmSnapshot::capture(&vm).unwrap()).unwrap()
+        );
+        let snapshot: crate::VmSnapshot = bincode::deserialize(&encoded).unwrap();
+        let restored = snapshot.restore(resolve).unwrap();
+        // After observation, the same scheduler field belongs to CALLBACK at 4.
+        assert!(std::ptr::eq(
+            restored.parallel.as_ref().unwrap().schedule_program,
+            &callback
+        ));
+        assert_eq!(restored.parallel.as_ref().unwrap().schedule.child_pc, 4);
+    }
+
+    #[test]
+    fn durable_snapshot_preserves_root_and_inflight_child_dispatch() {
+        let program =
+            crate::NativeProgram::decode(&[0xe6, 10, 0, 0, 0, 11, 0, 0, 0, 0x71, 0x71, 0x71], 4)
+                .unwrap()
+                .with_origin("PARALLEL".into());
+        let mut vm = crate::NativeScriptVm::new(
+            crate::NativeControlVm::new(&program, vec![], 0).unwrap(),
+            2,
+        );
+        vm.begin_parallel().unwrap();
+        vm.pending_text = Some(crate::TextWait {
+            id: 17,
+            from: 0,
+            next_pc: 11,
+        });
+        vm.text_input_order.insert(17, 29);
+        assert!(vm.dispatch_parallel_batch(&mut NoTransition).unwrap());
+        let encode = |vm: &crate::NativeScriptVm<'_, '_>| {
+            bincode::serialize(&crate::VmSnapshot::capture(vm).unwrap()).unwrap()
+        };
+        let encoded = encode(&vm);
+        let snapshot: crate::VmSnapshot = bincode::deserialize(&encoded).unwrap();
+        let mut restored = snapshot.restore(|_| Some(&program)).unwrap();
+        assert_eq!(encode(&restored), encoded);
+        assert!(restored.parallel_child_dispatch_active());
+        assert_eq!(
+            restored
+                .parallel
+                .as_ref()
+                .unwrap()
+                .root
+                .as_ref()
+                .unwrap()
+                .text,
+            vm.parallel.as_ref().unwrap().root.as_ref().unwrap().text
+        );
+        vm.observe_parallel_batch().unwrap();
+        restored.observe_parallel_batch().unwrap();
+        assert_eq!(encode(&vm), encode(&restored));
+        assert_eq!(
+            vm.dispatch_parallel_batch(&mut NoTransition).unwrap(),
+            restored.dispatch_parallel_batch(&mut NoTransition).unwrap()
+        );
+        assert_eq!(encode(&vm), encode(&restored));
+    }
+
+    #[test]
     fn skip_dispatches_tail_instead_of_prefix_at_first_root_wait() {
         let program =
             crate::NativeProgram::decode(&[0xe6, 10, 0, 0, 0, 11, 0, 0, 0, 0x71, 0x71, 0x71], 4)
@@ -871,6 +1114,7 @@ mod tests {
         finished.phase = ParallelPhase::AwaitTailEvents;
         vm.parallel = Some(ParallelExecution {
             program: &program,
+            schedule_program: &program,
             schedule: finished,
             dispatch: None,
             root: Some(RootCursor {
@@ -913,6 +1157,7 @@ mod tests {
         };
         vm.parallel = Some(ParallelExecution {
             program: &program,
+            schedule_program: &program,
             schedule: schedule(),
             dispatch: None,
             root: Some(RootCursor {

@@ -1,5 +1,5 @@
 //! Per-script read bits observed in 457C18..457CA4. Persistence is separate.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReadLines {
     line_count: u32,
     bits: Vec<u8>,

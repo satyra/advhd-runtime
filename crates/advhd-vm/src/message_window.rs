@@ -1,12 +1,12 @@
 use crate::{NativeScriptVm, SessionError};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MessageWindowOperation {
     Open,
     Close,
     Reset,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MessageWindowRequest {
     pub id: u64,
     pub raw: [u8; 2],
@@ -14,7 +14,7 @@ pub struct MessageWindowRequest {
     pub callback_argument: bool,
     pub end_dispatch_batch: bool,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MessageWindowPhase {
     Application,
     Effect,
@@ -24,11 +24,11 @@ pub enum MessageWindowProgress {
     WaitingForEffect,
     Completed { from: usize, to: usize },
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PendingWindow {
     pub request: MessageWindowRequest,
     pub phase: MessageWindowPhase,
-    next_pc: usize,
+    pub(crate) next_pc: usize,
 }
 
 impl NativeScriptVm<'_, '_> {

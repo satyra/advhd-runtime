@@ -1,6 +1,7 @@
 use crate::lua_window::{self, WindowController, WindowPlan};
 use std::path::Path;
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WindowRuntime {
     pub open: bool,
     pub alphas: [f32; 5],

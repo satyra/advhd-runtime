@@ -21,3 +21,6 @@ mod resource_cache;
 mod confirmation_bridge;
 #[cfg(target_os = "android")]
 mod gallery_bridge;
+
+#[cfg(any(target_os = "android", test))]
+mod snapshot_cache;

@@ -16,12 +16,12 @@ pub trait PnaAnimationHost: GraphicsHost {
         deferred: bool,
     ) -> Result<u32, Self::Error>;
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct PnaEvent {
     layer: Vec<u16>,
     animation: Vec<u16>,
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PnaWait {
     registration: u64,
     event: PnaEvent,
@@ -31,14 +31,14 @@ pub(crate) struct PnaWait {
 }
 /// A nonempty 52 callback is a fixed native kind-2 registration, independent
 /// of the playback mode. Its target is already decoded in resource-string mode.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PnaCallback {
     registration: u64,
     event: PnaEvent,
     pub(crate) target: Vec<u16>,
     ready: bool,
 }
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PnaSession {
     pub(crate) waiting: VecDeque<PnaWait>,
     events: VecDeque<PnaEvent>,

@@ -8,7 +8,7 @@ pub struct TransitionTick {
     pub completion_event: bool,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OneShotTransitionDriver {
     clock: Option<TransitionClock>,
     emit_completion: bool,

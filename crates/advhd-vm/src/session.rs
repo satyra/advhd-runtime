@@ -2,8 +2,8 @@ use crate::message_window::{MessageWindowRequest, PendingWindow};
 use crate::scene_capture::{PendingCapture, SceneCaptureRequest};
 use crate::{NativeControlVm, NativeProgram, StepOutcome, VmError};
 
-#[derive(Clone, Copy, Default)]
-struct ShortcutState {
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ShortcutState {
     gestures_disabled: bool,
     data_disabled: bool,
     disable_data_backup: bool,
@@ -49,7 +49,7 @@ pub struct NativeScriptVm<'program, 'bytes> {
     pub(crate) read_choices: std::collections::BTreeMap<String, std::collections::BTreeSet<u16>>,
     pub(crate) frames: Vec<(&'program NativeProgram<'bytes>, usize)>,
     pub(crate) max_depth: usize,
-    shortcuts: ShortcutState,
+    pub(crate) shortcuts: ShortcutState,
     pub(crate) parallel: Option<crate::parallel::ParallelExecution<'program, 'bytes>>,
     pub(crate) pending_window: Option<PendingWindow>,
     pub(crate) next_window_id: u64,

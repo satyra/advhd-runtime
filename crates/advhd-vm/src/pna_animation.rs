@@ -5,13 +5,13 @@ use crate::{
 use advhd_script::native_pna::PnaKeyParameters;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PnaKey {
     pub frame: i16,
     pub fraction: f32,
     pub flag: bool,
 }
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PnaTrack {
     keys: Vec<PnaKey>,
     unique_frames: Vec<i16>,
@@ -25,7 +25,7 @@ impl PnaTrack {
         &self.unique_frames
     }
 }
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PnaAnimationBank {
     tracks: BTreeMap<Vec<u16>, PnaTrack>,
 }
@@ -168,7 +168,7 @@ impl<'program, 'bytes> NativeScriptVm<'program, 'bytes> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PnaPlayback {
     clock: crate::TransitionClock,
     duration: u32,

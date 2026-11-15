@@ -5,3 +5,7 @@ edition.workspace = true
 
 [dependencies]
 advhd-script = { path = "../advhd-script" }
+serde = { version = "1", features = ["derive", "rc"] }
+
+[dev-dependencies]
+bincode = "1.3.3"

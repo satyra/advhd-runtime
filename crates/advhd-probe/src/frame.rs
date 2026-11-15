@@ -19,7 +19,7 @@ pub fn prepare_discarded_frame(render: &dyn Fn() -> Frame) {
     drop(render());
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
@@ -27,7 +27,7 @@ pub struct Frame {
     pub argb: Vec<i32>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum CapturedTransition {
     Mosaic,
     RadialBlur,
@@ -54,7 +54,7 @@ pub enum CapturedTransition {
     ZoomInTarget,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum MaskedTransition {
     Fade,
     ZoomTarget,

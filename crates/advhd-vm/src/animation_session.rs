@@ -13,14 +13,14 @@ enum InputConsumer {
 
 const CAMERA_EVENT_NAME: &[u16] = &[37, 67, 97, 109, 101, 114, 97, 37];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AnimationKey {
     layer: Vec<u16>,
     animation: Vec<u16>,
     context: i32,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AnimationSession {
     pub(crate) waiting: Option<Vec<AnimationKey>>,
     same_batch_waits: Vec<AnimationKey>,
@@ -884,6 +884,57 @@ mod tests {
             self.0 += 1;
             Ok(())
         }
+    }
+
+    #[test]
+    fn durable_snapshot_preserves_active_scene_tracks_and_wait_events() {
+        let program = NativeProgram::decode(&[], 1)
+            .unwrap()
+            .with_origin("ANIMATION".into());
+        let mut vm = NativeScriptVm::new(NativeControlVm::new(&program, vec![], 0).unwrap(), 1);
+        let key = AnimationKey {
+            layer: vec![1],
+            animation: vec![2],
+            context: -1,
+        };
+        vm.register_animation_wait(key);
+        vm.end_animation_dispatch_batch();
+        let mut scene = input_scene();
+        vm.advance_animations(&mut scene, 16, 16, -1);
+        vm.advance_animations(&mut scene, 184, 16, -1);
+        let encoded = bincode::serialize(&crate::VmSnapshot::capture(&vm).unwrap()).unwrap();
+        let snapshot: crate::VmSnapshot = bincode::deserialize(&encoded).unwrap();
+        let mut restored = snapshot.restore(|_| Some(&program)).unwrap();
+        let scene_bytes = bincode::serialize(&scene).unwrap();
+        let mut restored_scene: SceneState<StandardGraphic<()>, ()> =
+            bincode::deserialize(&scene_bytes).unwrap();
+        assert_eq!(
+            restored.pending_animation_input(),
+            vm.pending_animation_input()
+        );
+        for delta in [16, 200, 900] {
+            assert_eq!(
+                vm.advance_animations(&mut scene, delta, 16, -1),
+                restored.advance_animations(&mut restored_scene, delta, 16, -1)
+            );
+            assert_eq!(
+                bincode::serialize(&scene).unwrap(),
+                bincode::serialize(&restored_scene).unwrap()
+            );
+            // Include the completion queue before consumers remove it.
+            assert_eq!(
+                bincode::serialize(&crate::VmSnapshot::capture(&vm).unwrap()).unwrap(),
+                bincode::serialize(&crate::VmSnapshot::capture(&restored).unwrap()).unwrap()
+            );
+            assert_eq!(
+                vm.consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                    .unwrap(),
+                restored
+                    .consume_animation_events(|_, _, _| Ok::<(), ()>(()))
+                    .unwrap()
+            );
+        }
+        assert!(!restored.has_pending_animation_wait());
     }
 
     #[test]

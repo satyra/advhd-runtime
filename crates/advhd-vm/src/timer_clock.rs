@@ -1,7 +1,7 @@
 /// Native named-timer payload (+20, +24, +28), distinct from transition clocks.
 /// A pool must remove the timer and enqueue event 2 when `advance` returns true.
 /// This value alone does not manage names, registration, or script resumption.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TimerClock {
     pub running: bool,
     pub duration_ticks: u32,

@@ -6,7 +6,7 @@ use advhd_script::native_text::TextParameters;
 use std::collections::BTreeMap;
 
 /// Verified native event: kind 0, context 0, name %Message%, empty auxiliaries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TextWait {
     /// Host input must target the displayed request, not a later page.
     pub id: u64,
@@ -14,7 +14,7 @@ pub struct TextWait {
     pub next_pc: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TextSubmission {
     pub script: Vec<u16>,
     pub line_id: u32,
@@ -28,11 +28,21 @@ pub struct TextSubmission {
 
 /// Portable text/read/history state; checkpoint representation belongs to the
 /// runtime adapter. It may own an in-memory snapshot rather than native bytes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TextState<C: Clone> {
     pub read_lines: BTreeMap<Vec<u16>, ReadLines>,
     pub history: UnvoicedTextHistory<C>,
     pub current: Option<TextSubmission>,
+}
+impl<C: Clone> TextState<C> {
+    /// Map the opaque host checkpoint without changing read or history state.
+    pub fn map_checkpoints<D: Clone>(&self, map: impl FnMut(&C) -> D) -> TextState<D> {
+        TextState {
+            read_lines: self.read_lines.clone(),
+            history: self.history.map_checkpoints(map),
+            current: self.current.clone(),
+        }
+    }
 }
 impl<C: Clone> Default for TextState<C> {
     fn default() -> Self {

@@ -1,6 +1,6 @@
 use crate::{TimerClock, TimerScale};
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct NamedTimer {
     name: Vec<u16>,
     hash: u32,
@@ -9,7 +9,7 @@ struct NamedTimer {
 
 /// Candidate 1.9.9.10 timer iteration order matters when several timers expire
 /// in one frame. Preserve its observed hash-group list order, not Rust map order.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct TimerBank {
     timers: Vec<NamedTimer>,
     buckets: usize,

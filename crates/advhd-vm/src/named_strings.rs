@@ -20,7 +20,7 @@ pub enum NamedStringError {
     UnsupportedCaseMapping,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NamedStrings {
     values: BTreeMap<Vec<u16>, Vec<u16>>,
     dirty: bool,

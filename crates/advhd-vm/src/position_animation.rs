@@ -1,7 +1,7 @@
 use crate::{AnimationCurve, OneShotAnimationScalar, TransitionClockPhase};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct PositionAnimationSegment {
     pub displacement: [f32; 2],
     pub curve: AnimationCurve,
@@ -17,7 +17,7 @@ pub enum PositionAnimationError {
     UnsupportedInterrupt,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct ScalarSegment {
     displacement: f32,
     curve: AnimationCurve,
@@ -25,7 +25,7 @@ struct ScalarSegment {
     delay: u32,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct ScalarTrack {
     segments: Vec<ScalarSegment>,
     replay_segments: usize,
@@ -36,7 +36,7 @@ struct ScalarTrack {
     finish_requested: bool,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct LoopProgress {
     elapsed: u32,
     cumulative: f32,
@@ -104,7 +104,7 @@ impl ScalarTrack {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct NamedPositionAnimation {
     channels: BTreeMap<usize, ScalarTrack>,
     running: bool,
@@ -115,7 +115,7 @@ struct NamedPositionAnimation {
 /// Layer alpha, position/scale XY, and finite whole-sequence replays.
 /// An active sequence can accept appended segments and staged channels.
 /// Replays use the tracks and segments captured at the initial start.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PositionAnimationBank {
     named: BTreeMap<Vec<u16>, NamedPositionAnimation>,
 }

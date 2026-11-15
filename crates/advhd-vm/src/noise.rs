@@ -3,12 +3,13 @@ use crate::rain::{RainConfig, RainEffect, RainRandom};
 use advhd_script::native_noise::NoiseParameters;
 use std::collections::BTreeMap;
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum NamedEffect {
     Noise(NoiseEffect),
     Rain(RainEffect),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NamedEffects {
     effects: BTreeMap<Vec<u16>, NamedEffect>,
     random: RainRandom,
@@ -36,7 +37,7 @@ impl NamedEffects {
         moved
     }
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NoiseEffect {
     pub name: Vec<u16>,
     pub subtype: i16,

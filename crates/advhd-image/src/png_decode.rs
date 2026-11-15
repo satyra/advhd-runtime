@@ -29,11 +29,38 @@ impl Default for PngDecodeLimits {
 }
 
 /// Raw PNG samples expanded to RGBA8, without color or alpha correction.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct DecodedImage {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) rgba: Vec<u8>,
+}
+
+impl<'de> serde::Deserialize<'de> for DecodedImage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Stored {
+            width: u32,
+            height: u32,
+            rgba: Vec<u8>,
+        }
+        let image = <Stored as serde::Deserialize>::deserialize(deserializer)?;
+        let expected = u64::from(image.width) * u64::from(image.height);
+        if image.width == 0
+            || image.height == 0
+            || expected > (DEFAULT_LIMIT_BYTES / 4) as u64
+            || expected * 4 != image.rgba.len() as u64
+        {
+            return Err(serde::de::Error::custom(
+                "snapshot image dimensions/payload mismatch",
+            ));
+        }
+        Ok(Self {
+            width: image.width,
+            height: image.height,
+            rgba: image.rgba,
+        })
+    }
 }
 
 impl DecodedImage {

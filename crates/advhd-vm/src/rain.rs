@@ -2,7 +2,7 @@
 
 use advhd_script::native_noise::NoiseParameters;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct RainConfig {
     pub eye: [f32; 3],
     pub target: [f32; 3],
@@ -55,7 +55,7 @@ impl RainConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct RainParticle {
     pub position: [f32; 3],
     pub velocity: [f32; 3],
@@ -65,6 +65,7 @@ pub struct RainParticle {
     grounded: Option<(u32, u32)>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RainEffect {
     pub config: RainConfig,
     pub particles: Vec<RainParticle>,
@@ -101,9 +102,26 @@ impl RainEffect {
     }
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RainRandom {
+    #[serde(with = "random_words")]
     words: [u32; 624],
     cursor: usize,
+}
+
+mod random_words {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(words: &[u32; 624], serializer: S) -> Result<S::Ok, S::Error> {
+        words.as_slice().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u32; 624], D::Error> {
+        let words = Vec::<u32>::deserialize(deserializer)?;
+        words.try_into().map_err(|words: Vec<u32>| {
+            serde::de::Error::invalid_length(words.len(), &"624 MT19937 state words")
+        })
+    }
 }
 
 impl Default for RainRandom {
@@ -139,6 +157,49 @@ impl RainRandom {
         word ^= (word << 7) & 0x9d2c5680;
         word ^= (word << 15) & 0xefc60000;
         word ^ (word >> 18)
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn durable_random_state_continues_across_twist_and_particle_updates() {
+        let mut random = RainRandom::default();
+        for _ in 0..617 {
+            random.next_word();
+        }
+        let encoded = bincode::serialize(&random).unwrap();
+        let mut restored: RainRandom = bincode::deserialize(&encoded).unwrap();
+        for _ in 0..1400 {
+            assert_eq!(random.next_word(), restored.next_word());
+        }
+        let config = RainConfig {
+            eye: [0.0, 15.0, 0.0],
+            target: [0.0, 0.0, -10.0],
+            opacity: 0.5,
+            rgb: [1.0; 3],
+            first_height: 10.0,
+            radius: 8.0,
+            count: 5,
+        };
+        let mut effect = RainEffect::new(config, vec![65], &mut random);
+        let mut restored_effect: RainEffect =
+            bincode::deserialize(&bincode::serialize(&effect).unwrap()).unwrap();
+        restored = bincode::deserialize(&bincode::serialize(&random).unwrap()).unwrap();
+        for delta in [16, 20, 300, 1500, 3500, 16] {
+            effect.advance(delta, &mut random);
+            restored_effect.advance(delta, &mut restored);
+            assert_eq!(
+                bincode::serialize(&effect).unwrap(),
+                bincode::serialize(&restored_effect).unwrap()
+            );
+            assert_eq!(
+                bincode::serialize(&random).unwrap(),
+                bincode::serialize(&restored).unwrap()
+            );
+        }
     }
 }
 

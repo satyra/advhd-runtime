@@ -82,6 +82,22 @@ final class EngineStartupScenario {
                 if(pc!=null&&!row.getBoolean("restoring")&&row.getString("status").startsWith("真实脚本")&&!pc.equals(lastPc)) {
                     pages++;
                     if(pages==1) {
+                        if (loading) {
+                            AfterScenario.awaitCheckpoint(test, a);
+                            observedFrame[0] = (byte[]) AfterScenario.main(test, () -> {
+                                AfterScenario.require(pc.equals(AfterScenario.get(a, "currentPc")), "Checkpoint advanced before frozen target capture");
+                                Bitmap boundary = AfterScenario.checkpointFrame(a);
+                                int[] pixels = new int[boundary.getWidth() * boundary.getHeight()];
+                                boundary.getPixels(pixels, 0, boundary.getWidth(), 0, 0, boundary.getWidth(), boundary.getHeight());
+                                java.nio.ByteBuffer bytes = java.nio.ByteBuffer.allocate(pixels.length * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                                bytes.asIntBuffer().put(pixels);
+                                row.put("raw_source", AfterScenario.get(a, "checkpointImage") != null ? "checkpointImage-frozen-T" : "checkpointFrame-background-at-T");
+                                row.put("raw_pc", AfterScenario.get(a, "currentPc"));
+                                row.put("raw_script", AfterScenario.get(a, "currentScript"));
+                                row.put("raw_width", boundary.getWidth()).put("raw_height", boundary.getHeight());
+                                return bytes.array();
+                            });
+                        }
                         AfterScenario.main(test,()->{AfterScenario.invoke(a,"finishTextReveal",new Class<?>[]{});return null;});
                         try(FileOutputStream out=new FileOutputStream(new File(test.getTargetContext().getExternalFilesDir(null),prefix+"-first.png"))) {test.getUiAutomation().takeScreenshot().compress(Bitmap.CompressFormat.PNG,100,out);}
                         byte[] raw=observedFrame[0];

@@ -47,7 +47,7 @@ final class RestoreAtomicityScenario {
             "\nL\tq119_loop\tSe.arc\t0\t16\t1\t700\t700\t0\t0\t700\ttrue";
     private static final Class<?>[] START_PARAMETERS = {
         String.class, String.class, int.class, int.class, String.class, boolean.class,
-        String.class, String.class, String.class, String.class
+        String.class, String.class, String.class, String.class, String.class
     };
 
     static void run(Instrumentation test, Bundle args) {
@@ -163,7 +163,7 @@ final class RestoreAtomicityScenario {
                                          String script, int pc, int marker) throws Exception {
         try {
             invoke(activity, "nativeStart", START_PARAMETERS, root.getAbsolutePath(), script, pc, marker,
-                    "", true, "J1;1,T:ROOT:42:3=", checkpointRoot.getAbsolutePath(), "S1:opening", "");
+                    "", true, "J1;1,T:ROOT:42:3=", checkpointRoot.getAbsolutePath(), "S1:opening", "", "");
         } catch (InvocationTargetException error) {
             Throwable cause = error.getCause();
             String expected = "Checkpoint journal boundary T at ROOT:42 marker=0 differs from slot " +

@@ -2,14 +2,14 @@
 //! This does not claim a save format or implement history-screen rendering.
 use std::collections::VecDeque;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TextHistoryEntry {
     pub script: Vec<u16>,
     pub line_id: u32,
     /// Before markup removal, including K/P controls.
     pub raw_text: Vec<u16>,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TextHistoryRecord<C = Vec<u8>> {
     /// Native scalar +0; interpretation belongs to the message configuration.
     pub mode: u32,
@@ -19,7 +19,7 @@ pub struct TextHistoryRecord<C = Vec<u8>> {
     pub metadata_index: u32,
     pub entries: Vec<TextHistoryEntry>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UnvoicedTextHistory<C = Vec<u8>> {
     pending: Vec<TextHistoryEntry>,
     records: VecDeque<TextHistoryRecord<C>>,
@@ -35,6 +35,25 @@ impl<C> Default for UnvoicedTextHistory<C> {
     }
 }
 impl<C: Clone> UnvoicedTextHistory<C> {
+    /// Transform only host checkpoints; retain every pending/archived record.
+    pub fn map_checkpoints<D: Clone>(
+        &self,
+        mut map: impl FnMut(&C) -> D,
+    ) -> UnvoicedTextHistory<D> {
+        let mut record = |record: &TextHistoryRecord<C>| TextHistoryRecord {
+            mode: record.mode,
+            speaker: record.speaker.clone(),
+            checkpoint: map(&record.checkpoint),
+            metadata_index: record.metadata_index,
+            entries: record.entries.clone(),
+        };
+        UnvoicedTextHistory {
+            pending: self.pending.clone(),
+            records: self.records.iter().map(&mut record).collect(),
+            previous: self.previous.as_ref().map(&mut record),
+        }
+    }
+
     /// Caller must reject translation, text overrides and voice metadata before
     /// entering this subset. Such data cannot be silently discarded here.
     pub fn append(&mut self, entry: TextHistoryEntry) {
@@ -103,6 +122,32 @@ mod tests {
             raw_text: wide(text),
         }
     }
+    #[test]
+    fn checkpoint_mapping_retains_previous_pending_and_all_archive_metadata() {
+        let mut state = crate::TextState::<u32>::default();
+        state.history.append(entry("ROOT", 3, "first%K"));
+        state.history.finalize(
+            HistoryFinalize {
+                mode: 7,
+                source_checkpoint: 41,
+                archive_checkpoint: 42,
+                metadata_index: 19,
+                keep_speaker: true,
+                clear_speaker: false,
+            },
+            &mut wide("Alice"),
+        );
+        state.history.append(entry("CHILD", 4, "next%P"));
+        let mapped = state.map_checkpoints(|checkpoint| checkpoint.to_string());
+        assert_eq!(mapped.history.previous().unwrap().checkpoint, "41");
+        assert_eq!(mapped.history.records().front().unwrap().checkpoint, "42");
+        let restored = mapped.map_checkpoints(|checkpoint| checkpoint.parse::<u32>().unwrap());
+        assert_eq!(
+            bincode::serialize(&restored).unwrap(),
+            bincode::serialize(&state).unwrap()
+        );
+    }
+
     #[test]
     fn original_archive_observations() {
         for row in include_str!("../../../tests/compatibility/ws2-text-history-evidence.txt")

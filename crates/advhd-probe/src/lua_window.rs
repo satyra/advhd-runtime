@@ -11,7 +11,7 @@ use crate::read_streamed_resource;
 
 const LEGACY_SHA256: &str = "9bbe3bc337e2f403787a4b674b121386e7780805da20f500ede54af400ed54ba";
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WindowTrack {
     pub layer: String,
     pub from: f32,
@@ -19,7 +19,7 @@ pub struct WindowTrack {
     pub duration_ms: u32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WindowPlan {
     pub open: bool,
     pub tracks: Vec<WindowTrack>,
@@ -154,7 +154,7 @@ pub struct WindowOpacity {
     pub alpha: f32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct ActiveTrack {
     layer: String,
     value: f32,
@@ -163,7 +163,7 @@ struct ActiveTrack {
 
 /// WndDisp's linear opacity tracks use the existing native427F10/427F70 clock.
 /// No input, waiting record or script completion is implied by this controller.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct WindowController {
     open: bool,
     active: bool,

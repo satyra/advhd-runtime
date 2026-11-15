@@ -1,17 +1,17 @@
 //! AdvHD 1.9.9.10 PAN2 actor references and native mono output matrix.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PanReference {
     pub image_prefix: Vec<u8>,
     pub reference: f32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PanSlot {
     pub name: Vec<u8>,
     pub images: Vec<PanReference>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PanTable(pub Vec<PanSlot>);
 
 impl PanTable {

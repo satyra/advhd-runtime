@@ -1,5 +1,5 @@
 /// Observed one-shot 0x65 clock only. Completion is not a renderer/queue acknowledgement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TransitionClockPhase {
     Delay,
     Active,
@@ -9,7 +9,7 @@ pub enum TransitionClockPhase {
 /// Platform-neutral translation of the one-shot 427F10/427F70/428830 path.
 /// The host supplies tick deltas and the resolved first-frame cap; no wall clock
 /// unit or original global frame-rate configuration is inferred here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TransitionClock {
     duration: u32,
     delay: u32,

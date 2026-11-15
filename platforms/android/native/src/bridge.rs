@@ -2,6 +2,7 @@ use crate::choice_history::parse_replay_choices;
 use crate::frame_pacing::FramePacing;
 use crate::quiet_events::QuietEvents;
 use crate::replay_journal::Journal;
+use crate::snapshot_cache::{self, HostAnchor, Snapshot, Target};
 use jni::{
     objects::{JIntArray, JObject, JString},
     sys::{jboolean, jint, jintArray, jlong, jstring},
@@ -10,6 +11,7 @@ use jni::{
 use std::{
     cell::{Cell, RefCell},
     path::Path,
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
@@ -17,6 +19,171 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+struct PendingSnapshot {
+    script: String,
+    pc: usize,
+    next_pc: usize,
+    encode: Rc<dyn Fn() -> Result<Vec<u8>, String>>,
+    host: HostAnchor,
+    events_len: usize,
+    journal_cursor: crate::replay_journal::JournalCursor,
+}
+
+trait PlaybackInputs {
+    fn recv(&self) -> Result<Input, mpsc::RecvError>;
+    fn try_recv(&self) -> Result<Input, TryRecvError>;
+    fn recv_timeout(&self, timeout: Duration) -> Result<Input, RecvTimeoutError>;
+}
+impl PlaybackInputs for Receiver<Input> {
+    fn recv(&self) -> Result<Input, mpsc::RecvError> {
+        Receiver::recv(self)
+    }
+    fn try_recv(&self) -> Result<Input, TryRecvError> {
+        Receiver::try_recv(self)
+    }
+    fn recv_timeout(&self, timeout: Duration) -> Result<Input, RecvTimeoutError> {
+        Receiver::recv_timeout(self, timeout)
+    }
+}
+struct SnapshotInputs<F> {
+    receiver: Receiver<Input>,
+    cache: F,
+}
+impl<F: Fn(Target)> PlaybackInputs for SnapshotInputs<F> {
+    fn recv(&self) -> Result<Input, mpsc::RecvError> {
+        loop {
+            match self.receiver.recv()? {
+                Input::CacheSnapshot(target) => (self.cache)(target),
+                other => return Ok(other),
+            }
+        }
+    }
+    fn try_recv(&self) -> Result<Input, TryRecvError> {
+        loop {
+            match self.receiver.try_recv()? {
+                Input::CacheSnapshot(target) => (self.cache)(target),
+                other => return Ok(other),
+            }
+        }
+    }
+    fn recv_timeout(&self, timeout: Duration) -> Result<Input, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self
+                .receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
+            {
+                Input::CacheSnapshot(target) => (self.cache)(target),
+                other => return Ok(other),
+            }
+        }
+    }
+}
+fn validate_snapshot_choices(
+    target: &Target,
+    consumed: &[(String, usize, u16)],
+) -> Result<(), String> {
+    let choices = parse_replay_choices(&target.choices)?;
+    if choices.len() < consumed.len() || !choices.iter().take(consumed.len()).eq(consumed.iter()) {
+        return Err("snapshot choices differ from target prefix".into());
+    }
+    Ok(())
+}
+fn write_snapshot_request(
+    root: &Path,
+    entry: &str,
+    resources: &str,
+    pending: &Option<PendingSnapshot>,
+    source_journal: &Journal,
+    source_events: &QuietEvents,
+    mut target: Target,
+) -> Result<String, String> {
+    if target.record_id.is_empty() {
+        return Err("snapshot request has no save record identity".into());
+    }
+    if target.entry != entry || resources.is_empty() {
+        return Err("snapshot request entry/resources unavailable".into());
+    }
+    if !target.resources.is_empty() && target.resources != resources {
+        return Err("snapshot request resources differ".into());
+    }
+    let pending = pending
+        .as_ref()
+        .ok_or("no supported pretext snapshot boundary")?;
+    if pending.script != target.script {
+        return Err("snapshot target has no retained pretext in the same script".into());
+    }
+    validate_snapshot_choices(&target, &pending.host.consumed_choices)?;
+    let mut journal = Journal::new_session(&target.journal, target.pc > 0)?;
+    let prefix = source_journal.prefix_at(pending.journal_cursor)?;
+    journal.resume_prefix(&prefix)?;
+    if target.journal.is_empty()
+        && (target.script != pending.script || target.pc != pending.next_pc || target.marker != 0)
+    {
+        return Err("PC-only target is not the retained pretext boundary".into());
+    }
+    target.resources = resources.to_owned();
+    let snapshot = Snapshot {
+        format: snapshot_cache::FORMAT,
+        target,
+        anchor_script: pending.script.clone(),
+        anchor_pc: pending.pc,
+        anchor_next_pc: pending.next_pc,
+        core: (pending.encode)()?,
+        host: pending.host.clone(),
+        journal: prefix,
+        events: source_events.state_prefix(pending.events_len),
+    };
+    snapshot_cache::store(root, &snapshot)
+}
+fn scope_with_journal(
+    mut scope: advhd_probe::ProbeScope,
+    journal: &Journal,
+) -> advhd_probe::ProbeScope {
+    scope.timer_input_enabled = journal.timer_input_enabled();
+    scope.pna_input_enabled = journal.pna_input_enabled();
+    scope.window_effects_enabled = journal.window_effects_enabled();
+    scope.parallel_callbacks_enabled = journal.window_effects_enabled();
+    scope.parallel_skip_enabled = journal.parallel_skip_enabled();
+    scope.phase_checkpoint_enabled = journal.phase_checkpoint_enabled();
+    scope.scene_phase_checkpoint_enabled = journal.scene_phase_checkpoint_enabled();
+    scope.mixed_scene_phase_checkpoint_enabled = journal.mixed_scene_phase_checkpoint_enabled();
+    scope.staged_scene_capture_enabled = journal.staged_scene_capture_enabled();
+    scope
+}
+fn snapshot_resource_identity(
+    root: &Path,
+    checkpoint_root: &Path,
+    events: &QuietEvents,
+) -> Result<String, String> {
+    let directory = checkpoint_root
+        .parent()
+        .ok_or("checkpoint directory has no parent")?
+        .join("resource-fingerprints");
+    let (identity, status) =
+        crate::resource_cache::load_or_compute_private(root, &directory, || {
+            resource_fingerprint(root, |percent| {
+                events.send((format!("Y\t{percent}"), None)).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "snapshot resource verification canceled",
+                    )
+                })
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    if let crate::resource_cache::CacheStatus::Miss {
+        read_error: Some(error),
+        ..
+    } = status
+    {
+        native_progress(&format!(
+            "snapshot resource identity cache rebuilt: {error}"
+        ));
+    }
+    Ok(identity)
+}
 
 enum Input {
     Advance(u64),
@@ -26,6 +193,7 @@ enum Input {
     Foreground(bool),
     Movie(Result<Option<advhd_probe::Frame>, String>),
     Cancel,
+    CacheSnapshot(Target),
 }
 struct Session {
     id: u64,
@@ -33,6 +201,7 @@ struct Session {
     canceled: Arc<AtomicBool>,
     input: Sender<Input>,
     events: Receiver<(String, Option<advhd_probe::Frame>)>,
+    status_events: mpsc::SyncSender<(String, Option<advhd_probe::Frame>)>,
     frame: Option<advhd_probe::Frame>,
 }
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -57,13 +226,31 @@ fn start(
     checkpoint_root: String,
     entry: advhd_probe::StoryEntry,
     expected_resources: String,
+    record_id: String,
 ) -> Result<u64, String> {
     if restore_to < 0 || restore_marker < 0 {
         return Err("Negative checkpoint PC or marker ordinal".into());
     }
+    let original_target = Target {
+        entry: entry.encode(),
+        resources: String::new(),
+        script: restore_script.clone(),
+        pc: restore_to as usize,
+        marker: restore_marker as u32,
+        choices: choices.clone(),
+        journal: journal.clone(),
+        record_id,
+    };
     let replay_choices = parse_replay_choices(&choices)?;
     let journal = Journal::new_session(&journal, restore_to > 0)?;
     journal.validate_restore_target(&restore_script, restore_to as usize, restore_marker as u32)?;
+    let restore_anchor = if journal.restoring() {
+        journal.restore_anchor_location(&restore_script)?
+    } else if restore_to > 0 && restore_marker == 0 {
+        Some((restore_script.clone(), restore_to as usize))
+    } else {
+        None
+    };
     entry.validate()?;
     let entry_token = entry.encode();
     let gallery_entry = entry != advhd_probe::StoryEntry::Opening;
@@ -90,6 +277,7 @@ fn start(
     let (tx, input) = mpsc::channel();
     // Backpressure keeps full-resolution frames bounded if UI polling falls behind.
     let (events, rx) = mpsc::sync_channel(4);
+    let status_events = events.clone();
     let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let parallel_skip = Arc::new(AtomicBool::new(false));
     let worker_parallel_skip = Arc::clone(&parallel_skip);
@@ -100,7 +288,7 @@ fn start(
         // development worker boundary, and expose failures to the UI explicitly.
         // Android restores via script replay and does not retain decoded scenes in history.
         let has_movie = Path::new(&root).join("OP.cmv").is_file();
-        let scope = advhd_probe::ProbeScope {
+        let mut scope = advhd_probe::ProbeScope {
             retain_history_checkpoints: false,
             delegate_audio_playback: true,
             timer_input_enabled: journal.timer_input_enabled(),
@@ -124,6 +312,8 @@ fn start(
         let events = QuietEvents {
             inner: events,
             quiet: Cell::new(journal_restore.get()),
+            state_events: RefCell::new(Vec::new()),
+            history_speaker: RefCell::new(String::new()),
         };
         let window_command = RefCell::new(None::<String>);
         let last_text = RefCell::new(None::<String>);
@@ -131,6 +321,7 @@ fn start(
         let current_speaker = RefCell::new(String::new());
         let replaying = Cell::new(restore_to > 0 && !journal_restore.get());
         let replay_choices = RefCell::new(replay_choices);
+        let consumed_choices = RefCell::new(Vec::<(String, usize, u16)>::new());
         let deferred_advance = Cell::new(None);
         let deferred_animation_advance = Cell::new(None);
         let parallel_text_id = Cell::new(None);
@@ -163,6 +354,12 @@ fn start(
         let journal_steps = Cell::new(0u64);
         let restored_pages = Cell::new(0u64);
         let fingerprinted = Cell::new(false);
+        let resource_identity = RefCell::new(String::new());
+        let snapshot_root = Path::new(&checkpoint_root)
+            .parent()
+            .expect("checkpoint parent")
+            .join("engine-snapshots");
+        let latest_anchor = RefCell::new(None::<PendingSnapshot>);
         native_progress("worker entered");
         let ensure_fingerprint = || {
             if !fingerprinted.get() {
@@ -220,6 +417,7 @@ fn start(
                     "fingerprint end elapsed_ms={} cached={cached}",
                     fingerprint_started.elapsed().as_millis()
                 ));
+                *resource_identity.borrow_mut() = fingerprint.clone();
                 journal
                     .borrow_mut()
                     .observe(&format!("resources:{fingerprint}"));
@@ -246,8 +444,156 @@ fn start(
             advhd_probe::Frame,
             advhd_probe::Frame,
         )> = None;
+        let input = SnapshotInputs {
+            receiver: input,
+            cache: |request| {
+                if resource_identity.borrow().is_empty() {
+                    match snapshot_resource_identity(
+                        Path::new(&root),
+                        Path::new(&checkpoint_root),
+                        &events,
+                    ) {
+                        Ok(identity) => *resource_identity.borrow_mut() = identity,
+                        Err(error) => {
+                            native_progress(&format!("CACHE_ERROR resource={error}"));
+                            return;
+                        }
+                    }
+                }
+                let result = write_snapshot_request(
+                    &snapshot_root,
+                    &entry_token,
+                    &resource_identity.borrow(),
+                    &latest_anchor.borrow(),
+                    &journal.borrow(),
+                    &events,
+                    request,
+                );
+                let event = match result {
+                    Ok(key) => format!("CACHE_READY\t{key}"),
+                    Err(error) => format!("CACHE_ERROR\t{error}"),
+                };
+                native_progress(&event);
+                let _ = events.send((event, None));
+            },
+        };
+        let original_cache_written = Cell::new(false);
+        let cache_original_target = || {
+            if !original_target.record_id.is_empty() && !original_cache_written.replace(true) {
+                (input.cache)(original_target.clone());
+            }
+        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if gallery_entry {
+            let mut resumed = None;
+            if restore_to > 0 && !original_target.record_id.is_empty() {
+                let fingerprint = snapshot_resource_identity(
+                    Path::new(&root),
+                    Path::new(&checkpoint_root),
+                    &events,
+                );
+                match fingerprint.and_then(|fingerprint| {
+                    *resource_identity.borrow_mut() = fingerprint.clone();
+                    let mut target = original_target.clone();
+                    if gallery_entry
+                        && !expected_resources.is_empty()
+                        && expected_resources != fingerprint
+                    {
+                        return Err(
+                            "snapshot resources differ from saved gallery fingerprint".into()
+                        );
+                    }
+                    target.resources = fingerprint;
+                    snapshot_cache::load(&snapshot_root, &target)
+                }) {
+                    Ok(Some(snapshot)) => {
+                        let mut candidate =
+                            Journal::new_session(&original_target.journal, restore_to > 0)
+                                .expect("validated target journal");
+                        let validated = candidate
+                            .resume_prefix(&snapshot.journal)
+                            .and_then(|_| {
+                                validate_snapshot_choices(
+                                    &original_target,
+                                    &snapshot.host.consumed_choices,
+                                )
+                            })
+                            .and_then(|_| {
+                                advhd_probe::validate_scene_snapshot(
+                                    scope_with_journal(scope, &candidate),
+                                    &entry,
+                                    &snapshot.core,
+                                )
+                            });
+                        match validated {
+                            Ok(()) => {
+                                scope = scope_with_journal(scope, &candidate);
+                                *journal.borrow_mut() = candidate;
+                                // The target already has a validated, complete sidecar.
+                                // Do not block the newly restored worker rewriting it.
+                                original_cache_written.set(true);
+                                resumed = Some(snapshot);
+                            }
+                            Err(error) => {
+                                native_progress(&format!("SNAPSHOT_REBUILD validation={error}"));
+                                let _ = events
+                                    .send((format!("CACHE_ERROR\tvalidation: {error}"), None));
+                                *journal.borrow_mut() =
+                                    Journal::new_session(&original_target.journal, restore_to > 0)
+                                        .expect("validated target journal");
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        native_progress("SNAPSHOT_MISS");
+                        let _ = events.send(("SNAPSHOT_MISS".into(), None));
+                    }
+                    Err(error) => {
+                        native_progress(&format!("SNAPSHOT_REBUILD cache={error}"));
+                        let _ = events.send((format!("CACHE_ERROR\tread: {error}"), None));
+                    }
+                }
+            }
+            if let Some(snapshot) = &resumed {
+                let host = &snapshot.host;
+                *window_command.borrow_mut() = host.window.clone();
+                *last_text.borrow_mut() = host.last_text.clone();
+                *replay_history_page.borrow_mut() = host.history_page.clone();
+                *current_speaker.borrow_mut() = host.speaker.clone();
+                parallel_text_id.set(host.parallel_text);
+                parallel_checkpoint_id.set(host.parallel_checkpoint);
+                phase_checkpoint_id.set(host.phase_checkpoint);
+                *phase_root.borrow_mut() = host.phase_root.clone();
+                *animation_phase_root.borrow_mut() = host.animation_root.clone();
+                *last_animation.borrow_mut() = host.last_animation.clone();
+                *text_phase_frame.borrow_mut() = host.text_phase_frame.clone();
+                phase_ordinal.set(host.phase_ordinal);
+                phase_epoch.set(NEXT_PHASE_EPOCH.fetch_add(1, Ordering::Relaxed));
+                idle_text_id.set(host.idle_text);
+                captured = host.captured.clone();
+                masked_transition = host.masked.clone();
+                captured_transition = host.transition.clone();
+                fingerprinted.set(host.fingerprinted);
+                *consumed_choices.borrow_mut() = host.consumed_choices.clone();
+                if replaying.get() {
+                    for _ in &host.consumed_choices {
+                        replay_choices.borrow_mut().pop_front();
+                    }
+                }
+                for event in &snapshot.events {
+                    if events.send((event.clone(), None)).is_err() {
+                        return false;
+                    }
+                }
+                let hit = format!(
+                    "SNAPSHOT_HIT\t{}\t{}\t{}",
+                    snapshot.anchor_script, snapshot.anchor_pc, snapshot.anchor_next_pc
+                );
+                native_progress(&hit);
+                if events.send((hit, None)).is_err() {
+                    return false;
+                }
+            }
+            if gallery_entry && resumed.is_none() {
                 journal
                     .borrow_mut()
                     .observe(&format!("entry:{entry_token}"));
@@ -259,10 +605,11 @@ fn start(
                 "probe enter journal_restore={}",
                 journal_restore.get()
             ));
-            let completed = advhd_probe::run_scene_probe_with_lazy_frames(
+            let completed = advhd_probe::run_scene_probe_with_state(
                 &advhd_probe::OpeningFiles::sample_directory(Path::new(&root)),
                 scope,
                 &entry,
+                resumed.as_ref().map(|snapshot| snapshot.core.as_slice()),
                 |text, wait, can_continue, render| {
                     phase_epoch.set(NEXT_PHASE_EPOCH.fetch_add(1, Ordering::Relaxed));
                     let phase_frame = text_phase_frame.borrow_mut().take();
@@ -272,11 +619,11 @@ fn start(
                     }
                     let script =
                         String::from_utf16(&text.script).expect("validated script identity");
-                    if replaying.get()
+                    let restored_pc_target = replaying.get()
                         && restore_marker == 0
                         && wait.next_pc == restore_to as usize
-                        && script == restore_script
-                    {
+                        && script == restore_script;
+                    if restored_pc_target {
                         assert!(replay_choices.borrow().is_empty(), "unused saved choices");
                         replaying.set(false);
                         pacing.reset();
@@ -306,11 +653,12 @@ fn start(
                         wait.id,
                         journal_restore.get()
                     ));
-                    if target {
-                        events.quiet.set(false);
-                        if let Some(command) = window_command.borrow().as_ref() {
-                            let _ = events.send((command.clone(), None));
-                        }
+                    if (target || restored_pc_target)
+                        && events
+                            .publish_restore_boundary(window_command.borrow().as_deref())
+                            .is_err()
+                    {
+                        return false;
                     }
                     let parallel_text = parallel_text_id.get() == Some(wait.id);
                     let body = String::from_utf16(&text.markup.text).expect("validated text");
@@ -428,8 +776,18 @@ fn start(
                     if target {
                         journal.borrow_mut().finish_restore();
                         journal_restore.set(false);
+                        cache_original_target();
                         pacing.reset();
                         let _ = events.send(("O".into(), None));
+                    }
+                    if restore_to > 0
+                        && !original_target.record_id.is_empty()
+                        && script == restore_script
+                        && wait.next_pc == restore_to as usize
+                        && !journal_restore.get()
+                        && !replaying.get()
+                    {
+                        cache_original_target();
                     }
                     if !can_continue {
                         end_pc.set(wait.next_pc);
@@ -458,7 +816,8 @@ fn start(
                                 Input::Advance(_)
                                 | Input::AnimationAdvance(_)
                                 | Input::Choice(..)
-                                | Input::Movie(_),
+                                | Input::Movie(_)
+                                | Input::CacheSnapshot(_),
                             ) => continue,
                             Ok(Input::SavePhase { slot, epoch, .. }) => {
                                 let _ = events.send((format!("PX\t{slot}\t{epoch}"), None));
@@ -497,6 +856,74 @@ fn start(
                     }
                 },
                 |update| {
+                    if let advhd_probe::SceneUpdate::SnapshotOpportunity {
+                        script,
+                        next_pc,
+                        capture,
+                        ..
+                    } = update
+                    {
+                        if !snapshot_cache::capture_location_matches(
+                            replaying.get() || journal_restore.get(),
+                            restore_anchor.as_ref(),
+                            script,
+                            next_pc,
+                        ) {
+                            *capture = false;
+                            return true;
+                        }
+                        // In-flight user input is outside the retained deterministic boundary.
+                        *capture = phase_requests.borrow().is_empty()
+                            && deferred_advance.get().is_none()
+                            && deferred_animation_advance.get().is_none()
+                            && journal.borrow().available();
+                        if !*capture {
+                            native_progress(
+                                "SNAPSHOT_UNAVAILABLE pending input/request or unavailable journal",
+                            );
+                        }
+                        return true;
+                    }
+                    if let advhd_probe::SceneUpdate::SnapshotBoundary {
+                        script,
+                        pc,
+                        next_pc,
+                        encode,
+                    } = update
+                    {
+                        native_progress(&format!(
+                            "SNAPSHOT_ANCHOR script={script} pc={pc} next={next_pc}"
+                        ));
+                        *latest_anchor.borrow_mut() = Some(PendingSnapshot {
+                            script: script.to_owned(),
+                            pc,
+                            next_pc,
+                            encode,
+                            events_len: events.state_cursor(),
+                            journal_cursor: journal.borrow().cursor(),
+                            host: HostAnchor {
+                                window: window_command.borrow().clone(),
+                                last_text: last_text.borrow().clone(),
+                                history_page: replay_history_page.borrow().clone(),
+                                speaker: current_speaker.borrow().clone(),
+                                parallel_text: parallel_text_id.get(),
+                                parallel_checkpoint: parallel_checkpoint_id.get(),
+                                phase_checkpoint: phase_checkpoint_id.get(),
+                                phase_root: phase_root.borrow().clone(),
+                                animation_root: animation_phase_root.borrow().clone(),
+                                last_animation: last_animation.borrow().clone(),
+                                text_phase_frame: text_phase_frame.borrow().clone(),
+                                phase_ordinal: phase_ordinal.get(),
+                                idle_text: idle_text_id.get(),
+                                captured: captured.clone(),
+                                masked: masked_transition.clone(),
+                                transition: captured_transition.clone(),
+                                consumed_choices: consumed_choices.borrow().clone(),
+                                fingerprinted: fingerprinted.get(),
+                            },
+                        });
+                        return true;
+                    }
                     if matches!(update, advhd_probe::SceneUpdate::PollCancellation) {
                         return !worker_canceled.load(Ordering::Relaxed);
                     }
@@ -665,7 +1092,11 @@ fn start(
                                             pacing.reset();
                                         }
                                     }
-                                    Ok(Input::Movie(_) | Input::Choice(..)) => {}
+                                    Ok(
+                                        Input::Movie(_)
+                                        | Input::Choice(..)
+                                        | Input::CacheSnapshot(_),
+                                    ) => {}
                                     Ok(Input::Cancel) | Err(TryRecvError::Disconnected) => {
                                         return false
                                     }
@@ -729,11 +1160,12 @@ fn start(
                         if journal_restore.get() && !target {
                             return true;
                         }
-                        if target {
-                            events.quiet.set(false);
-                            if let Some(command) = window_command.borrow().as_ref() {
-                                let _ = events.send((command.clone(), None));
-                            }
+                        if (target)
+                            && events
+                                .publish_restore_boundary(window_command.borrow().as_deref())
+                                .is_err()
+                        {
+                            return false;
                         }
                         let target_frame = render();
                         let frame = compose_and_finish_frame(
@@ -787,6 +1219,7 @@ fn start(
                         if target {
                             journal.borrow_mut().finish_restore();
                             journal_restore.set(false);
+                            cache_original_target();
                             pacing.reset();
                             let _ = events.send(("O".into(), None));
                         }
@@ -884,7 +1317,9 @@ fn start(
                         return true;
                     }
                     match update {
-                        advhd_probe::SceneUpdate::ParallelPhase { .. }
+                        advhd_probe::SceneUpdate::SnapshotOpportunity { .. }
+                        | advhd_probe::SceneUpdate::SnapshotBoundary { .. }
+                        | advhd_probe::SceneUpdate::ParallelPhase { .. }
                         | advhd_probe::SceneUpdate::AnimationPhase { .. }
                         | advhd_probe::SceneUpdate::PhaseCheckpointEnd { .. }
                         | advhd_probe::SceneUpdate::TextPhaseTransition { .. }
@@ -1134,11 +1569,12 @@ fn start(
                                 format!("Z\t{id}\t{pc}\t{script}\t{}", !legacy_animation);
                             *last_animation.borrow_mut() = Some(animation_event.clone());
                             let target = journal.borrow().at_target();
-                            if target {
-                                events.quiet.set(false);
-                                if let Some(command) = window_command.borrow().as_ref() {
-                                    let _ = events.send((command.clone(), None));
-                                }
+                            if (target)
+                                && events
+                                    .publish_restore_boundary(window_command.borrow().as_deref())
+                                    .is_err()
+                            {
+                                return false;
                             }
                             let frame = if events.quiet.get()
                                 && transition.is_none()
@@ -1198,6 +1634,7 @@ fn start(
                             if target {
                                 journal.borrow_mut().finish_restore();
                                 journal_restore.set(false);
+                                cache_original_target();
                                 pacing.reset();
                                 let _ = events.send(("O".into(), None));
                             }
@@ -1249,7 +1686,10 @@ fn start(
                                             }
                                         }
                                         Ok(
-                                            Input::Advance(_) | Input::Movie(_) | Input::Choice(..),
+                                            Input::Advance(_)
+                                            | Input::Movie(_)
+                                            | Input::Choice(..)
+                                            | Input::CacheSnapshot(_),
                                         ) => {}
                                         Ok(Input::Cancel) | Err(TryRecvError::Disconnected) => {
                                             return false
@@ -1306,9 +1746,11 @@ fn start(
                                 .staged_scene_capture_enabled()
                                 .then(|| take_prepared_scene_frame(&text_phase_frame, render));
                             if target {
-                                events.quiet.set(false);
-                                if let Some(command) = window_command.borrow().as_ref() {
-                                    let _ = events.send((command.clone(), None));
+                                if events
+                                    .publish_restore_boundary(window_command.borrow().as_deref())
+                                    .is_err()
+                                {
+                                    return false;
                                 }
                                 let _ = events.send((
                                     last_text.borrow().clone().expect("W requires published T"),
@@ -1329,6 +1771,7 @@ fn start(
                             if target {
                                 journal.borrow_mut().finish_restore();
                                 journal_restore.set(false);
+                                cache_original_target();
                                 pacing.reset();
                                 let _ = events.send(("O".into(), None));
                             }
@@ -1384,7 +1827,8 @@ fn start(
                                     Ok(
                                         Input::AnimationAdvance(_)
                                         | Input::Movie(_)
-                                        | Input::Choice(..),
+                                        | Input::Choice(..)
+                                        | Input::CacheSnapshot(_),
                                     ) => {}
                                     Ok(Input::Cancel) | Err(TryRecvError::Disconnected) => {
                                         return false
@@ -1439,9 +1883,10 @@ fn start(
                             if restored {
                                 replaying.set(false);
                                 pacing.reset();
+                                cache_original_target();
                             }
                             let target = journal.borrow().at_target();
-                            if target {
+                            if target || restored {
                                 assert_eq!(
                                     (script, pc, ordinal),
                                     (
@@ -1451,9 +1896,11 @@ fn start(
                                     ),
                                     "autosave journal marker identity changed"
                                 );
-                                events.quiet.set(false);
-                                if let Some(command) = window_command.borrow().as_ref() {
-                                    let _ = events.send((command.clone(), None));
+                                if events
+                                    .publish_restore_boundary(window_command.borrow().as_deref())
+                                    .is_err()
+                                {
+                                    return false;
                                 }
                             }
                             // The marker frame and its exact journal cut travel atomically.
@@ -1478,6 +1925,7 @@ fn start(
                             if target {
                                 journal.borrow_mut().finish_restore();
                                 journal_restore.set(false);
+                                cache_original_target();
                                 pacing.reset();
                                 let _ = events.send(("O".into(), None));
                             }
@@ -1502,6 +1950,9 @@ fn start(
                                     "journal choice no longer exists"
                                 );
                                 *selection = Some(id);
+                                consumed_choices
+                                    .borrow_mut()
+                                    .push((script.to_owned(), pc, id));
                                 return true;
                             }
                             let restore_choice = replaying.get()
@@ -1512,6 +1963,12 @@ fn start(
                             if restore_choice {
                                 replaying.set(false);
                                 pacing.reset();
+                                if events
+                                    .publish_restore_boundary(window_command.borrow().as_deref())
+                                    .is_err()
+                                {
+                                    return false;
+                                }
                             } else if replaying.get() {
                                 let (saved_script, saved_pc, id) = replay_choices
                                     .borrow_mut()
@@ -1519,6 +1976,9 @@ fn start(
                                     .expect("missing route choice in checkpoint");
                                 assert_eq!((saved_script.as_str(), saved_pc), (script, pc));
                                 *selection = Some(id);
+                                consumed_choices
+                                    .borrow_mut()
+                                    .push((script.to_owned(), pc, id));
                                 journal
                                     .borrow_mut()
                                     .exchange(&format!("choice:{script}:{pc}"), &id.to_string());
@@ -1541,6 +2001,11 @@ fn start(
                                             && options.iter().any(|(option, _)| *option == id) =>
                                     {
                                         *selection = Some(id);
+                                        consumed_choices.borrow_mut().push((
+                                            script.to_owned(),
+                                            pc,
+                                            id,
+                                        ));
                                         journal.borrow_mut().exchange(
                                             &format!("choice:{script}:{pc}"),
                                             &id.to_string(),
@@ -1555,7 +2020,8 @@ fn start(
                                         Input::Advance(_)
                                         | Input::AnimationAdvance(_)
                                         | Input::Choice(..)
-                                        | Input::Movie(_),
+                                        | Input::Movie(_)
+                                        | Input::CacheSnapshot(_),
                                     ) => {}
                                     Ok(Input::Cancel) | Err(_) => return false,
                                 }
@@ -1623,6 +2089,7 @@ fn start(
                         }
                         advhd_probe::SceneUpdate::ClearTextHistory => {
                             replay_history_page.borrow_mut().take();
+                            current_speaker.borrow_mut().clear();
                             events.send(("I".into(), None)).is_ok()
                         }
                         advhd_probe::SceneUpdate::GalleryFlags { .. } => {
@@ -1702,6 +2169,7 @@ fn start(
         canceled,
         input: tx,
         events: rx,
+        status_events,
         frame: None,
     });
     Ok(id)
@@ -1794,6 +2262,9 @@ fn send_snapshot(events: &QuietEvents, journal: &Journal, kind: &str) {
 fn update_identity(update: &advhd_probe::SceneUpdate<'_>) -> String {
     use advhd_probe::SceneUpdate::*;
     match update {
+        SnapshotOpportunity { .. } | SnapshotBoundary { .. } => {
+            unreachable!("snapshot events have no journal identity")
+        }
         WindowOpacity {
             alphas,
             open,
@@ -1987,7 +2458,7 @@ fn end_text_phase_checkpoint(
 
 #[allow(clippy::too_many_arguments)]
 fn wait_scene_tick(
-    input: &Receiver<Input>,
+    input: &impl PlaybackInputs,
     foreground: &Cell<bool>,
     deferred_advance: &Cell<Option<u64>>,
     deferred_animation_advance: &Cell<Option<u64>>,
@@ -2036,13 +2507,13 @@ fn wait_scene_tick(
             }
             Input::Advance(id) => deferred_advance.set(Some(id)),
             Input::AnimationAdvance(id) => deferred_animation_advance.set(Some(id)),
-            Input::Movie(_) | Input::Choice(..) => {}
+            Input::Movie(_) | Input::Choice(..) | Input::CacheSnapshot(_) => {}
         }
     }
 }
 
 fn wait_movie(
-    input: &Receiver<Input>,
+    input: &impl PlaybackInputs,
     foreground: &Cell<bool>,
     events: &QuietEvents,
 ) -> Option<Result<Option<advhd_probe::Frame>, String>> {
@@ -2053,7 +2524,10 @@ fn wait_movie(
             }
             Input::Movie(result) => return Some(result),
             Input::Foreground(value) => foreground.set(value),
-            Input::Advance(_) | Input::AnimationAdvance(_) | Input::Choice(..) => {}
+            Input::Advance(_)
+            | Input::AnimationAdvance(_)
+            | Input::Choice(..)
+            | Input::CacheSnapshot(_) => {}
             Input::Cancel => return None,
         }
     }
@@ -2256,6 +2730,7 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
     checkpoint_root: JString,
     entry: JString,
     expected_resources: JString,
+    record_id: JString,
 ) -> jlong {
     native_progress("nativeStart entered");
     let result = (|| -> Result<u64, String> {
@@ -2274,6 +2749,7 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
             env.get_string(&expected_resources)
                 .map_err(|e| e.to_string())?,
         );
+        let record_id = String::from(env.get_string(&record_id).map_err(|e| e.to_string())?);
         native_progress(&format!(
             "nativeStart parsed journal_bytes={} pc={restore_to}",
             journal.len()
@@ -2289,6 +2765,7 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeStart(
             checkpoint_root,
             entry,
             expected_resources,
+            record_id,
         )
     })();
     match result {
@@ -2567,6 +3044,90 @@ pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeAdvance(
         throw(&mut env, e);
     }
 }
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativePruneSnapshots(
+    mut env: JNIEnv,
+    _: JObject,
+    cache_root: JString,
+    live_records: JString,
+) {
+    let result = (|| -> Result<(), String> {
+        let root = std::path::PathBuf::from(String::from(
+            env.get_string(&cache_root).map_err(|e| e.to_string())?,
+        ));
+        let records = String::from(env.get_string(&live_records).map_err(|e| e.to_string())?);
+        if records.len() > 1024 * 1024 {
+            return Err("snapshot live record list exceeds limit".into());
+        }
+        let record_ids = records.lines().map(str::to_owned).collect::<Vec<_>>();
+        // Publish the committed live set synchronously before queuing a new save;
+        // old cleanup workers and deleted queued writes cannot race publication.
+        let generation = snapshot_cache::set_live_records(&root, &record_ids)?;
+        let status = session()
+            .lock()
+            .map_err(|e| e.to_string())?
+            .as_ref()
+            .map(|session| session.status_events.clone());
+        std::thread::spawn(move || {
+            let event = match snapshot_cache::prune_generation(&root, generation) {
+                Ok(removed) => format!("CACHE_PRUNED\t{removed}\t{generation}"),
+                Err(error) => format!("CACHE_ERROR\tprune: {error}"),
+            };
+            native_progress(&event);
+            if let Some(status) = status {
+                let _ = status.send((event, None));
+            }
+        });
+        Ok(())
+    })();
+    if let Err(error) = result {
+        throw(&mut env, error);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeCacheSnapshot(
+    mut env: JNIEnv,
+    _: JObject,
+    id: jlong,
+    script: JString,
+    pc: jint,
+    marker: jint,
+    choices: JString,
+    journal: JString,
+    entry: JString,
+    resources: JString,
+    record_id: JString,
+) {
+    let result = (|| -> Result<(), String> {
+        if pc < 0 || marker < 0 {
+            return Err("negative snapshot target".into());
+        }
+        let target = Target {
+            script: String::from(env.get_string(&script).map_err(|e| e.to_string())?),
+            pc: pc as usize,
+            marker: marker as u32,
+            choices: String::from(env.get_string(&choices).map_err(|e| e.to_string())?),
+            journal: String::from(env.get_string(&journal).map_err(|e| e.to_string())?),
+            entry: String::from(env.get_string(&entry).map_err(|e| e.to_string())?),
+            resources: String::from(env.get_string(&resources).map_err(|e| e.to_string())?),
+            record_id: String::from(env.get_string(&record_id).map_err(|e| e.to_string())?),
+        };
+        let current = session().lock().map_err(|e| e.to_string())?;
+        let session = current
+            .as_ref()
+            .filter(|session| session.id == id as u64)
+            .ok_or("snapshot session no longer active")?;
+        session
+            .input
+            .send(Input::CacheSnapshot(target))
+            .map_err(|e| e.to_string())
+    })();
+    if let Err(error) = result {
+        throw(&mut env, error);
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_advhd_probe_MainActivity_nativeSavePhase(
     mut env: JNIEnv,
@@ -3287,6 +3848,8 @@ mod phase_tick_tests {
         let events = QuietEvents {
             inner: events_tx,
             quiet: Cell::new(false),
+            state_events: RefCell::new(Vec::new()),
+            history_speaker: RefCell::new(String::new()),
         };
         let requests = RefCell::new(Vec::new());
         assert!(!wait_scene_tick(
@@ -3318,6 +3881,8 @@ mod phase_tick_tests {
         let events = QuietEvents {
             inner: events_tx,
             quiet: Cell::new(false),
+            state_events: RefCell::new(Vec::new()),
+            history_speaker: RefCell::new(String::new()),
         };
         let requests = RefCell::new(Vec::new());
         assert!(wait_scene_tick(
@@ -3344,6 +3909,8 @@ mod phase_tick_tests {
         let events = QuietEvents {
             inner: events_tx,
             quiet: Cell::new(false),
+            state_events: RefCell::new(Vec::new()),
+            history_speaker: RefCell::new(String::new()),
         };
         let root = RefCell::new(None);
         let phase_id = Cell::new(Some(0));
@@ -3369,6 +3936,8 @@ mod phase_tick_tests {
         let events = QuietEvents {
             inner: events_tx,
             quiet: Cell::new(false),
+            state_events: RefCell::new(Vec::new()),
+            history_speaker: RefCell::new(String::new()),
         };
         let root = RefCell::new(Some(("ROOT".into(), 42, 0)));
         let phase_id = Cell::new(Some(0));
@@ -3399,6 +3968,8 @@ mod phase_tick_tests {
         let events = QuietEvents {
             inner: events_tx,
             quiet: Cell::new(false),
+            state_events: RefCell::new(Vec::new()),
+            history_speaker: RefCell::new(String::new()),
         };
         let foreground = Cell::new(false);
         let advance = Cell::new(None);
@@ -3436,6 +4007,8 @@ mod phase_tick_tests {
         let events = QuietEvents {
             inner: events_tx,
             quiet: Cell::new(false),
+            state_events: RefCell::new(Vec::new()),
+            history_speaker: RefCell::new(String::new()),
         };
         let foreground = Cell::new(false);
         let requests = RefCell::new(Vec::new());
@@ -3470,6 +4043,8 @@ mod phase_tick_tests {
         let events = QuietEvents {
             inner: events_tx,
             quiet: Cell::new(false),
+            state_events: RefCell::new(Vec::new()),
+            history_speaker: RefCell::new(String::new()),
         };
         let requests = RefCell::new(Vec::new());
         assert!(!wait_scene_tick(

@@ -7,7 +7,7 @@ use crate::{
 use advhd_script::native_graphics::{GraphicsLoadParameters, LayerMaskParameters};
 use advhd_script::native_movie::{MovieLoadParameters, MovieStartParameters};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GraphicIdentity {
     pub archive: Vec<u16>,
     pub resource: Vec<u16>,
@@ -18,14 +18,14 @@ pub struct ResolvedGraphic {
     pub identity: GraphicIdentity,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GraphicKind {
     Standard,
     Pna,
     Movie,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LayerEffect {
     Monochrome,
     Inverse,
@@ -39,7 +39,7 @@ pub enum LayerEffect {
 }
 
 /// Common layer state; payload owns the kind-specific image resources.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct StandardGraphic<P> {
     pub kind: GraphicKind,
     /// Present exactly for kind Pna; retained on reuse, reset on replacement.

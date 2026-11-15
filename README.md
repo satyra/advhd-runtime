@@ -1,8 +1,10 @@
 # AdvHD Runtime
 
-[round118 依夜主线覆盖](docs/IYO_MAINLINE_VALIDATION.md) · [round117 架构复审与修复](docs/AUDIT_REVIEW_20261115_ROUND117.md) · [round116 架构审计修复与验收](docs/AUDIT_REPAIRS_20261115.md)
+[round122 引擎快照与深层读档](docs/ENGINE_SNAPSHOT_VALIDATION_20261115.md) · [round121 启动与呈现适配](docs/ENGINE_ADAPTATION_VALIDATION_20261115.md) · [round118 依夜主线覆盖](docs/IYO_MAINLINE_VALIDATION.md)
 
-最新进展（round118）：两轮审阅基线已提交；依夜真实主线 4,566 页在专用 Android 模拟器完整通过，含四处跨进程冷读、ED_02 自然结束和通关返回标题。新增音量渐变、非阻塞效果及片尾输入均按原版证据限定；508 项工作区测试和 51 项授权资源专项通过。具体构建、资源条件和支持边界见本轮验收记录。
+最新进展（round122）：接入完整引擎状态快照，兼容原存档。专用模拟器深层槽6从首次重建278.6秒降为快照冷读3.9秒；原9个存档冷读、继续后再存读、覆盖轮转及损坏重建通过。553项工作区测试、62项Lua核心测试及真实脚本确定性回归通过。格式、原版证据和验收边界见本轮记录。
+
+历史进展（round118）：依夜真实主线4,566页在专用Android模拟器完整通过，含四处跨进程冷读、ED_02自然结束和通关返回标题。支持范围见对应验收记录。
 
 历史进展（round48）：AdvHD 独立 Android 模拟器已通过十五次点击，推进至第十六句 PC8334。
 当时 Android 开场已接入脚本驱动的 BGM 和音效，逐帧转场、具名语音、存档和后续剧情尚待接入；后续支持范围以顶部最新验收记录为准。

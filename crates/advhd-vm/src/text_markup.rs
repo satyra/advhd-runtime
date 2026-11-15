@@ -1,6 +1,6 @@
 //! Verified text and span subset of native 4096F0.
 //! Parsing controls does not submit a text object or register a VM wait.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TextMarkup {
     pub text: Vec<u16>,
     pub input_wait: bool,
@@ -9,7 +9,7 @@ pub struct TextMarkup {
     pub x_spans: Vec<XSpan>,
 }
 /// Native text object +0x3C. Positions count displayed UTF-16 units.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct XSpan {
     pub value: u8,
     pub range: std::ops::Range<usize>,
