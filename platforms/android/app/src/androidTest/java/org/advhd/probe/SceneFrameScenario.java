@@ -33,14 +33,17 @@ final class SceneFrameScenario {
                     int[] before=read(capture);
                     // Cross both a horizontal and vertical boundary, including their sampling halos.
                     for(int y=254;y<259;y++)for(int x=254;x<259;x++)pixels[2+y*width+x]=0xffe8179a;
-                    scene.update(pixels);compare(test,scene,pixels);
-                    scene.update(pixels);compare(test,scene,pixels);
+                    updateMeasured(scene,pixels,tileCount(width,height));compare(test,scene,pixels);
+                    updateMeasured(scene,pixels,0);compare(test,scene,pixels);
                     // Sparse edits in the clipped final tile and disjoint corners
                     // must also update the complete CPU image used by saves.
                     pixels[2]=0xff1973bf;pixels[pixels.length-1]=0xff8b25e1;
                     scene.update(pixels);compare(test,scene,pixels);
-                    fill(pixels,91);scene.update(pixels);compare(test,scene,pixels);
-                    translucent(pixels);scene.update(pixels);compare(test,scene,pixels);
+                    fill(pixels,91);updateMeasured(scene,pixels,0);compare(test,scene,pixels);
+                    halo(pixels,false);updateMeasured(scene,pixels,tileCount(width,height));compare(test,scene,pixels);
+                    translucent(pixels);updateMeasured(scene,pixels,0);compare(test,scene,pixels);
+                    halo(pixels,true);updateMeasured(scene,pixels,tileCount(width,height));compare(test,scene,pixels);
+                    updateMeasured(scene,pixels,0);compare(test,scene,pixels);
                     require(Arrays.equals(before,read(capture)),"Independent transition capture changed");
                     capture.recycle();
                 }
@@ -60,6 +63,20 @@ final class SceneFrameScenario {
             pixels[2+y*width+x]=0xff000000|((x*13+y*7+seed)&255)<<16|((x*3+y*17+seed)&255)<<8|((x*19+y*11+seed)&255);
     }
     private static void translucent(int[] pixels){for(int i=2;i<pixels.length;i++)pixels[i]=(pixels[i]&0x00ffffff)|((i*13)&255)<<24;}
+    private static int tileCount(int width,int height){return ((width+255)/256)*((height+255)/256);}
+    private static void halo(int[] pixels,boolean alpha){
+        int width=pixels[0];
+        for(int y=254;y<259;y++)for(int x=254;x<259;x++)
+            pixels[2+y*width+x]=alpha?0x5be8179a:0xffe8179a;
+    }
+    private static void updateMeasured(SceneFrameDrawable scene,int[] pixels,int expectedWrites){
+        scene.setDiagnosticsEnabled(true);
+        scene.resetDiagnostics();
+        scene.update(pixels);
+        long[] counters=scene.diagnosticsSnapshot();
+        require(counters[4]==expectedWrites,"Expected "+expectedWrites+" actual tile writes, got "+counters[4]);
+        require((expectedWrites==0)==(counters[5]==0),"Tile upload bytes do not match actual writes");
+    }
     private static void compare(Instrumentation test,SceneFrameDrawable scene,int[] pixels) {
         int width=pixels[0],height=pixels[1];
         Bitmap full=Bitmap.createBitmap(pixels,2,width,width,height,Bitmap.Config.ARGB_8888);
@@ -98,11 +115,13 @@ final class SceneFrameScenario {
             BitmapDrawable[] active={reference};
             View view=new View(target){@Override protected void onDraw(Canvas canvas){canvas.drawColor(0xff235785);active[0].draw(canvas);}};
             test.runOnMainSync(()->target.setContentView(view));test.waitForIdleSync();
-            for(String stage:new String[]{"initial","halo-edit","unchanged","full-change","translucent"}) {
-            if(stage.equals("halo-edit"))for(int y=254;y<259;y++)for(int x=254;x<259;x++)pixels[2+y*width+x]=0xffe8179a;
+            for(String stage:new String[]{"initial","halo-edit","unchanged","full-change","halo-after-full","translucent","alpha-halo","alpha-unchanged"}) {
+            if(stage.equals("halo-edit")||stage.equals("halo-after-full"))halo(pixels,false);
             if(stage.equals("full-change"))fill(pixels,91);
             if(stage.equals("translucent"))translucent(pixels);
-            test.runOnMainSync(()->scene.update(pixels));
+            if(stage.equals("alpha-halo"))halo(pixels,true);
+            int tileWrites=stage.equals("halo-edit")||stage.equals("halo-after-full")||stage.equals("alpha-halo")?tileCount(width,height):0;
+            test.runOnMainSync(()->updateMeasured(scene,pixels,tileWrites));
             reference=new BitmapDrawable(test.getTargetContext().getResources(),Bitmap.createBitmap(pixels,2,width,width,height,Bitmap.Config.ARGB_8888));
             final BitmapDrawable full=reference;
             for(int[] size:new int[][]{{width,height},{854,480},{1216,684},{1920,1080},{735,439},{1,1}})for(int alpha:new int[]{255,117}) {

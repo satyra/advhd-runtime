@@ -4,6 +4,8 @@
 
 通用引擎呈现、帧传输和双 ABI 构建的 round126 改动及实测边界见[呈现性能验证](../../docs/ENGINE_PRESENTATION_PERFORMANCE.md)。
 
+后续 round127 聚焦渲染和影片流水线，暂停外围功能扩展；最终包的帧率、影片时长及读档测量见[引擎流水线验证](../../docs/ENGINE_PIPELINE_VALIDATION.md)。
+
 早期 round48 开发验证 APK 限定研究样本的开场至第十六句；它不是游戏管理器或通用播放器。
 当时 Android/Kotlin 只负责静态帧呈现、文字布局与触摸，Rust 工作线程运行同一 advhd-vm。
 `advhd-probe` 从现有 real_ws2 回归中机械抽取，保留真实资源解析、实际调用脚本和断言；

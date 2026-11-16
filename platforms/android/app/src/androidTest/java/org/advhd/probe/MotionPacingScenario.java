@@ -64,7 +64,7 @@ final class MotionPacingScenario {
                 main(test, () -> {
                     output.put("runtime_stats_begin", new JSONObject(android.os.Debug.getRuntimeStats()));
                     metrics.begin = System.nanoTime();
-                    android.util.Log.i("AdvHDQA", "round126 motion begin name=" + prefix + " ns=" + metrics.begin);
+                    android.util.Log.i("AdvHDQA", "motion begin name=" + prefix + " ns=" + metrics.begin);
                     if ("opening".equals(mode)) invoke(a, "startGame");
                     else if ("advance".equals(mode)) require(((TextView) get(a, "subtitle")).performClick(), "Real subtitle click was not handled");
                     return null;
@@ -72,7 +72,7 @@ final class MotionPacingScenario {
                 Thread.sleep("advance".equals(mode) ? 4000 : 8000);
                 main(test, () -> {
                     metrics.end = System.nanoTime();
-                    android.util.Log.i("AdvHDQA", "round126 motion end name=" + prefix + " ns=" + metrics.end);
+                    android.util.Log.i("AdvHDQA", "motion end name=" + prefix + " ns=" + metrics.end);
                     output.put("runtime_stats_end", new JSONObject(android.os.Debug.getRuntimeStats()));
                     return null;
                 });

@@ -92,6 +92,56 @@ struct FilterKey {
     effects: Vec<advhd_vm::LayerEffect>,
 }
 
+// Reuse horizontal f32 intermediates without rounding before the vertical blend.
+struct AxisLinearRows {
+    columns: Vec<(usize, usize, f32)>,
+    indices: [usize; 2],
+    rows: [Vec<[f32; 4]>; 2],
+}
+
+impl AxisLinearRows {
+    fn new(coordinates: &[f32], width: usize) -> Self {
+        Self {
+            columns: coordinates
+                .iter()
+                .map(|&sx| {
+                    let x0 = (sx.floor() as usize).min(width - 1);
+                    (x0, (x0 + 1).min(width - 1), sx.fract())
+                })
+                .collect(),
+            indices: [usize::MAX; 2],
+            rows: std::array::from_fn(|_| vec![[0.0; 4]; coordinates.len()]),
+        }
+    }
+
+    fn prepare(&mut self, rgba: &[u8], width: usize, y0: usize, y1: usize) -> [usize; 2] {
+        let mut slots = [0; 2];
+        for (n, index) in [y0, y1].into_iter().enumerate() {
+            let slot = if let Some(slot) = self.indices.iter().position(|&cached| cached == index) {
+                slot
+            } else {
+                let slot = if n == 0 {
+                    usize::from(self.indices[0] == y1)
+                } else {
+                    1 - slots[0]
+                };
+                let row = &rgba[index * width * 4..(index + 1) * width * 4];
+                for (output, &(x0, x1, fx)) in self.rows[slot].iter_mut().zip(&self.columns) {
+                    *output = std::array::from_fn(|channel| {
+                        let a = f32::from(row[x0 * 4 + channel]);
+                        let b = f32::from(row[x1 * 4 + channel]);
+                        a + (b - a) * fx
+                    });
+                }
+                self.indices[slot] = index;
+                slot
+            };
+            slots[n] = slot;
+        }
+        slots
+    }
+}
+
 fn shatter_motion(
     [x, y]: [f32; 2],
     [cx, cy]: [f32; 2],
@@ -1033,6 +1083,30 @@ impl Frame {
         mask: Mask<'_>,
         cache: Option<(&std::rc::Rc<Image>, &mut LayerFilterCache)>,
     ) {
+        self.draw_layer_rows::<CLIP_BOUNDS, FAST_TRANSLATION, EXACT_FAST_PATHS, true>(
+            (size, rgba),
+            transform,
+            paint,
+            effects,
+            mask,
+            cache,
+        );
+    }
+
+    fn draw_layer_rows<
+        const CLIP_BOUNDS: bool,
+        const FAST_TRANSLATION: bool,
+        const EXACT_FAST_PATHS: bool,
+        const ROW_REUSE: bool,
+    >(
+        &mut self,
+        (size, rgba): ([u32; 2], &[u8]),
+        transform: LayerTransform,
+        paint: LayerPaint,
+        effects: &[advhd_vm::LayerEffect],
+        mask: Mask<'_>,
+        cache: Option<(&std::rc::Rc<Image>, &mut LayerFilterCache)>,
+    ) {
         let preparing = PREPARING_DISCARDED_FRAME.with(std::cell::Cell::get);
         let LayerPaint {
             linear_sampling,
@@ -1207,8 +1281,17 @@ impl Frame {
                 std::array::from_fn::<_, 256, _>(|value| (value as f32 * gain).round() as u8)
             })
         });
+        let destination_x0 = x0;
+        let mut linear_rows =
+            (ROW_REUSE && EXACT_FAST_PATHS && linear_sampling && scale[1].abs() >= 1.0)
+                .then(|| AxisLinearRows::new(&unrotated_x, w as usize));
         for y in y0..y1 {
             let unrotated_y = (y as f32 - top) / scale[1];
+            let prepared_rows = linear_rows.as_mut().map(|rows| {
+                let source_y0 = (unrotated_y.floor() as usize).min(h as usize - 1);
+                let source_y1 = (source_y0 + 1).min(h as usize - 1);
+                rows.prepare(rgba, w as usize, source_y0, source_y1)
+            });
             for x in x0..x1 {
                 let (sx, sy) = if z_degrees == 0.0 {
                     (unrotated_x[(x - x0) as usize], unrotated_y)
@@ -1264,6 +1347,14 @@ impl Frame {
                         // in f32. Both zero-weight interpolations return this texel
                         // exactly, including CLAMP edges and signed zero fractions.
                         &rgba[((y0 * w as usize + x0) * 4)..][..4]
+                    } else if let (Some(rows), Some([a, b])) = (&linear_rows, prepared_rows) {
+                        let column = (x - destination_x0) as usize;
+                        let upper = rows.rows[a][column];
+                        let lower = rows.rows[b][column];
+                        interpolated = std::array::from_fn::<_, 4, _>(|channel| {
+                            (upper[channel] + (lower[channel] - upper[channel]) * fy).round() as u8
+                        });
+                        &interpolated[..]
                     } else {
                         interpolated = std::array::from_fn::<_, 4, _>(|channel| {
                             let at = |x, y| f32::from(rgba[(y * w as usize + x) * 4 + channel]);
@@ -1787,7 +1878,7 @@ mod tests {
     #[ignore = "release-only axis LINEAR composition benchmark"]
     fn benchmark_axis_linear() {
         use std::{hint::black_box, time::Instant};
-        fn measure<const OPTIMIZED: bool>(
+        fn measure<const OPTIMIZED: bool, const ROWS: bool>(
             size: [u32; 2],
             rgba: &[u8],
             transform: LayerTransform,
@@ -1795,7 +1886,7 @@ mod tests {
             let mut frame = Frame::black(1280, 720);
             let start = Instant::now();
             for _ in 0..8 {
-                frame.draw_layer_impl::<true, false, OPTIMIZED>(
+                frame.draw_layer_rows::<true, false, OPTIMIZED, ROWS>(
                     (size, black_box(rgba)),
                     transform,
                     LayerPaint {
@@ -1816,6 +1907,7 @@ mod tests {
             ([2560, 1440], [0.5; 2], [-640., -360.]),
             ([1280, 720], [1.; 2], [0.25, -0.25]),
             ([1280, 720], [1.1; 2], [0.; 2]),
+            ([2560, 1440], [1.3; 2], [-300., -41.708954]),
         ] {
             let rgba: Vec<u8> = (0u32..size[0] * size[1] * 4)
                 .map(|i| i.wrapping_mul(73) as u8)
@@ -1825,9 +1917,10 @@ mod tests {
                 scale,
                 z_degrees: 0.0,
             };
-            let reference = measure::<false>(size, &rgba, transform);
-            let optimized = measure::<true>(size, &rgba, transform);
-            println!("AXIS_LINEAR_BENCH size={size:?} scale={scale:?} position={position:?} reference_ms={reference:.3} optimized_ms={optimized:.3} speedup={:.3}", reference / optimized);
+            let reference = measure::<false, false>(size, &rgba, transform);
+            let baseline = measure::<true, false>(size, &rgba, transform);
+            let optimized = measure::<true, true>(size, &rgba, transform);
+            println!("AXIS_LINEAR_BENCH size={size:?} scale={scale:?} position={position:?} reference_ms={reference:.3} baseline_ms={baseline:.3} optimized_ms={optimized:.3} speedup={:.3}", baseline / optimized);
         }
     }
 

@@ -10,7 +10,7 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.BitmapDrawable
 
-/** Keeps the complete CPU image for saves, but uploads only changed scene tiles. */
+/** Keeps the complete CPU image for saves; uses tiles for partial changes and one bitmap for full changes. */
 class SceneFrameDrawable(resources: Resources, pixels: IntArray) : BitmapDrawable(
     resources, Bitmap.createBitmap(pixels[0], pixels[1], Bitmap.Config.ARGB_8888)
 ) {
@@ -45,6 +45,10 @@ class SceneFrameDrawable(resources: Resources, pixels: IntArray) : BitmapDrawabl
         }
     }
 
+    private val changedTiles = BooleanArray(tiles.size)
+    private var fullFrame = true
+    private var tilesStale = true
+
     init { update(pixels, true) }
 
     fun update(pixels: IntArray) = update(pixels, false)
@@ -67,7 +71,8 @@ class SceneFrameDrawable(resources: Resources, pixels: IntArray) : BitmapDrawabl
         var top = bitmap.height
         var right = 0
         var bottom = 0
-        for (tile in tiles) {
+        var changedCount = 0
+        for ((index, tile) in tiles.withIndex()) {
             var changed = initial
             for (row in tile.top until tile.top + tile.image.height) {
                 if (changed) break
@@ -76,18 +81,31 @@ class SceneFrameDrawable(resources: Resources, pixels: IntArray) : BitmapDrawabl
                     if (previous[offset + 2] != pixels[offset + 2]) { changed = true; break }
                 }
             }
+            changedTiles[index] = changed
             if (changed) {
-                if (measured) {
-                    diagnostics[4]++
-                    diagnostics[5] += tile.image.width.toLong() * tile.image.height * 4
-                }
-                tile.image.setPixels(pixels, 2 + tile.top * bitmap.width + tile.left,
-                    bitmap.width, 0, 0, tile.image.width, tile.image.height)
+                changedCount++
                 left = minOf(left, tile.x)
                 top = minOf(top, tile.y)
                 right = maxOf(right, tile.x + tile.width)
                 bottom = maxOf(bottom, tile.y + tile.height)
             }
+        }
+        // A fully changed frame is already being written to the CPU bitmap;
+        // drawing it directly avoids duplicating all tile writes and uploads.
+        fullFrame = changedCount == tiles.size
+        if (fullFrame) {
+            tilesStale = true
+        } else {
+            for ((index, tile) in tiles.withIndex()) {
+                if (!tilesStale && !changedTiles[index]) continue
+                tile.image.setPixels(pixels, 2 + tile.top * bitmap.width + tile.left,
+                    bitmap.width, 0, 0, tile.image.width, tile.image.height)
+                if (measured) {
+                    diagnostics[4]++
+                    diagnostics[5] += tile.image.width.toLong() * tile.image.height * 4
+                }
+            }
+            tilesStale = false
         }
         // The full CPU image remains immediately available to saves/captures, but
         // unchanged pixels need no repeated ARGB conversion or bitmap write.
@@ -109,7 +127,7 @@ class SceneFrameDrawable(resources: Resources, pixels: IntArray) : BitmapDrawabl
         // Software rasterization quantizes translated bitmap sampling differently.
         // It has no GPU-upload cost to avoid; preserve the original full-image path.
         // At extreme minification a tile can also collapse below one output pixel.
-        if (!canvas.isHardwareAccelerated || bounds.width() < (bitmap.width + 255) / 256 ||
+        if (fullFrame || !canvas.isHardwareAccelerated || bounds.width() < (bitmap.width + 255) / 256 ||
             bounds.height() < (bitmap.height + 255) / 256) {
             super.draw(canvas)
             if (measured) recordDraw(started)

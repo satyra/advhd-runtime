@@ -186,14 +186,18 @@ final class IyoMovieScenario {
     private static long[] naturalEof(Instrumentation test) throws Exception {
         String command = "logcat -d --pid=" + Process.myPid() + " -v brief -s AdvHDMovie:I";
         Pattern eof = Pattern.compile("eof video=(\\d+) pcm=(\\d+) present=true");
+        long[] observed = null;
         try (BufferedReader logs = new BufferedReader(new InputStreamReader(
                 new ParcelFileDescriptor.AutoCloseInputStream(test.getUiAutomation().executeShellCommand(command)),
                 StandardCharsets.UTF_8))) {
             for (String line; (line = logs.readLine()) != null;) {
                 Matcher found = eof.matcher(line);
-                if (found.find()) return new long[]{Long.parseLong(found.group(1)), Long.parseLong(found.group(2))};
+                if (found.find()) observed = new long[]{Long.parseLong(found.group(1)), Long.parseLong(found.group(2))};
             }
         }
+        // Drain the shell stream before closing it: an early return can kill
+        // Android's UiAutomation repeater with EPIPE while later log lines arrive.
+        if (observed != null) return observed;
         throw new AssertionError("MoviePlayback natural EOF was not published");
     }
 
