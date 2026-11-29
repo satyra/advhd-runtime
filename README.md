@@ -8,7 +8,9 @@
 - **后日谈与回想**：五篇 AFTER 后日谈均已在 Android 跑完；18 段回想也已在宿主和 Android 逐段验收。[全游戏覆盖记录](https://github.com/satyra/otome-no-tsurugi-research/blob/main/rounds/r30/REPORT.md)
 - **尚待完整验收**：安娜、克莱尔、莉莉及 GRAND 主线共 52 章仍缺按整条路线从入口到结局的完整验收。共通线的 Android 逐页正文核对、真机兼容性及全游戏演出与原版的逐帧一致性也待验证。[分路线验收矩阵](https://github.com/satyra/otome-no-tsurugi-research/blob/main/rounds/r30/REPORT.md)
 
-逆向研究现已暂停。公开报告收录到 R51，包含脚本、图层、转场和渲染行为的证据与未决问题。[WorkBuddy 逆向研究报告](https://github.com/satyra/otome-no-tsurugi-research)
+逆向研究现已暂停。我在自己的平板上用 Aether 试玩了这款游戏，人物边缘有些锯齿，整体体验已经满足我的游玩需求。继续为同一目标开发独立 Runtime 还需要投入大量时间复现和验证已有功能，因此决定先停在这里。
+
+公开报告收录到 R51，包含脚本、图层、转场和渲染行为的证据与未决问题。[WorkBuddy 逆向研究报告](https://github.com/satyra/otome-no-tsurugi-research)
 
 ## 开发与验收记录
 
