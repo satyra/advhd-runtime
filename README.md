@@ -1,5 +1,17 @@
 # AdvHD Runtime
 
+## 目前能玩到哪里
+
+截至 2026-11-29，以下范围仅适用于《少女之剑与秘密的协奏曲》的受测中文版本。Android 验收使用项目专用模拟器，运行时需自行提供游戏资源。
+
+- **共通线与依夜主线**：共通线已在宿主跑完 4,948 页；依夜主线 13 章已在 Android 跑完 4,566 页，验证了中途存档、关闭进程后读档、片尾自然结束及通关返回标题。[依夜主线验收](docs/IYO_MAINLINE_VALIDATION.md)
+- **后日谈与回想**：五篇 AFTER 后日谈均已在 Android 跑完；18 段回想也已在宿主和 Android 逐段验收。[全游戏覆盖记录](https://github.com/satyra/otome-no-tsurugi-research/blob/main/rounds/r30/REPORT.md)
+- **尚待完整验收**：安娜、克莱尔、莉莉及 GRAND 主线共 52 章仍缺按整条路线从入口到结局的完整验收。共通线的 Android 逐页正文核对、真机兼容性及全游戏演出与原版的逐帧一致性也待验证。[分路线验收矩阵](https://github.com/satyra/otome-no-tsurugi-research/blob/main/rounds/r30/REPORT.md)
+
+逆向研究现已暂停。公开报告收录到 R51，包含脚本、图层、转场和渲染行为的证据与未决问题。[WorkBuddy 逆向研究报告](https://github.com/satyra/otome-no-tsurugi-research)
+
+## 开发与验收记录
+
 [round123 引擎恢复性能与快照验收](docs/ENGINE_SNAPSHOT_VALIDATION_20261115.md) · [round121 启动与呈现适配](docs/ENGINE_ADAPTATION_VALIDATION_20261115.md) · [round118 依夜主线覆盖](docs/IYO_MAINLINE_VALIDATION.md)
 
 最新进展（round123）：测量并优化快照恢复传输、字节解码和归档按需读取。专用模拟器深层档进程冷恢复中位数约1.41秒，常规档约0.52秒；九个原存档冻结帧逐字节一致，新旧档及真实剧情续行回归通过。保留完整校验和原版已证实语义；精确计时口径、原版对照限制及验收记录见上方链接。
